@@ -1,4 +1,12 @@
-"""Double-shrinkage Bures-Wasserstein barycenter and Monge-Brenier optimal transport maps."""
+"""Double-shrinkage Bures-Wasserstein barycenter and Monge-Brenier optimal transport maps.
+
+Provides SPD matrix primitives (`sym_psd_sqrt`, `sym_psd_inv`, `monge_brenier_map`), the
+Alvarez-Esteban (2016) fixed-point Bures-Wasserstein Fréchet barycenter solver
+(`compute_bures_wasserstein_barycenter`), and the stateful multivariate site aligner
+(`BuresWassersteinMap`) supporting double covariance shrinkage, reference-site pinning,
+closed-form unseen-site adaptation (`adapt_site`), exact analytical inversion, and
+pickle-free serialization.
+"""
 
 from __future__ import annotations
 
@@ -24,7 +32,20 @@ def _eigh_thread_context(dim: int) -> AbstractContextManager[Any]:
 
 
 def sym_psd_sqrt(mat: np.ndarray, floor: float = 1e-5) -> tuple[np.ndarray, np.ndarray]:
-    """Return `(mat^{1/2}, mat^{-1/2})` for a symmetric PSD matrix with eigenvalue floor."""
+    """Return `(mat^{1/2}, mat^{-1/2})` for a symmetric PSD matrix with eigenvalue floor.
+
+    Parameters
+    ----------
+    mat : ndarray of shape (P, P)
+        Symmetric positive semi-definite matrix (symmetrized internally).
+    floor : float, default=1e-5
+        Lower eigenvalue clamp ensuring numerical invertibility.
+
+    Returns
+    -------
+    tuple[ndarray, ndarray]
+        Symmetric `(mat^{1/2}, mat^{-1/2})` float64 matrices of shape `(P, P)`.
+    """
     sym = 0.5 * (mat + mat.T)
     evals, evecs = linalg.eigh(sym, driver="evd", check_finite=False)
     evals = np.maximum(evals, floor)
@@ -34,7 +55,20 @@ def sym_psd_sqrt(mat: np.ndarray, floor: float = 1e-5) -> tuple[np.ndarray, np.n
 
 
 def sym_psd_inv(mat: np.ndarray, floor: float = 1e-8) -> np.ndarray:
-    """Return the symmetric inverse `mat^{-1}` of a symmetric positive-definite matrix."""
+    """Return the symmetric inverse `mat^{-1}` of a symmetric positive-definite matrix.
+
+    Parameters
+    ----------
+    mat : ndarray of shape (P, P)
+        Symmetric positive-definite matrix.
+    floor : float, default=1e-8
+        Lower eigenvalue clamp preventing division by zero.
+
+    Returns
+    -------
+    ndarray of shape (P, P)
+        Symmetric `float64` inverse matrix.
+    """
     sym = 0.5 * (mat + mat.T)
     evals, evecs = linalg.eigh(sym, driver="evd", check_finite=False)
     evals = np.maximum(evals, floor)
@@ -83,8 +117,27 @@ def compute_bures_wasserstein_barycenter(
 ) -> tuple[np.ndarray, float]:
     """Compute the weighted Bures-Wasserstein Fréchet barycenter via Alvarez-Esteban (2016) fixed-point iteration.
 
-    Stops early when relative Frobenius change `<= tol` (set `tol=0.0` to always run all `n_iter` steps).
-    Returns `(bary_cov, last_rel_delta)`.
+    Iterates `B_{k+1} = B_k^{-1/2} (sum_s w_s (B_k^{1/2} Sigma_s B_k^{1/2})^{1/2})^2 B_k^{-1/2}`
+    until relative Frobenius change `<= tol` or `n_iter` steps complete.
+
+    Parameters
+    ----------
+    site_covs : dict[str, ndarray]
+        Mapping of site identifier to `(P, P)` regularized SPD covariance matrix.
+    weights : dict[str, float]
+        Non-negative site weights summing to 1.0 (typically proportional to site sample sizes).
+    n_iter : int, default=12
+        Maximum fixed-point iterations.
+    floor : float, default=1e-5
+        Eigenvalue floor passed to `sym_psd_sqrt`.
+    tol : float, default=1e-9
+        Relative Frobenius convergence tolerance (`0.0` runs all `n_iter` steps).
+
+    Returns
+    -------
+    tuple[ndarray, float]
+        `(bary_cov, last_rel_delta)` where `bary_cov` is the `(P, P)` SPD barycenter covariance
+        and `last_rel_delta` is the final relative Frobenius step norm.
     """
     sites = sorted(site_covs.keys())
     n_p = next(iter(site_covs.values())).shape[0]
@@ -116,11 +169,25 @@ def compute_bures_wasserstein_barycenter(
 class BuresWassersteinMap:
     """Double-shrinkage Bures-Wasserstein Optimal Transport multivariate site aligner.
 
-    `cov_shrinkage` controls site covariance regularization:
-      - `"double"` (default): Ledoit-Wolf per-site shrinkage blended toward global LW covariance
-        by `alpha_s = min(1, n_s / max(2 * P, 12))`.
-      - `"lw"`: Ledoit-Wolf per-site shrinkage only (no global blending).
-      - `"none"`: Empirical sample covariance (+ tiny `1e-4 I` ridge for PSD inversion).
+    Maps each site's mean and `P × P` covariance onto the weighted Bures-Wasserstein barycenter
+    (or a pinned `reference_site`) using the unique SPD Monge-Brenier map `A_s` minimizing
+    expected squared biological displacement `E[||Z - T_s(Z)||_2^2]`.
+
+    Parameters
+    ----------
+    n_iter : int, default=12
+        Maximum fixed-point iterations for barycenter computation.
+    cov_shrinkage : {"double", "lw", "none"}, default="double"
+        - `"double"`: Per-site Ledoit-Wolf covariance blended toward pooled global Ledoit-Wolf
+          covariance by `alpha_s = min(1, n_s / max(2 * P, 12))` (`alpha_s = 0` when `n_s < 5`).
+        - `"lw"`: Per-site Ledoit-Wolf shrinkage only (no global blending).
+        - `"none"`: Empirical sample covariance plus `1e-4 I` ridge.
+    reference_site : str, optional
+        Canonical training site target (left identically unchanged); `None` uses the barycenter.
+    eig_floor : float, default=1e-5
+        Eigenvalue floor for SPD matrix square roots and inversions.
+    tol : float, default=1e-9
+        Early-stopping relative Frobenius tolerance for the barycenter fixed-point iteration.
     """
 
     def __init__(

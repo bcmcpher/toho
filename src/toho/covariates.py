@@ -1,4 +1,14 @@
-"""Biological covariate encoding (numeric, auto-categorical, cubic B-splines) and Ridge residualization."""
+"""Biological covariate design encoding, Ridge mean residualization, and Gamma-GLM log-scale fitting.
+
+Provides:
+- `CovariateDesignEncoder`: strictly train-fitted encoder handling numeric columns, auto-detected
+  categorical/boolean columns (reference-dropped one-hot with unseen categories ignored), cubic
+  B-splines with linear boundary extrapolation, and raw 2D NumPy arrays.
+- `fit_covariate_effects()` / `fit_covariate_and_site_effects()`: joint Ridge-OLS estimation of
+  unpenalized site fixed intercepts and regularized biological slopes.
+- `fit_log_scale_effects()`: vectorized penalized Gamma-GLM Fisher scoring for `BW-OT-LS`
+  heteroscedastic biological scale modeling.
+"""
 
 from __future__ import annotations
 
@@ -61,8 +71,19 @@ def _eval_bspline_linear_extrap(
 class CovariateDesignEncoder:
     """Strictly train-fitted design matrix encoder for numeric, categorical, and B-spline covariates.
 
-    Supports both DataFrame inputs (by column name) and raw 2D NumPy arrays, with
+    Supports both `pandas.DataFrame` inputs (by column name) and raw 2D `numpy.ndarray` inputs,
+    standardizing every encoded block strictly using training means and standard deviations with
     pickle-free serialization via `to_state()` / `from_state()`.
+
+    Parameters
+    ----------
+    covar_cols : Sequence[str], optional
+        Biological covariate column names (numeric and categorical/boolean auto-detected at `fit()`).
+    spline_cols : Sequence[str], optional
+        Numeric covariate columns expanded into cubic B-spline bases with linear boundary
+        extrapolation (matching `sklearn.preprocessing.SplineTransformer`).
+    n_knots : int, default=4
+        Number of knots per B-spline column (clamped to `>= 3`).
     """
 
     def __init__(
@@ -413,9 +434,26 @@ def fit_covariate_and_site_effects(
     c_tr: np.ndarray | None,
     ridge_alpha: float = 1e-2,
 ) -> tuple[np.ndarray, np.ndarray | None, dict[str, np.ndarray]]:
-    """Jointly estimate site fixed intercepts `gamma_s` and biological slopes `beta`.
+    """Jointly estimate unpenalized site fixed intercepts `gamma_s` and regularized slopes `beta`.
 
-    Returns `(x_tr - c_tr @ beta, beta, site_intercepts)`.
+    Solves `[Site_OH | C] theta = X` with `ridge_alpha * I` applied only to the `C` block so
+    site fixed effects are unpenalized while biological covariates remain well-conditioned.
+
+    Parameters
+    ----------
+    x_tr : ndarray of shape (n_samples, n_features)
+        Training feature matrix.
+    sites_tr : ndarray of shape (n_samples,)
+        Training site identifiers.
+    c_tr : ndarray of shape (n_samples, n_covars) or None
+        Standardized training biological covariate design matrix.
+    ridge_alpha : float, default=1e-2
+        Ridge regularization penalty on biological covariate slopes `beta`.
+
+    Returns
+    -------
+    tuple[ndarray, ndarray | None, dict[str, ndarray]]
+        `(resid_tr, beta, site_intercepts)` where `resid_tr = x_tr - c_tr @ beta`.
     """
     uniq_sites = sorted(np.unique(sites_tr).tolist())
     if c_tr is None or c_tr.shape[1] == 0:
@@ -454,9 +492,29 @@ def fit_log_scale_effects(
 
     Maximizes the exact penalized normal/Gamma profile log-likelihood for
     `e_{i,p} ~ N(0, exp(alpha_{s_i, p} + c_i^T theta_p))` using vectorized Fisher scoring
-    with a single pre-factored Hessian across all features `P`.
+    with a single pre-factored constant Hessian across all `P` features simultaneously.
 
-    Returns `scale_beta` (`n_c × P`) modeling `log(sigma^2_bio(c))` (so `sigma_bio(c) = exp(0.5 * c @ scale_beta)`).
+    Parameters
+    ----------
+    e_tr : ndarray of shape (n_samples, n_features)
+        Zero-mean site-centered training residuals (after removing site means and biological mean).
+    sites_tr : ndarray of shape (n_samples,)
+        Training site identifiers.
+    c_tr : ndarray of shape (n_samples, n_covars) or None
+        Standardized training biological covariate design matrix.
+    ridge_alpha : float, default=1.0
+        Ridge regularization strength applied to biological log-variance slopes.
+    max_iter : int, default=12
+        Maximum damped Fisher scoring iterations.
+    tol : float, default=1e-6
+        Convergence tolerance on maximum absolute parameter update.
+    log_clip : float, default=2.0
+        Log-SD clip bound used to guard the linear predictor `eta`.
+
+    Returns
+    -------
+    ndarray of shape (n_covars, n_features) or None
+        Estimated `scale_beta` modeling `log(sigma^2_bio(c))`, so `sigma_bio(c) = exp(0.5 * c @ scale_beta)`.
     """
     if c_tr is None or c_tr.shape[1] == 0:
         return None

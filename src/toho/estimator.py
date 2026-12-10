@@ -1,4 +1,13 @@
-"""Scikit-learn compatible Transport-Optimal Harmonization Operator (`TohoHarmonizer`) and functional API."""
+"""Scikit-learn compatible Transport-Optimal Harmonization Operator (`TohoHarmonizer`) and functional API.
+
+Provides:
+- `TohoHarmonizer` (alias `BWOTHarmonizer`): stateful `BaseEstimator` / `TransformerMixin`
+  implementing strictly train-fitted multi-site harmonization with exact analytical
+  `inverse_transform()`, unseen-site calibration (`adapt_unseen_site()`), and pickle-free
+  `.toho` / `.npz` serialization (`save()` / `load()`).
+- `harmonize_table()`: one-line pooled DataFrame harmonization with optional diagnostic audit.
+- `TohoRegimeWarning`: warning emitted when small-N site counts trigger safety guardrails.
+"""
 
 from __future__ import annotations
 
@@ -94,20 +103,103 @@ class TohoRegimeWarning(UserWarning):
 class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
     """Transport-Optimal Harmonization Operator (`toho`) via Regularized Bures-Wasserstein OT.
 
-    Implements a strictly train-fitted, leakage-free 4-stage harmonization pipeline:
-      1. Biological covariate residualization (numeric, auto-categorical, cubic B-splines)
-         and optional longitudinal subject random intercepts (`subject_col`).
-      2. Optional monotone 1D Wasserstein-1 / Empirical-Bayes Shrink-Quantile marginal alignment
-         (`quantile_pre="auto"` enables Shrink-Quantile when `min(n_site) >= quantile_auto_min_n`,
-         and disables it with a `TohoRegimeWarning` for small-N regimes).
-      3. Double-shrinkage per-site covariance estimation (Ledoit-Wolf blended with pooled global
-         Ledoit-Wolf covariance by `alpha_s = min(1, n_s / max(2*P, 12))`).
-      4. Bures-Wasserstein Fréchet barycenter (or pinned `reference_site`) and exact symmetric
-         positive-definite Monge-Brenier optimal transport pushforward `A_s`.
+    Implements a strictly train-fitted, leakage-free multi-stage harmonization pipeline:
+      1. **Biological & longitudinal residualization (`Stage 1a`):** Joint Ridge-OLS (cross-sectional)
+         or block-diagonal mixed-effects (`subject_col`, `lme_solver="ridge_blup" | "reml"`,
+         optional `random_slope_col`) over `[Site_OH | C]` using numeric, auto-categorical, and
+         cubic B-spline covariates.
+      2. **Optional biological log-scale whitening (`Stage 1b`, `heteroscedastic=True`):**
+         Penalized Gamma-GLM Fisher scoring (`BW-OT-LS`) estimating smooth covariate-dependent
+         variance so lifespan/sex heteroscedasticity is preserved through transport.
+      3. **Optional marginal quantile pre-alignment (`Stage 2`):** Monotone 1D Wasserstein-1 /
+         Empirical-Bayes `Shrink-Quantile` transport (`quantile_pre="auto"` activates when
+         `min_site_n >= quantile_auto_min_n` and excess site skewness >= `quantile_auto_min_skew`,
+         falling back safely to affine `BW-OT` on small-N or symmetric Gaussian regimes).
+      4. **Double-shrinkage covariance & Monge-Brenier transport (`Stages 3–4`):** Per-site
+         Ledoit-Wolf covariance blended toward pooled global Ledoit-Wolf covariance by
+         `alpha_s = min(1, n_s / max(2*P, 12))`, aligned onto the Bures-Wasserstein Fréchet
+         barycenter (or pinned `reference_site`) via the unique SPD pushforward `A_s`.
 
-    Accepts either a `pandas.DataFrame` (extracting columns via `feature_cols`, `site_col`,
-    `covar_cols`, `spline_cols`, `subject_col`) or a 2D `numpy.ndarray` with explicit
-    `sites=...`, `covars=...`, `subjects=...` keyword arguments.
+    Parameters
+    ----------
+    feature_cols : Sequence[str], optional
+        Feature columns to harmonize when `X` is a `DataFrame`. When `None`, auto-detects all
+        numeric columns excluding `site_col`, `covar_cols`, `spline_cols`, `subject_col`, and
+        `random_slope_col`.
+    site_col : str, default="site_id"
+        Column identifying site / batch membership in DataFrame inputs.
+    covar_cols : Sequence[str], optional
+        Biological covariates whose effects should be preserved during harmonization. Numeric
+        and categorical/boolean columns are detected automatically.
+    spline_cols : Sequence[str], optional
+        Numeric covariates modeled with cubic B-splines (linear boundary extrapolation) rather
+        than linear slopes.
+    subject_col : str, optional
+        Subject identifier column enabling Longitudinal `BW-OT`. Unseen test subjects strictly
+        receive zero random effects (`u = 0`) at `transform()` time.
+    random_slope_col : str, optional
+        Numeric time/visit column enabling correlated `(1 + col | subject)` random slopes when
+        `subject_col` is also set.
+    lme_solver : {"ridge_blup", "reml"}, default="ridge_blup"
+        Longitudinal mixed-effects solver (`"ridge_blup"` fast 2-pass Empirical-Bayes or
+        `"reml"` exact block-diagonal Profile REML).
+    quantile_pre : bool or "auto", default="auto"
+        Controls Stage 2 marginal quantile pre-alignment. `"auto"` enables `Shrink-Quantile`
+        only when `min_site_n >= quantile_auto_min_n` and site skewness exceeds
+        `quantile_auto_min_skew`.
+    quantile_auto_min_n : int, default=25
+        Minimum per-site training sample size required to auto-enable quantile pre-alignment
+        and to register quantile knots in `adapt_unseen_site()`.
+    quantile_auto_min_skew : float, default=0.35
+        Minimum excess per-site residual skewness above the Gaussian sampling floor `sqrt(6/n_s)`
+        required for `quantile_pre="auto"` to activate. Set to `0.0` for sample-size gating only.
+    n_quantiles : int, default=101
+        Number of uniform probability knots in `[0.01, 0.99]` for Stage 2 quantile maps.
+    quantile_shrinkage_n0 : float, default=25.0
+        Empirical-Bayes prior sample size shrinking site quantile shapes toward the barycenter
+        shape by `w_s = n_s / (n_s + n0)` (`0.0` = unshrunk empirical W1 quantiles).
+    cov_shrinkage : {"double", "lw", "none"}, default="double"
+        Site covariance regularization mode (`"double"` blends per-site and global Ledoit-Wolf).
+    reference_site : str, optional
+        Optional canonical training site onto which all other sites are mapped (leaving the
+        reference site strictly invariant). When `None`, maps to the Bures-Wasserstein barycenter.
+    n_knots : int, default=4
+        Number of B-spline knots used for each column in `spline_cols`.
+    ridge_alpha : float, default=1e-2
+        Ridge regularization strength applied to biological covariate slopes (site intercepts
+        remain unpenalized).
+    barycenter_iter : int, default=12
+        Maximum Alvarez-Esteban fixed-point iterations for the Bures-Wasserstein barycenter.
+    heteroscedastic : bool, default=False
+        If True, enables `BW-OT-LS` biological log-scale whitening/restoration across covariates.
+    scale_ridge_alpha : float, default=1.0
+        Ridge regularization strength on biological log-variance slopes when `heteroscedastic=True`.
+    scale_log_clip : float, default=2.0
+        Symmetric bound on predicted biological log-SD multipliers (`exp(±scale_log_clip)`).
+    return_features_only : bool, default=False
+        If True, `transform()` and `inverse_transform()` return a 2D `float64` NumPy array of
+        harmonized features even when `X` is a DataFrame (useful inside `sklearn.pipeline.Pipeline`).
+
+    Attributes
+    ----------
+    feature_cols_ : list[str]
+        Resolved ordered feature names fitted by the harmonizer.
+    n_features_in_ : int
+        Number of harmonized features `P`.
+    site_counts_ : dict[str, int]
+        Sample count per training (and adapted) site.
+    quantile_active_ : bool
+        Whether Stage 2 marginal quantile transport is active on this fitted model.
+    quantile_skew_excess_ : float
+        Measured excess between-site residual skewness used by `quantile_pre="auto"`.
+    use_longitudinal_ : bool
+        Whether longitudinal random-effects residualization is active.
+    heteroscedastic_active_ : bool
+        Whether Stage 1b `BW-OT-LS` biological log-scale preservation is active.
+    fit_warnings_ : list[str]
+        Informational guardrail warning messages recorded during `fit()`.
+    is_fitted_ : bool
+        True once `fit()` has completed.
     """
 
     def __init__(
@@ -284,7 +376,34 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         subjects: Sequence[Any] | np.ndarray | None = None,
         random_slopes: Sequence[Any] | np.ndarray | None = None,
     ) -> TohoHarmonizer:
-        """Fit covariate, optional longitudinal/quantile, and BW-OT maps strictly on training data."""
+        """Fit biological, longitudinal, quantile, and BW-OT parameters strictly on training data.
+
+        Parameters
+        ----------
+        X : DataFrame or ndarray of shape (n_samples, n_features)
+            Training table or 2D feature array. Must contain finite values and at least one row.
+        y : Any, optional
+            Ignored; accepted for `scikit-learn` pipeline compatibility.
+        sites : Sequence or ndarray, optional
+            Site labels when passing a NumPy array (or overriding `site_col` on a DataFrame).
+        covars : DataFrame or ndarray, optional
+            Biological covariates when passing a NumPy array (or overriding DataFrame columns).
+        subjects : Sequence or ndarray, optional
+            Subject IDs enabling longitudinal mode on NumPy inputs (or overriding `subject_col`).
+        random_slopes : Sequence or ndarray, optional
+            Numeric time/visit vector enabling random slopes on NumPy inputs.
+
+        Returns
+        -------
+        TohoHarmonizer
+            Fitted harmonizer (`self`).
+
+        Raises
+        ------
+        ValueError
+            If `X`, covariates, `sites`, `subjects`, or `random_slopes` contain missing/non-finite
+            values, missing column names, empty rows, or invalid parameter combinations.
+        """
         del y
         x_tr, sites_tr, cov_input, subjs_tr, slopes_tr, fcols = self._resolve_inputs(
             X,
@@ -501,7 +620,24 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         subjects: Sequence[Any] | np.ndarray | None = None,
         random_slopes: Sequence[Any] | np.ndarray | None = None,
     ) -> pd.DataFrame | np.ndarray:
-        """Apply frozen training harmonization maps to `X` with zero test leakage."""
+        """Apply frozen training harmonization maps to `X` with zero test leakage.
+
+        Unseen sites pass through unchanged (until registered via `adapt_unseen_site()`).
+        In longitudinal mode, unseen test subjects receive strict zero random effects (`u = 0`).
+
+        Parameters
+        ----------
+        X : DataFrame or ndarray of shape (n_samples, n_features)
+            Table or 2D feature array to harmonize.
+        sites, covars, subjects, random_slopes : optional
+            Explicit metadata arrays for NumPy inputs (or overrides for DataFrame inputs).
+
+        Returns
+        -------
+        DataFrame or ndarray
+            Harmonized DataFrame (with non-feature columns preserved) unless `X` is a NumPy array
+            or `return_features_only=True`, in which case a 2D `float64` NumPy array is returned.
+        """
         self._check_is_fitted()
         x_arr, sites_arr, cov_input, subjs_arr, slopes_arr, _ = self._resolve_inputs(
             X,
@@ -602,7 +738,23 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         subjects: Sequence[Any] | np.ndarray | None = None,
         random_slopes: Sequence[Any] | np.ndarray | None = None,
     ) -> pd.DataFrame | np.ndarray:
-        """Exact analytical inverse of `transform()` for all training sites."""
+        """Exact analytical inverse of `transform()` for all registered sites.
+
+        Inverts biological restoration, optional `BW-OT-LS` log-scale multipliers, Monge-Brenier
+        affine pushforwards `A_s^{-1}`, and optional monotone piecewise-linear quantile maps.
+
+        Parameters
+        ----------
+        X : DataFrame or ndarray of shape (n_samples, n_features)
+            Harmonized table or 2D feature array.
+        sites, covars, subjects, random_slopes : optional
+            Matching metadata arrays for NumPy inputs (or overrides for DataFrame inputs).
+
+        Returns
+        -------
+        DataFrame or ndarray
+            Reconstructed data in the original site-specific measurement space.
+        """
         self._check_is_fitted()
         x_harm, sites_arr, cov_input, subjs_arr, slopes_arr, _ = self._resolve_inputs(
             X,
@@ -794,10 +946,21 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         return target
 
     def save(self, path: str | Path) -> Path:
-        """Serialize fitted harmonizer to disk.
+        """Serialize a fitted `TohoHarmonizer` to disk.
 
-        By default saves a pickle-free compressed `.toho` / `.npz` archive containing UTF-8 JSON
-        metadata plus float64 NumPy arrays. If `path` ends with `.joblib`, uses `joblib.dump`.
+        By default writes a pickle-free compressed `.toho` / `.npz` archive containing UTF-8 JSON
+        metadata (`schema_version` + hyperparameters + fitted flags) and `float64` NumPy arrays.
+        If `path` ends with `.joblib`, delegates to `joblib.dump`.
+
+        Parameters
+        ----------
+        path : str or Path
+            Destination file path (parent directories are created automatically).
+
+        Returns
+        -------
+        Path
+            Resolved path to the written model archive.
         """
         self._check_is_fitted()
         out_path = Path(path)
@@ -901,7 +1064,25 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
 
     @classmethod
     def load(cls, path: str | Path) -> TohoHarmonizer:
-        """Load a serialized `TohoHarmonizer` from `.toho` / `.npz` (pickle-free) or `.joblib`."""
+        """Load a serialized `TohoHarmonizer` from `.toho` / `.npz` (pickle-free) or `.joblib`.
+
+        Validates archive integrity and `schema_version` compatibility (`0.1.x`–`0.2.x`).
+
+        Parameters
+        ----------
+        path : str or Path
+            Path to a previously saved model file.
+
+        Returns
+        -------
+        TohoHarmonizer
+            Reconstructed fitted harmonizer reproducing bit-identical transforms.
+
+        Raises
+        ------
+        ValueError
+            If the archive is missing metadata or has an unsupported `schema_version`.
+        """
         in_path = Path(path)
         if in_path.suffix.lower() == ".joblib":
             import joblib
@@ -1058,7 +1239,47 @@ def harmonize_table(
     return_diagnostics: bool = False,
     run_audit_classifiers: bool = True,
 ) -> pd.DataFrame | tuple[pd.DataFrame, HarmonizationAudit]:
-    """One-line pooled table harmonization with optional diagnostic audit report."""
+    """One-line pooled table harmonization with optional diagnostic audit report.
+
+    Fits a `TohoHarmonizer` on `df` and returns the harmonized `DataFrame` (or a
+    `(harmonized_df, HarmonizationAudit)` tuple when `return_diagnostics=True`).
+
+    Parameters
+    ----------
+    df : DataFrame
+        Input tabular dataset containing features, site labels, and optional covariates.
+    feature_cols : Sequence[str], optional
+        Feature columns to harmonize (`None` auto-detects numeric non-metadata columns).
+    site_col : str, default="site_id"
+        Column identifying site / batch membership.
+    covar_cols, spline_cols : Sequence[str], optional
+        Protected biological covariates (linear/categorical and cubic B-spline columns).
+    subject_col, random_slope_col : str, optional
+        Optional subject ID and time/visit columns enabling Longitudinal `BW-OT`.
+    lme_solver : {"ridge_blup", "reml"}, default="ridge_blup"
+        Longitudinal mixed-effects solver when `subject_col` is provided.
+    quantile_pre : bool or "auto", default="auto"
+        Marginal quantile pre-alignment mode.
+    quantile_shrinkage_n0 : float, default=25.0
+        Empirical-Bayes quantile shrinkage prior sample size.
+    cov_shrinkage : {"double", "lw", "none"}, default="double"
+        Site covariance regularization mode.
+    reference_site : str, optional
+        Optional canonical reference site (`None` aligns to Bures-Wasserstein barycenter).
+    heteroscedastic : bool, default=False
+        Enable `BW-OT-LS` biological log-scale preservation across covariates.
+    scale_ridge_alpha : float, default=1.0
+        Ridge penalty on biological log-variance slopes when `heteroscedastic=True`.
+    return_diagnostics : bool, default=False
+        If True, also runs `audit_harmonization()` and returns `(harm_df, audit)`.
+    run_audit_classifiers : bool, default=True
+        Whether to run OOS LR/RF site classifiers inside `audit_harmonization()`.
+
+    Returns
+    -------
+    DataFrame or tuple[DataFrame, HarmonizationAudit]
+        Harmonized table, or `(harmonized_df, audit)` when `return_diagnostics=True`.
+    """
     harm = TohoHarmonizer(
         feature_cols=feature_cols,
         site_col=site_col,

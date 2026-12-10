@@ -1,4 +1,13 @@
-"""Command-line interface for `toho` tabular harmonization and auditing."""
+"""Command-line interface for `toho` tabular harmonization, unseen-site adaptation, and auditing.
+
+Subcommands
+-----------
+- `toho fit-transform`: Fit a `TohoHarmonizer` on a `.tsv`/`.csv`/`.parquet` table, write the
+  harmonized output, optionally save a pickle-free `.toho` model, and print/save an audit report.
+- `toho transform`: Apply a frozen saved `.toho`/`.npz`/`.joblib` model to a held-out table.
+- `toho adapt`: Calibrate one or more unseen sites onto a frozen model via `adapt_unseen_site()`.
+- `toho audit`: Compare raw vs. harmonized tables and print/save a JSON diagnostic audit.
+"""
 
 from __future__ import annotations
 
@@ -71,7 +80,7 @@ def _parse_quantile_pre(val: str) -> bool | Literal["auto"]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the top-level `toho` CLI argument parser."""
+    """Build and return the top-level `toho` CLI `ArgumentParser` with all subcommands."""
     parser = argparse.ArgumentParser(
         prog="toho",
         description="Transport-Optimal Harmonization Operator (Regularized Bures-Wasserstein OT).",
@@ -232,7 +241,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Entry point for the `toho` CLI."""
+    """Execute the `toho` CLI with optional explicit argument list `argv` and return exit code."""
     parser = build_parser()
     args = parser.parse_args(argv)
 

@@ -1,4 +1,24 @@
-"""toho: Transport-Optimal Harmonization Operator (Regularized Bures-Wasserstein OT)."""
+"""`toho`: Transport-Optimal Harmonization Operator.
+
+Lightweight, leakage-free, multivariate multi-site / multi-batch harmonization for tabular
+scientific data using Double-Shrinkage Bures-Wasserstein Optimal Transport (`BW-OT`),
+Empirical-Bayes `Shrink-Quantile + BW-OT`, heteroscedastic `BW-OT-LS`, and longitudinal
+(`ridge_blup` / exact Profile `reml`, optional random slopes) harmonization.
+
+Public Modules & Exports
+------------------------
+- Core estimator & functional API: `TohoHarmonizer` (alias `BWOTHarmonizer`), `harmonize_table`,
+  `TohoRegimeWarning`.
+- Optimal transport primitives: `BuresWassersteinMap`, `compute_bures_wasserstein_barycenter`,
+  `monge_brenier_map`, `sym_psd_sqrt`, `sym_psd_inv`.
+- Marginal quantile pre-alignment: `QuantileBarycenterMap`.
+- Biological mean & log-scale covariates: `CovariateDesignEncoder`, `fit_covariate_effects`,
+  `fit_covariate_and_site_effects`, `fit_log_scale_effects`.
+- Longitudinal mixed-effects residualization: `LongitudinalLMEEffects`, `LMESolverMode`.
+- Diagnostics & auditing: `HarmonizationAudit`, `audit_harmonization`.
+- Synthetic cohort simulator: `simulate_cohort`, `SimulationSpec`, `SimulatedCohort`,
+  `list_simulation_presets`, `describe_simulation_presets`, `SIMULATION_PRESETS`.
+"""
 
 from toho.covariates import (
     CovariateDesignEncoder,

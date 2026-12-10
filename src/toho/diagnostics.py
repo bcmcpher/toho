@@ -1,4 +1,10 @@
-"""Harmonization diagnostics: site variance (eta^2), covariance Frobenius distance, OOS site AUC, and biological preservation."""
+"""Harmonization diagnostics: site variance (`eta^2`), covariate-adjusted `eta^2`, covariance Frobenius distance, OOS site AUC, and biological preservation.
+
+Provides `HarmonizationAudit` (structured report with `.to_dict()` and `.summary()`) and
+`audit_harmonization()` for auditing raw vs. harmonized tabular features with strict
+out-of-sample site classifiers and biological covariate recovery checks (numeric Ridge `R^2`,
+binary LR ROC-AUC, and multi-class macro-OVR ROC-AUC).
+"""
 
 from __future__ import annotations
 
@@ -298,7 +304,42 @@ def audit_harmonization(
     run_classifiers: bool = True,
     extra_warnings: Sequence[str] | None = None,
 ) -> HarmonizationAudit:
-    """Audit site-effect removal, covariance alignment, and biological covariate preservation."""
+    """Audit site-effect removal, covariance alignment, and biological covariate preservation.
+
+    Computes unadjusted mean site `eta^2`, covariate-adjusted residual site `eta^2` (via joint
+    `[Site | C]` biological residualization when covariates are supplied), pooled within-site
+    pairwise covariance Frobenius distance, optional stratified K-fold OOS LogisticRegression
+    and RandomForest macro-OVR site AUC, and OOS biological preservation metrics for each
+    covariate in `covar_cols`.
+
+    Parameters
+    ----------
+    raw_df : DataFrame
+        Un-harmonized input table containing `feature_cols`, `site_col`, and optional covariates.
+    harmonized_df : DataFrame
+        Harmonized table aligned row-for-row with `raw_df`.
+    feature_cols : Sequence[str]
+        Feature columns to evaluate.
+    site_col : str, default="site_id"
+        Column identifying site / batch membership in `raw_df`.
+    covar_cols : Sequence[str], optional
+        Biological covariates audited for OOS preservation and used for adjusted site `eta^2`.
+    spline_cols : Sequence[str], optional
+        Numeric covariates expanded with cubic B-splines when computing adjusted site `eta^2`.
+    n_splits : int, default=5
+        Number of stratified CV folds for OOS classifiers and biological scoring.
+    random_state : int, default=42
+        Random seed for deterministic fold splits and classifiers.
+    run_classifiers : bool, default=True
+        If False, skips OOS LR/RF site classifiers for faster auditing.
+    extra_warnings : Sequence[str], optional
+        Additional warning strings (e.g., `TohoHarmonizer.fit_warnings_`) appended to the report.
+
+    Returns
+    -------
+    HarmonizationAudit
+        Structured diagnostic report with `.summary()` and `.to_dict()`.
+    """
     if len(raw_df) != len(harmonized_df):
         raise ValueError(
             f"raw_df ({len(raw_df)} rows) and harmonized_df ({len(harmonized_df)} rows) must have the same length."

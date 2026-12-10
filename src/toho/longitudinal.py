@@ -1,4 +1,10 @@
-"""Longitudinal linear mixed-effects residualization (`ridge_blup` and exact Profile `reml`) with optional random slopes."""
+"""Longitudinal linear mixed-effects residualization (`ridge_blup` and exact Profile `reml`) with optional random slopes.
+
+Implements `LongitudinalLMEEffects`, a pure-NumPy/SciPy block-diagonal Woodbury mixed-effects
+solver supporting both random intercepts `(1 | subject)` and correlated random intercepts +
+random slopes `(1 + time | subject)` with zero dense `N × N_subj` matrix allocation and strict
+out-of-sample subject isolation (`u = 0` for unseen subjects).
+"""
 
 from __future__ import annotations
 
@@ -96,6 +102,17 @@ class LongitudinalLMEEffects:
     slopes `(1 + time | subject)` using exact block-diagonal Woodbury elimination (zero dense
     `N × N_subj` matrix allocation). At transform time, returning subjects recover their learned
     random effects while unseen test subjects strictly receive `u = 0` for zero train/test leakage.
+
+    Parameters
+    ----------
+    n_passes : int, default=2
+        Number of Empirical-Bayes variance-component update passes when `solver="ridge_blup"`.
+    ridge_alpha : float, default=1e-2
+        Ridge regularization penalty applied to fixed biological covariate slopes `beta`.
+    solver : {"ridge_blup", "reml"}, default="ridge_blup"
+        - `"ridge_blup"`: Fast adaptive 2-pass Empirical-Bayes ridge-BLUP solver.
+        - `"reml"`: Exact block-diagonal Profile REML per feature (`minimize_scalar` for random
+          intercepts, `L-BFGS-B` over lower-triangular Cholesky `L` for random slopes).
     """
 
     def __init__(
@@ -133,7 +150,26 @@ class LongitudinalLMEEffects:
         c_tr: np.ndarray | None,
         slope_tr: np.ndarray | None = None,
     ) -> LongitudinalLMEEffects:
-        """Fit longitudinal fixed and subject random effects strictly on training data."""
+        """Fit longitudinal fixed effects and subject random effects strictly on training data.
+
+        Parameters
+        ----------
+        z_tr : ndarray of shape (n_samples, n_features)
+            Standardized training feature matrix.
+        sites_tr : ndarray of shape (n_samples,)
+            Training site identifiers.
+        subjects_tr : ndarray of shape (n_samples,)
+            Training subject identifiers.
+        c_tr : ndarray of shape (n_samples, n_covars) or None
+            Standardized biological covariate matrix.
+        slope_tr : ndarray of shape (n_samples,), optional
+            Optional numeric time/visit variable enabling `(1 + time | subject)` random slopes.
+
+        Returns
+        -------
+        LongitudinalLMEEffects
+            Fitted longitudinal effects model (`self`).
+        """
         uniq_sites = sorted(np.unique(sites_tr).tolist())
         site_to_idx = {s: i for i, s in enumerate(uniq_sites)}
         uniq_subjs = sorted(np.unique(subjects_tr).tolist())

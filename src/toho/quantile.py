@@ -1,4 +1,10 @@
-"""Marginal 1D Wasserstein-1 and Empirical-Bayes Shrink-Quantile barycenter maps."""
+"""Marginal 1D Wasserstein-1 and Empirical-Bayes Shrink-Quantile barycenter maps.
+
+Implements `QuantileBarycenterMap`, a strictly monotone, analytically invertible piecewise-linear
+per-feature quantile pushforward with IQR-bounded linear tail extrapolation, Empirical-Bayes
+shape shrinkage (`w_s = n_s / (n_s + shrinkage_n0)`), reference-site pinning, unseen-site knot
+adaptation (`adapt_site`), and pickle-free serialization.
+"""
 
 from __future__ import annotations
 
@@ -24,10 +30,20 @@ def _enforce_strictly_increasing(knots: np.ndarray) -> np.ndarray:
 class QuantileBarycenterMap:
     """Per-site monotone piecewise-linear quantile transport onto a barycenter or reference site.
 
-    When `shrinkage_n0 > 0`, shrinks each site's *standardized* nonlinear quantile shape toward
-    the pooled barycenter shape by `w_s = n_s / (n_s + shrinkage_n0)` while preserving site
-    location and scale. As `n_s << shrinkage_n0` the map collapses smoothly to a pure affine
-    shift; as `n_s >> shrinkage_n0` it converges to empirical 1D Wasserstein-1 quantile transport.
+    When `shrinkage_n0 > 0`, shrinks each site's standardized nonlinear quantile shape toward
+    the target barycenter shape by `w_s = n_s / (n_s + shrinkage_n0)` while preserving knot
+    location and scale `(k_mu, k_sd)`. As `n_s << shrinkage_n0` the map collapses smoothly to a
+    pure affine transform; as `n_s >> shrinkage_n0` it converges to exact empirical 1D W1 transport.
+
+    Parameters
+    ----------
+    n_quantiles : int, default=101
+        Number of uniform probability knots spanning `[0.01, 0.99]`.
+    shrinkage_n0 : float, default=0.0
+        Empirical-Bayes prior sample size controlling shape shrinkage (`0.0` disables shrinkage).
+    reference_site : str, optional
+        Canonical training site target (left identically unchanged); `None` uses the weighted
+        1D Wasserstein-1 quantile barycenter.
     """
 
     def __init__(

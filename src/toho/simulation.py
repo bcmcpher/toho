@@ -235,7 +235,18 @@ def _resolve_site_counts(
 
 @dataclass(frozen=True)
 class SimulationSpec:
-    """Composable specification for generating synthetic multi-site and longitudinal cohorts."""
+    """Composable specification for generating synthetic multi-site and longitudinal cohorts.
+
+    Controls study design (`cross_sectional`, `longitudinal_crossed`, `longitudinal_nested`,
+    `longitudinal_upgrades`), sample-size balance (`n_train_per_site`, `site_size_imbalance`,
+    `n_subjects_per_site`), biological signal complexity (cubic lifespan curves, heteroscedasticity,
+    age-varying network correlation `cov_drift`, SHASH non-Gaussianity, unobserved confounders,
+    multimodal subtypes, sparse clinical tail outliers), hierarchical/adversarial batch mechanisms
+    (`n_vendors`, sparse `site_affected_feature_frac`, HBR `site_age_slope_sd`, site SHASH skew/tails,
+    `bart_iqm_drift`, constrained domains), and real-world measurement imperfections (`qc_outlier_frac`,
+    `age_bin_width`, `site_mislabel_frac`, `lod_quantile`, `feature_scale_log10_sd`,
+    `collinear_feature_pairs`).
+    """
 
     # Study design & dimensions
     design: StudyDesign = "cross_sectional"
