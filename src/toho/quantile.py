@@ -1,0 +1,237 @@
+"""Marginal 1D Wasserstein-1 and Empirical-Bayes Shrink-Quantile barycenter maps."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+
+_EPS = 1e-8
+
+
+def _enforce_strictly_increasing(knots: np.ndarray) -> np.ndarray:
+    """Add an infinitesimal strictly-increasing ramp so piecewise linear inversion is exact."""
+    out = np.array(knots, dtype=np.float64, copy=True)
+    n_q, n_p = out.shape
+    for j in range(n_p):
+        col = out[:, j]
+        span = max(float(col[-1] - col[0]), 1e-6)
+        out[:, j] = col + np.linspace(0.0, 1e-6 * span, n_q)
+    return out
+
+
+class QuantileBarycenterMap:
+    """Per-site monotone piecewise-linear quantile transport onto a barycenter or reference site.
+
+    When `shrinkage_n0 > 0`, shrinks each site's *standardized* nonlinear quantile shape toward
+    the pooled barycenter shape by `w_s = n_s / (n_s + shrinkage_n0)` while preserving site
+    location and scale. As `n_s << shrinkage_n0` the map collapses smoothly to a pure affine
+    shift; as `n_s >> shrinkage_n0` it converges to empirical 1D Wasserstein-1 quantile transport.
+    """
+
+    def __init__(
+        self,
+        n_quantiles: int = 101,
+        shrinkage_n0: float = 0.0,
+        reference_site: str | None = None,
+    ) -> None:
+        self.n_quantiles = max(5, int(n_quantiles))
+        self.shrinkage_n0 = float(shrinkage_n0)
+        self.reference_site = reference_site
+
+        self.target_knots_: np.ndarray | None = None
+        self.site_knots_: dict[str, np.ndarray] = {}
+        self.site_counts_: dict[str, int] = {}
+        self.effective_shrinkage_weights_: dict[str, float] = {}
+        self.is_fitted_: bool = False
+
+    def fit(self, resid_tr: np.ndarray, sites_tr: np.ndarray) -> QuantileBarycenterMap:
+        """Learn per-site quantile knots and target (barycenter or reference_site) knots on train."""
+        q_grid = np.linspace(0.01, 0.99, self.n_quantiles, dtype=np.float64)
+        uniq_sites = sorted(np.unique(sites_tr).tolist())
+        if self.reference_site is not None and self.reference_site not in uniq_sites:
+            raise ValueError(
+                f"reference_site={self.reference_site!r} was not found in training sites {uniq_sites}."
+            )
+
+        site_knots: dict[str, np.ndarray] = {}
+        site_counts: dict[str, int] = {}
+        site_loc: dict[str, np.ndarray] = {}
+        site_scale: dict[str, np.ndarray] = {}
+        weights: list[float] = []
+        knot_stack: list[np.ndarray] = []
+
+        for s in uniq_sites:
+            xs = resid_tr[sites_tr == s]
+            n_s = int(xs.shape[0])
+            site_counts[s] = n_s
+            if n_s < 3:
+                kn = np.quantile(resid_tr, q_grid, axis=0)
+                mu_s = np.mean(xs, axis=0) if n_s >= 1 else np.mean(resid_tr, axis=0)
+                sd_s = np.std(resid_tr, axis=0)
+            else:
+                kn = np.quantile(xs, q_grid, axis=0)
+                mu_s = np.mean(xs, axis=0)
+                sd_s = np.std(xs, axis=0)
+            sd_s = np.where(sd_s > _EPS, sd_s, 1.0)
+            site_loc[s] = mu_s
+            site_scale[s] = sd_s
+            kn = _enforce_strictly_increasing(kn)
+            site_knots[s] = kn
+            knot_stack.append(kn)
+            weights.append(float(n_s))
+
+        w_arr = np.asarray(weights, dtype=np.float64)
+        w_arr /= np.sum(w_arr)
+        # Convex combination of strictly-increasing site_knots is strictly increasing
+        bary_knots = np.tensordot(w_arr, np.stack(knot_stack, axis=0), axes=(0, 0))
+
+        shrink_weights: dict[str, float] = {}
+        if self.shrinkage_n0 > 0.0:
+            b_mu = np.mean(bary_knots, axis=0, keepdims=True)
+            b_sd = np.std(bary_knots, axis=0, keepdims=True)
+            b_sd = np.where(b_sd > _EPS, b_sd, 1.0)
+            b_shape = (bary_knots - b_mu) / b_sd
+            for s in uniq_sites:
+                n_s_f = float(site_counts[s])
+                w_s = n_s_f / (n_s_f + self.shrinkage_n0)
+                shrink_weights[s] = w_s
+                kn = site_knots[s]
+                k_mu = np.mean(kn, axis=0, keepdims=True)
+                k_sd = np.std(kn, axis=0, keepdims=True)
+                k_sd = np.where(k_sd > _EPS, k_sd, 1.0)
+                s_shape = (kn - k_mu) / k_sd
+                shrunk_shape = w_s * s_shape + (1.0 - w_s) * b_shape
+                kn_new = site_loc[s][None, :] + site_scale[s][None, :] * shrunk_shape
+                site_knots[s] = _enforce_strictly_increasing(kn_new)
+        else:
+            for s in uniq_sites:
+                shrink_weights[s] = 1.0
+
+        self.site_knots_ = site_knots
+        self.site_counts_ = site_counts
+        self.effective_shrinkage_weights_ = shrink_weights
+        self.target_knots_ = (
+            site_knots[self.reference_site].copy()
+            if self.reference_site is not None
+            else bary_knots
+        )
+        self.is_fitted_ = True
+        return self
+
+    def _iqr_indices(self) -> tuple[int, int]:
+        q25 = int(round(0.25 * (self.n_quantiles - 1)))
+        q75 = int(round(0.75 * (self.n_quantiles - 1)))
+        return (q25, max(q75, q25 + 1))
+
+    def transform(self, resid: np.ndarray, sites: np.ndarray) -> np.ndarray:
+        """Apply monotone piecewise-linear quantile transport (unseen sites pass through unchanged)."""
+        if not self.is_fitted_ or self.target_knots_ is None:
+            raise RuntimeError("QuantileBarycenterMap must be fitted before transform().")
+
+        out = np.array(resid, dtype=np.float64, copy=True)
+        n_p = resid.shape[1]
+        q25, q75 = self._iqr_indices()
+        yk_all = self.target_knots_
+
+        for s, src_kn in self.site_knots_.items():
+            mask = sites == s
+            if not np.any(mask):
+                continue
+            xs = resid[mask]
+            mapped = np.empty_like(xs)
+            for j in range(n_p):
+                xk = src_kn[:, j]
+                yk = yk_all[:, j]
+                vals = xs[:, j]
+                m_j = np.interp(vals, xk, yk)
+                iqr_src = max(float(xk[q75] - xk[q25]), 1e-6)
+                iqr_dst = max(float(yk[q75] - yk[q25]), 1e-6)
+                tail_slope = float(np.clip(iqr_dst / iqr_src, 0.25, 4.0))
+                lo_m = vals < xk[0]
+                hi_m = vals > xk[-1]
+                if np.any(lo_m):
+                    m_j[lo_m] = yk[0] + tail_slope * (vals[lo_m] - xk[0])
+                if np.any(hi_m):
+                    m_j[hi_m] = yk[-1] + tail_slope * (vals[hi_m] - xk[-1])
+                mapped[:, j] = m_j
+            out[mask] = mapped
+        return out
+
+    def inverse_transform(self, resid_harm: np.ndarray, sites: np.ndarray) -> np.ndarray:
+        """Exact analytical inverse of `transform()` for all seen sites."""
+        if not self.is_fitted_ or self.target_knots_ is None:
+            raise RuntimeError("QuantileBarycenterMap must be fitted before inverse_transform().")
+
+        out = np.array(resid_harm, dtype=np.float64, copy=True)
+        n_p = resid_harm.shape[1]
+        q25, q75 = self._iqr_indices()
+        yk_all = self.target_knots_
+
+        for s, src_kn in self.site_knots_.items():
+            mask = sites == s
+            if not np.any(mask):
+                continue
+            ys = resid_harm[mask]
+            inv_mapped = np.empty_like(ys)
+            for j in range(n_p):
+                xk = src_kn[:, j]
+                yk = yk_all[:, j]
+                vals = ys[:, j]
+                inv_j = np.interp(vals, yk, xk)
+                iqr_src = max(float(xk[q75] - xk[q25]), 1e-6)
+                iqr_dst = max(float(yk[q75] - yk[q25]), 1e-6)
+                tail_slope = float(np.clip(iqr_dst / iqr_src, 0.25, 4.0))
+                lo_m = vals < yk[0]
+                hi_m = vals > yk[-1]
+                if np.any(lo_m):
+                    inv_j[lo_m] = xk[0] + (vals[lo_m] - yk[0]) / tail_slope
+                if np.any(hi_m):
+                    inv_j[hi_m] = xk[-1] + (vals[hi_m] - yk[-1]) / tail_slope
+                inv_mapped[:, j] = inv_j
+            out[mask] = inv_mapped
+        return out
+
+    def to_state(self) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+        """Serialize fitted quantile map into JSON metadata and float64 arrays."""
+        if not self.is_fitted_ or self.target_knots_ is None:
+            raise RuntimeError("Cannot serialize an unfitted QuantileBarycenterMap.")
+        site_names = sorted(self.site_knots_.keys())
+        meta: dict[str, Any] = {
+            "n_quantiles": self.n_quantiles,
+            "shrinkage_n0": self.shrinkage_n0,
+            "reference_site": self.reference_site,
+            "site_names": site_names,
+            "site_counts": {s: self.site_counts_[s] for s in site_names},
+            "effective_shrinkage_weights": {
+                s: self.effective_shrinkage_weights_[s] for s in site_names
+            },
+        }
+        arrays: dict[str, np.ndarray] = {
+            "q_target_knots": self.target_knots_,
+            "q_site_knots": np.stack([self.site_knots_[s] for s in site_names], axis=0),
+        }
+        return (meta, arrays)
+
+    @classmethod
+    def from_state(
+        cls,
+        meta: dict[str, Any],
+        arrays: dict[str, np.ndarray],
+    ) -> QuantileBarycenterMap:
+        """Reconstruct a fitted QuantileBarycenterMap from serialized state."""
+        obj = cls(
+            n_quantiles=int(meta["n_quantiles"]),
+            shrinkage_n0=float(meta["shrinkage_n0"]),
+            reference_site=meta["reference_site"],
+        )
+        site_names = list(meta["site_names"])
+        obj.target_knots_ = np.asarray(arrays["q_target_knots"], dtype=np.float64)
+        stacked = np.asarray(arrays["q_site_knots"], dtype=np.float64)
+        obj.site_knots_ = {s: stacked[i] for i, s in enumerate(site_names)}
+        obj.site_counts_ = {str(k): int(v) for k, v in meta["site_counts"].items()}
+        obj.effective_shrinkage_weights_ = {
+            str(k): float(v) for k, v in meta["effective_shrinkage_weights"].items()
+        }
+        obj.is_fitted_ = True
+        return obj

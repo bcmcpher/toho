@@ -1,0 +1,352 @@
+"""Biological covariate encoding (numeric, auto-categorical, cubic B-splines) and Ridge residualization."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from scipy.interpolate import BSpline
+from sklearn.preprocessing import SplineTransformer
+
+_EPS = 1e-8
+
+
+def _is_categorical_series(series: pd.Series) -> bool:
+    """Return True when a pandas Series should be treated as categorical rather than numeric."""
+    dtype = series.dtype
+    if isinstance(dtype, pd.CategoricalDtype):
+        return True
+    if pd.api.types.is_bool_dtype(dtype):
+        return True
+    return bool(pd.api.types.is_object_dtype(dtype) or pd.api.types.is_string_dtype(dtype))
+
+
+def _eval_bspline_linear_extrap(
+    x: np.ndarray,
+    knots: np.ndarray,
+    degree: int,
+    include_bias: bool = False,
+) -> np.ndarray:
+    """Evaluate a 1D B-spline basis with linear boundary extrapolation matching sklearn SplineTransformer."""
+    n_basis = len(knots) - degree - 1
+    eye = np.eye(n_basis, dtype=np.float64)
+    bspl = BSpline(knots, eye, degree, extrapolate=False)
+    bspl_d1 = bspl.derivative(1)
+
+    lo = float(knots[degree])
+    hi = float(knots[-degree - 1])
+    x_f = np.asarray(x, dtype=np.float64)
+    x_clip = np.clip(x_f, lo, hi)
+    basis = np.asarray(bspl(x_clip), dtype=np.float64)
+
+    lo_mask = x_f < lo
+    if np.any(lo_mask):
+        b_lo = np.asarray(bspl(lo), dtype=np.float64)
+        d_lo = np.asarray(bspl_d1(lo), dtype=np.float64)
+        basis[lo_mask] = b_lo[None, :] + (x_f[lo_mask] - lo)[:, None] * d_lo[None, :]
+
+    hi_mask = x_f > hi
+    if np.any(hi_mask):
+        b_hi = np.asarray(bspl(hi), dtype=np.float64)
+        d_hi = np.asarray(bspl_d1(hi), dtype=np.float64)
+        basis[hi_mask] = b_hi[None, :] + (x_f[hi_mask] - hi)[:, None] * d_hi[None, :]
+
+    if not include_bias:
+        basis = basis[:, :-1]
+    return basis
+
+
+class CovariateDesignEncoder:
+    """Strictly train-fitted design matrix encoder for numeric, categorical, and B-spline covariates.
+
+    Supports both DataFrame inputs (by column name) and raw 2D NumPy arrays, with
+    pickle-free serialization via `to_state()` / `from_state()`.
+    """
+
+    def __init__(
+        self,
+        covar_cols: Sequence[str] | None = None,
+        spline_cols: Sequence[str] | None = None,
+        n_knots: int = 4,
+    ) -> None:
+        self.covar_cols = list(covar_cols) if covar_cols is not None else []
+        self.spline_cols = list(spline_cols) if spline_cols is not None else []
+        self.n_knots = max(3, int(n_knots))
+
+        # Fitted state
+        self.array_mode_: bool = False
+        self.numeric_cols_: list[str] = []
+        self.numeric_mean_: np.ndarray | None = None
+        self.numeric_scale_: np.ndarray | None = None
+
+        self.cat_cols_: list[str] = []
+        self.cat_categories_: dict[str, list[str]] = {}
+        self.cat_mean_: np.ndarray | None = None
+        self.cat_scale_: np.ndarray | None = None
+
+        self.spline_cols_fitted_: list[str] = []
+        self.spline_knots_: list[np.ndarray] = []
+        self.spline_degree_: int = 3
+        self.spline_mean_: np.ndarray | None = None
+        self.spline_scale_: np.ndarray | None = None
+
+        self.n_features_out_: int = 0
+        self.is_fitted_: bool = False
+
+    def fit(self, data: pd.DataFrame | np.ndarray | None) -> CovariateDesignEncoder:
+        """Fit covariate scaling, categorical encodings, and B-spline knots strictly on training data."""
+        self.array_mode_ = False
+        self.numeric_cols_ = []
+        self.numeric_mean_ = None
+        self.numeric_scale_ = None
+        self.cat_cols_ = []
+        self.cat_categories_ = {}
+        self.cat_mean_ = None
+        self.cat_scale_ = None
+        self.spline_cols_fitted_ = []
+        self.spline_knots_ = []
+        self.spline_mean_ = None
+        self.spline_scale_ = None
+        self.n_features_out_ = 0
+
+        if data is None:
+            self.is_fitted_ = True
+            return self
+
+        if isinstance(data, np.ndarray):
+            arr = np.asarray(data, dtype=np.float64)
+            if arr.ndim == 1:
+                arr = arr[:, None]
+            if arr.shape[1] == 0:
+                self.is_fitted_ = True
+                return self
+            self.array_mode_ = True
+            self.numeric_mean_ = np.mean(arr, axis=0)
+            sd = np.std(arr, axis=0)
+            self.numeric_scale_ = np.where(sd > _EPS, sd, 1.0)
+            self.n_features_out_ = int(arr.shape[1])
+            self.is_fitted_ = True
+            return self
+
+        if not isinstance(data, pd.DataFrame):
+            raise TypeError(f"Expected DataFrame, ndarray, or None for covariates; got {type(data)!r}.")
+
+        sp_set = set(self.spline_cols)
+        lin_candidates = [c for c in self.covar_cols if c in data.columns and c not in sp_set]
+        sp_candidates = [c for c in self.spline_cols if c in data.columns]
+
+        for col in lin_candidates:
+            if _is_categorical_series(data[col]):
+                self.cat_cols_.append(col)
+            else:
+                self.numeric_cols_.append(col)
+
+        out_dim = 0
+        if self.numeric_cols_:
+            num_arr = data[self.numeric_cols_].to_numpy(dtype=np.float64)
+            self.numeric_mean_ = np.mean(num_arr, axis=0)
+            sd = np.std(num_arr, axis=0)
+            self.numeric_scale_ = np.where(sd > _EPS, sd, 1.0)
+            out_dim += int(num_arr.shape[1])
+
+        if self.cat_cols_:
+            cat_blocks: list[np.ndarray] = []
+            for col in self.cat_cols_:
+                vals = data[col].astype(str).to_numpy()
+                uniq = sorted(np.unique(vals).tolist())
+                # Drop first category as reference to avoid collinearity with site intercepts
+                kept = uniq[1:] if len(uniq) > 1 else []
+                self.cat_categories_[col] = kept
+                for cat_val in kept:
+                    cat_blocks.append((vals == cat_val).astype(np.float64)[:, None])
+            if cat_blocks:
+                cat_mat = np.hstack(cat_blocks)
+                self.cat_mean_ = np.mean(cat_mat, axis=0)
+                sd = np.std(cat_mat, axis=0)
+                self.cat_scale_ = np.where(sd > _EPS, sd, 1.0)
+                out_dim += int(cat_mat.shape[1])
+
+        if sp_candidates:
+            self.spline_cols_fitted_ = list(sp_candidates)
+            sp_raw = data[self.spline_cols_fitted_].to_numpy(dtype=np.float64)
+            st = SplineTransformer(
+                n_knots=self.n_knots,
+                degree=self.spline_degree_,
+                include_bias=False,
+                extrapolation="linear",
+            )
+            st.fit(sp_raw)
+            self.spline_knots_ = [np.asarray(bs.t, dtype=np.float64) for bs in st.bsplines_]
+            sp_blocks = [
+                _eval_bspline_linear_extrap(
+                    sp_raw[:, j],
+                    self.spline_knots_[j],
+                    self.spline_degree_,
+                    include_bias=False,
+                )
+                for j in range(len(self.spline_cols_fitted_))
+            ]
+            sp_mat = np.hstack(sp_blocks)
+            self.spline_mean_ = np.mean(sp_mat, axis=0)
+            sd = np.std(sp_mat, axis=0)
+            self.spline_scale_ = np.where(sd > _EPS, sd, 1.0)
+            out_dim += int(sp_mat.shape[1])
+
+        self.n_features_out_ = out_dim
+        self.is_fitted_ = True
+        return self
+
+    def transform(self, data: pd.DataFrame | np.ndarray | None) -> np.ndarray | None:
+        """Transform covariates using strictly train-fitted parameters."""
+        if not self.is_fitted_:
+            raise RuntimeError("CovariateDesignEncoder must be fitted before transform().")
+        if self.n_features_out_ == 0:
+            return None
+        if data is None:
+            raise ValueError("Covariates were provided at fit() time and must also be provided at transform().")
+
+        if self.array_mode_:
+            arr = np.asarray(data, dtype=np.float64)
+            if arr.ndim == 1:
+                arr = arr[:, None]
+            assert self.numeric_mean_ is not None and self.numeric_scale_ is not None
+            return np.asarray((arr - self.numeric_mean_) / self.numeric_scale_, dtype=np.float64)
+
+        if not isinstance(data, pd.DataFrame):
+            raise TypeError(f"Expected DataFrame matching fit() schema; got {type(data)!r}.")
+
+        parts: list[np.ndarray] = []
+
+        if self.numeric_cols_:
+            assert self.numeric_mean_ is not None and self.numeric_scale_ is not None
+            num_arr = data[self.numeric_cols_].to_numpy(dtype=np.float64)
+            parts.append((num_arr - self.numeric_mean_) / self.numeric_scale_)
+
+        if self.cat_cols_ and self.cat_mean_ is not None and self.cat_scale_ is not None:
+            cat_blocks: list[np.ndarray] = []
+            for col in self.cat_cols_:
+                vals = data[col].astype(str).to_numpy()
+                for cat_val in self.cat_categories_.get(col, []):
+                    cat_blocks.append((vals == cat_val).astype(np.float64)[:, None])
+            if cat_blocks:
+                cat_mat = np.hstack(cat_blocks)
+                parts.append((cat_mat - self.cat_mean_) / self.cat_scale_)
+
+        if self.spline_cols_fitted_:
+            assert self.spline_mean_ is not None and self.spline_scale_ is not None
+            sp_raw = data[self.spline_cols_fitted_].to_numpy(dtype=np.float64)
+            sp_blocks = [
+                _eval_bspline_linear_extrap(
+                    sp_raw[:, j],
+                    self.spline_knots_[j],
+                    self.spline_degree_,
+                    include_bias=False,
+                )
+                for j in range(len(self.spline_cols_fitted_))
+            ]
+            sp_mat = np.hstack(sp_blocks)
+            parts.append((sp_mat - self.spline_mean_) / self.spline_scale_)
+
+        return np.hstack(parts) if parts else None
+
+    def fit_transform(self, data: pd.DataFrame | np.ndarray | None) -> np.ndarray | None:
+        """Fit encoder on training data and return transformed covariate matrix."""
+        return self.fit(data).transform(data)
+
+    def to_state(self) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+        """Serialize fitted encoder into JSON-safe metadata + float64 NumPy arrays."""
+        meta: dict[str, Any] = {
+            "covar_cols": self.covar_cols,
+            "spline_cols": self.spline_cols,
+            "n_knots": self.n_knots,
+            "array_mode": self.array_mode_,
+            "numeric_cols": self.numeric_cols_,
+            "cat_cols": self.cat_cols_,
+            "cat_categories": self.cat_categories_,
+            "spline_cols_fitted": self.spline_cols_fitted_,
+            "spline_degree": self.spline_degree_,
+            "n_features_out": self.n_features_out_,
+            "n_spline_cols": len(self.spline_knots_),
+        }
+        arrays: dict[str, np.ndarray] = {}
+        if self.numeric_mean_ is not None and self.numeric_scale_ is not None:
+            arrays["cov_num_mean"] = self.numeric_mean_
+            arrays["cov_num_scale"] = self.numeric_scale_
+        if self.cat_mean_ is not None and self.cat_scale_ is not None:
+            arrays["cov_cat_mean"] = self.cat_mean_
+            arrays["cov_cat_scale"] = self.cat_scale_
+        if self.spline_mean_ is not None and self.spline_scale_ is not None:
+            arrays["cov_sp_mean"] = self.spline_mean_
+            arrays["cov_sp_scale"] = self.spline_scale_
+        for j, kn in enumerate(self.spline_knots_):
+            arrays[f"cov_sp_knots_{j}"] = kn
+        return (meta, arrays)
+
+    @classmethod
+    def from_state(
+        cls,
+        meta: dict[str, Any],
+        arrays: dict[str, np.ndarray],
+    ) -> CovariateDesignEncoder:
+        """Reconstruct a fitted CovariateDesignEncoder from serialized metadata and arrays."""
+        enc = cls(
+            covar_cols=meta["covar_cols"],
+            spline_cols=meta["spline_cols"],
+            n_knots=int(meta["n_knots"]),
+        )
+        enc.array_mode_ = bool(meta["array_mode"])
+        enc.numeric_cols_ = list(meta["numeric_cols"])
+        enc.cat_cols_ = list(meta["cat_cols"])
+        enc.cat_categories_ = {str(k): list(v) for k, v in meta["cat_categories"].items()}
+        enc.spline_cols_fitted_ = list(meta["spline_cols_fitted"])
+        enc.spline_degree_ = int(meta["spline_degree"])
+        enc.n_features_out_ = int(meta["n_features_out"])
+        if "cov_num_mean" in arrays:
+            enc.numeric_mean_ = np.asarray(arrays["cov_num_mean"], dtype=np.float64)
+            enc.numeric_scale_ = np.asarray(arrays["cov_num_scale"], dtype=np.float64)
+        if "cov_cat_mean" in arrays:
+            enc.cat_mean_ = np.asarray(arrays["cov_cat_mean"], dtype=np.float64)
+            enc.cat_scale_ = np.asarray(arrays["cov_cat_scale"], dtype=np.float64)
+        if "cov_sp_mean" in arrays:
+            enc.spline_mean_ = np.asarray(arrays["cov_sp_mean"], dtype=np.float64)
+            enc.spline_scale_ = np.asarray(arrays["cov_sp_scale"], dtype=np.float64)
+        n_sp = int(meta["n_spline_cols"])
+        enc.spline_knots_ = [
+            np.asarray(arrays[f"cov_sp_knots_{j}"], dtype=np.float64) for j in range(n_sp)
+        ]
+        enc.is_fitted_ = True
+        return enc
+
+
+def fit_covariate_effects(
+    x_tr: np.ndarray,
+    sites_tr: np.ndarray,
+    c_tr: np.ndarray | None,
+    ridge_alpha: float = 1e-2,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Estimate biological covariate slopes `beta` jointly with site fixed effects on train data.
+
+    Solves the ridge-regularized joint system `[Site_OH | C] theta = X` where only `C`
+    carries the `ridge_alpha` penalty (so site fixed effects are unpenalized), then returns
+    `(x_tr - c_tr @ beta, beta)`.
+    """
+    if c_tr is None or c_tr.shape[1] == 0:
+        return (x_tr.copy(), None)
+
+    uniq_sites = np.unique(sites_tr)
+    s_oh = np.column_stack([(sites_tr == s).astype(np.float64) for s in uniq_sites])
+    design = np.hstack([s_oh, c_tr])
+    n_s = s_oh.shape[1]
+    n_c = c_tr.shape[1]
+
+    reg = np.zeros((n_s + n_c, n_s + n_c), dtype=np.float64)
+    reg[n_s:, n_s:] = float(ridge_alpha) * np.eye(n_c, dtype=np.float64)
+    # Tiny numerical ridge on site block only if rank-deficient (e.g., degenerate dummy)
+    gram = design.T @ design + reg
+    gram[:n_s, :n_s] += 1e-10 * np.eye(n_s, dtype=np.float64)
+    theta = np.linalg.solve(gram, design.T @ x_tr)
+    beta = np.asarray(theta[n_s:, :], dtype=np.float64)
+    resid_tr = x_tr - c_tr @ beta
+    return (resid_tr, beta)

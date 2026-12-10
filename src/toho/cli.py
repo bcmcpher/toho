@@ -1,0 +1,231 @@
+"""Command-line interface for `toho` tabular harmonization and auditing."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Literal
+
+import pandas as pd
+
+from toho.diagnostics import audit_harmonization
+from toho.estimator import TohoHarmonizer
+from toho.transport import CovShrinkageMode
+
+
+def _read_table(path: Path) -> pd.DataFrame:
+    suf = path.suffix.lower()
+    if suf == ".csv":
+        return pd.read_csv(path)
+    if suf == ".parquet":
+        return pd.read_parquet(path)
+    return pd.read_csv(path, sep="\t")
+
+
+def _write_table(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    suf = path.suffix.lower()
+    if suf == ".csv":
+        df.to_csv(path, index=False)
+    elif suf == ".parquet":
+        df.to_parquet(path, index=False)
+    else:
+        df.to_csv(path, sep="\t", index=False)
+
+
+def _parse_csv_arg(value: str | None) -> list[str] | None:
+    if not value:
+        return None
+    items = [x.strip() for x in value.split(",") if x.strip()]
+    return items or None
+
+
+def _resolve_feature_cols(
+    df: pd.DataFrame,
+    features: str | None,
+    features_prefix: str | None,
+) -> list[str] | None:
+    if features:
+        return _parse_csv_arg(features)
+    if features_prefix:
+        matched = [str(c) for c in df.columns if str(c).startswith(features_prefix)]
+        if not matched:
+            raise ValueError(f"No columns matched --features-prefix={features_prefix!r}.")
+        return matched
+    return None
+
+
+def _parse_quantile_pre(val: str) -> bool | Literal["auto"]:
+    low = val.strip().lower()
+    if low == "auto":
+        return "auto"
+    if low in ("true", "1", "yes"):
+        return True
+    if low in ("false", "0", "no"):
+        return False
+    raise ValueError(f"Invalid --quantile-pre value {val!r}; expected auto, true, or false.")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level `toho` CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="toho",
+        description="Transport-Optimal Harmonization Operator (Regularized Bures-Wasserstein OT).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # fit-transform
+    p_ft = sub.add_parser("fit-transform", help="Fit harmonizer on a table and write harmonized output.")
+    p_ft.add_argument("--input", type=Path, required=True, help="Input .tsv, .csv, or .parquet table.")
+    p_ft.add_argument("--out", type=Path, required=True, help="Output harmonized table path.")
+    p_ft.add_argument("--features", type=str, default=None, help="Comma-separated feature column names.")
+    p_ft.add_argument(
+        "--features-prefix",
+        type=str,
+        default=None,
+        help="Select all columns starting with this prefix as features.",
+    )
+    p_ft.add_argument("--site-col", type=str, default="site_id", help="Site/batch column name.")
+    p_ft.add_argument("--covar-cols", type=str, default=None, help="Comma-separated covariate columns.")
+    p_ft.add_argument(
+        "--spline-cols",
+        type=str,
+        default=None,
+        help="Comma-separated numeric columns modeled with cubic B-splines.",
+    )
+    p_ft.add_argument("--subject-col", type=str, default=None, help="Optional subject ID column (longitudinal).")
+    p_ft.add_argument(
+        "--quantile-pre",
+        type=str,
+        default="auto",
+        help="Marginal quantile pre-alignment: auto (default), true, or false.",
+    )
+    p_ft.add_argument(
+        "--quantile-shrinkage-n0",
+        type=float,
+        default=25.0,
+        help="Empirical-Bayes quantile shrinkage prior n0 (0 = unshrunk W1 quantiles).",
+    )
+    p_ft.add_argument(
+        "--cov-shrinkage",
+        type=str,
+        choices=["double", "lw", "none"],
+        default="double",
+        help="Site covariance regularization mode.",
+    )
+    p_ft.add_argument(
+        "--reference-site",
+        type=str,
+        default=None,
+        help="Optional canonical reference site (default: Bures-Wasserstein barycenter).",
+    )
+    p_ft.add_argument("--save-model", type=Path, default=None, help="Optional path to save fitted .toho model.")
+    p_ft.add_argument("--audit-json", type=Path, default=None, help="Optional path to write JSON audit report.")
+    p_ft.add_argument(
+        "--no-classifiers",
+        action="store_true",
+        help="Skip OOS LR/RF site classifiers during audit for faster execution.",
+    )
+
+    # transform
+    p_tr = sub.add_parser("transform", help="Apply a previously saved `toho` model to a new table.")
+    p_tr.add_argument("--model", type=Path, required=True, help="Path to saved .toho / .npz / .joblib model.")
+    p_tr.add_argument("--input", type=Path, required=True, help="Input table to harmonize.")
+    p_tr.add_argument("--out", type=Path, required=True, help="Output harmonized table path.")
+
+    # audit
+    p_au = sub.add_parser("audit", help="Audit raw vs. harmonized tables and print/save diagnostics.")
+    p_au.add_argument("--raw", type=Path, required=True, help="Raw input table.")
+    p_au.add_argument("--harmonized", type=Path, required=True, help="Harmonized table.")
+    p_au.add_argument("--features", type=str, default=None, help="Comma-separated feature column names.")
+    p_au.add_argument("--features-prefix", type=str, default=None, help="Feature column prefix.")
+    p_au.add_argument("--site-col", type=str, default="site_id", help="Site/batch column name.")
+    p_au.add_argument("--covar-cols", type=str, default=None, help="Comma-separated biological covariates.")
+    p_au.add_argument("--out-json", type=Path, default=None, help="Optional JSON output path.")
+    p_au.add_argument("--no-classifiers", action="store_true", help="Skip OOS LR/RF site classifiers.")
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entry point for the `toho` CLI."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "fit-transform":
+        df = _read_table(args.input)
+        fcols = _resolve_feature_cols(df, args.features, args.features_prefix)
+        covars = _parse_csv_arg(args.covar_cols)
+        splines = _parse_csv_arg(args.spline_cols)
+        cov_shrink: CovShrinkageMode = args.cov_shrinkage
+
+        harm = TohoHarmonizer(
+            feature_cols=fcols,
+            site_col=args.site_col,
+            covar_cols=covars,
+            spline_cols=splines,
+            subject_col=args.subject_col,
+            quantile_pre=_parse_quantile_pre(args.quantile_pre),
+            quantile_shrinkage_n0=float(args.quantile_shrinkage_n0),
+            cov_shrinkage=cov_shrink,
+            reference_site=args.reference_site,
+        )
+        harm_df = harm.fit_transform(df)
+        assert isinstance(harm_df, pd.DataFrame)
+        _write_table(harm_df, args.out)
+
+        if args.save_model is not None:
+            harm.save(args.save_model)
+
+        if args.audit_json is not None:
+            audit = audit_harmonization(
+                df,
+                harm_df,
+                feature_cols=harm.feature_cols_,
+                site_col=args.site_col,
+                covar_cols=covars,
+                run_classifiers=not args.no_classifiers,
+                extra_warnings=harm.fit_warnings_,
+            )
+            args.audit_json.parent.mkdir(parents=True, exist_ok=True)
+            args.audit_json.write_text(json.dumps(audit.to_dict(), indent=2), encoding="utf-8")
+            print(audit.summary())
+        return 0
+
+    if args.command == "transform":
+        harm = TohoHarmonizer.load(args.model)
+        df = _read_table(args.input)
+        harm_df = harm.transform(df)
+        assert isinstance(harm_df, pd.DataFrame)
+        _write_table(harm_df, args.out)
+        return 0
+
+    if args.command == "audit":
+        raw_df = _read_table(args.raw)
+        harm_df = _read_table(args.harmonized)
+        fcols = _resolve_feature_cols(raw_df, args.features, args.features_prefix)
+        if fcols is None:
+            raise ValueError("Provide --features or --features-prefix for `toho audit`.")
+        covars = _parse_csv_arg(args.covar_cols)
+        audit = audit_harmonization(
+            raw_df,
+            harm_df,
+            feature_cols=fcols,
+            site_col=args.site_col,
+            covar_cols=covars,
+            run_classifiers=not args.no_classifiers,
+        )
+        print(audit.summary())
+        if args.out_json is not None:
+            args.out_json.parent.mkdir(parents=True, exist_ok=True)
+            args.out_json.write_text(json.dumps(audit.to_dict(), indent=2), encoding="utf-8")
+        return 0
+
+    parser.error(f"Unknown command: {args.command}")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
