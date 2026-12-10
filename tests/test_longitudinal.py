@@ -9,6 +9,7 @@ import pandas as pd
 
 from toho import TohoHarmonizer
 from toho.diagnostics import _mean_site_eta2
+from toho.longitudinal import LongitudinalLMEEffects
 
 
 def test_longitudinal_crossed_oos_isolation_and_save_load(tmp_path: Path) -> None:
@@ -130,3 +131,149 @@ def test_longitudinal_nested_preserves_within_subject_slopes() -> None:
 
     assert abs(float(np.mean(harm_slopes)) - float(np.mean(raw_slopes))) < 0.05
     assert float(np.corrcoef(raw_slopes, harm_slopes)[0, 1]) > 0.95
+
+
+def _dense_lme_reference(
+    z_tr: np.ndarray,
+    sites_tr: np.ndarray,
+    subjects_tr: np.ndarray,
+    c_tr: np.ndarray | None,
+    *,
+    n_passes: int = 2,
+    ridge_alpha: float = 1e-2,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Reference dense normal-equations implementation matching LongitudinalLMEEffects."""
+    uniq_sites = sorted(np.unique(sites_tr).tolist())
+    site_to_idx = {s: i for i, s in enumerate(uniq_sites)}
+    uniq_subjs = sorted(np.unique(subjects_tr).tolist())
+    subj_to_idx = {u: i for i, u in enumerate(uniq_subjs)}
+
+    n_tr, n_p = z_tr.shape
+    s_mat = np.zeros((n_tr, len(uniq_sites)), dtype=np.float64)
+    for i, s in enumerate(sites_tr):
+        s_mat[i, site_to_idx[s]] = 1.0
+    u_mat = np.zeros((n_tr, len(uniq_subjs)), dtype=np.float64)
+    for i, u in enumerate(subjects_tr):
+        u_mat[i, subj_to_idx[u]] = 1.0
+
+    n_s = s_mat.shape[1]
+    n_c = c_tr.shape[1] if c_tr is not None else 0
+    n_u = u_mat.shape[1]
+    design = np.hstack([s_mat, c_tr, u_mat]) if (c_tr is not None and n_c > 0) else np.hstack([s_mat, u_mat])
+
+    lambda_u = np.full(n_p, 1.0, dtype=np.float64)
+    gamma_hat = np.zeros((n_s, n_p), dtype=np.float64)
+    beta_hat = np.zeros((n_c, n_p), dtype=np.float64)
+    u_hat = np.zeros((n_u, n_p), dtype=np.float64)
+    var_e = np.ones(n_p, dtype=np.float64)
+    var_u = np.ones(n_p, dtype=np.float64)
+
+    xtx = design.T @ design
+    xty = design.T @ z_tr
+    for _ in range(n_passes):
+        for j in range(n_p):
+            reg = np.zeros(n_s + n_c + n_u, dtype=np.float64)
+            reg[:n_s] = 1e-4
+            if n_c > 0:
+                reg[n_s : n_s + n_c] = ridge_alpha
+            reg[n_s + n_c :] = float(np.clip(lambda_u[j], 0.1, 50.0))
+            sol = np.linalg.solve(xtx + np.diag(reg), xty[:, j])
+            gamma_hat[:, j] = sol[:n_s]
+            if n_c > 0:
+                beta_hat[:, j] = sol[n_s : n_s + n_c]
+            u_hat[:, j] = sol[n_s + n_c :]
+        counts_s = np.sum(s_mat, axis=0)[:, None]
+        g_mean = np.sum(gamma_hat * counts_s, axis=0, keepdims=True) / max(float(n_tr), 1.0)
+        gamma_hat = gamma_hat - g_mean
+        cov_part = c_tr @ beta_hat if (c_tr is not None and n_c > 0) else 0.0
+        resid_tr = z_tr - s_mat @ gamma_hat - u_mat @ u_hat - cov_part
+        var_e = np.var(resid_tr, axis=0) + 1e-4
+        var_u = np.var(u_hat, axis=0) + 1e-4
+        lambda_u = var_e / var_u
+
+    return (beta_hat, u_hat, lambda_u, var_e, var_u)
+
+
+def test_schur_complement_lme_matches_dense_reference_and_ridge_alpha(tmp_path: Path) -> None:
+    rng = np.random.default_rng(2026)
+    n_subjects = 35
+    n_features = 7
+    rows_z: list[np.ndarray] = []
+    rows_c: list[np.ndarray] = []
+    sites_list: list[str] = []
+    subjs_list: list[str] = []
+
+    for i in range(n_subjects):
+        # Mix crossed and nested visits
+        n_visits = int(rng.integers(2, 5))
+        u_i = rng.normal(0.0, 1.2, size=n_features)
+        for v in range(n_visits):
+            s_idx = (i + v) % 4 if i < 20 else i % 4
+            c_row = np.array([float(v), rng.normal()], dtype=np.float64)
+            z_row = u_i + (s_idx - 1.5) * 0.6 + c_row[0] * 0.3 - c_row[1] * 0.2 + rng.normal(0.0, 0.3, size=n_features)
+            rows_z.append(z_row)
+            rows_c.append(c_row)
+            sites_list.append(f"S{s_idx}")
+            subjs_list.append(f"sub_{i:03d}")
+
+    z_tr = np.vstack(rows_z)
+    c_tr = np.vstack(rows_c)
+    sites_tr = np.array(sites_list)
+    subjs_tr = np.array(subjs_list)
+
+    for ridge_alpha in (1e-3, 0.25):
+        lme = LongitudinalLMEEffects(n_passes=3, ridge_alpha=ridge_alpha).fit(z_tr, sites_tr, subjs_tr, c_tr)
+        ref_beta, ref_u, ref_lam, ref_ve, ref_vu = _dense_lme_reference(
+            z_tr, sites_tr, subjs_tr, c_tr, n_passes=3, ridge_alpha=ridge_alpha
+        )
+        assert lme.beta_ is not None and lme.subject_intercepts_ is not None
+        assert lme.lambda_u_ is not None and lme.var_e_ is not None and lme.var_u_ is not None
+        assert np.allclose(lme.beta_, ref_beta, atol=1e-10)
+        assert np.allclose(lme.subject_intercepts_, ref_u, atol=1e-10)
+        assert np.allclose(lme.lambda_u_, ref_lam, atol=1e-10)
+        assert np.allclose(lme.var_e_, ref_ve, atol=1e-10)
+        assert np.allclose(lme.var_u_, ref_vu, atol=1e-10)
+
+    # Verify ridge_alpha flows from TohoHarmonizer and survives save/load
+    fcols = [f"f_{j}" for j in range(n_features)]
+    df = pd.DataFrame(z_tr, columns=fcols)
+    df["site_id"] = sites_tr
+    df["subject_id"] = subjs_tr
+    df["time"] = c_tr[:, 0]
+
+    harm = TohoHarmonizer(
+        feature_cols=fcols,
+        site_col="site_id",
+        covar_cols=["time"],
+        subject_col="subject_id",
+        ridge_alpha=0.5,
+        quantile_pre=False,
+    ).fit(df)
+    assert harm.lme_ is not None
+    assert harm.lme_.ridge_alpha == 0.5
+
+    p = tmp_path / "lme_ridge.toho"
+    harm.save(p)
+    reloaded = TohoHarmonizer.load(p)
+    assert reloaded.lme_ is not None
+    assert reloaded.lme_.ridge_alpha == 0.5
+
+
+def test_longitudinal_large_subject_count_scales_cleanly() -> None:
+    rng = np.random.default_rng(314)
+    n_subjects = 400
+    visits = 3
+    n_features = 20
+    n_rows = n_subjects * visits
+    sites_tr = np.array([f"Site_{i % 5}" for i in range(n_rows)])
+    subjs_tr = np.repeat([f"S{i:04d}" for i in range(n_subjects)], visits)
+    c_tr = rng.normal(size=(n_rows, 3))
+    z_tr = rng.normal(size=(n_rows, n_features))
+
+    lme = LongitudinalLMEEffects(n_passes=2, ridge_alpha=1e-2).fit(z_tr, sites_tr, subjs_tr, c_tr)
+    assert lme.subject_intercepts_ is not None
+    assert lme.subject_intercepts_.shape == (n_subjects, n_features)
+    assert np.all(np.isfinite(lme.subject_intercepts_))
+    # Empty subject prediction returns (0, P)
+    empty_pred = lme.predict_subject_effects(np.array([], dtype=str), n_features)
+    assert empty_pred.shape == (0, n_features)

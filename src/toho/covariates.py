@@ -119,9 +119,13 @@ class CovariateDesignEncoder:
             arr = np.asarray(data, dtype=np.float64)
             if arr.ndim == 1:
                 arr = arr[:, None]
+            if arr.ndim != 2:
+                raise ValueError(f"Expected 1D or 2D covariate array; got shape {arr.shape}.")
             if arr.shape[1] == 0:
                 self.is_fitted_ = True
                 return self
+            if not np.all(np.isfinite(arr)):
+                raise ValueError("Covariate array contains NaN or Inf values.")
             self.array_mode_ = True
             self.numeric_mean_ = np.mean(arr, axis=0)
             sd = np.std(arr, axis=0)
@@ -133,9 +137,18 @@ class CovariateDesignEncoder:
         if not isinstance(data, pd.DataFrame):
             raise TypeError(f"Expected DataFrame, ndarray, or None for covariates; got {type(data)!r}.")
 
+        missing_cols = list(
+            dict.fromkeys(
+                [c for c in self.covar_cols if c not in data.columns]
+                + [c for c in self.spline_cols if c not in data.columns]
+            )
+        )
+        if missing_cols:
+            raise ValueError(f"Missing covariate/spline columns in DataFrame: {missing_cols}")
+
         sp_set = set(self.spline_cols)
-        lin_candidates = [c for c in self.covar_cols if c in data.columns and c not in sp_set]
-        sp_candidates = [c for c in self.spline_cols if c in data.columns]
+        lin_candidates = [c for c in self.covar_cols if c not in sp_set]
+        sp_candidates = list(self.spline_cols)
 
         for col in lin_candidates:
             if _is_categorical_series(data[col]):
@@ -146,6 +159,13 @@ class CovariateDesignEncoder:
         out_dim = 0
         if self.numeric_cols_:
             num_arr = data[self.numeric_cols_].to_numpy(dtype=np.float64)
+            if not np.all(np.isfinite(num_arr)):
+                bad = [
+                    c
+                    for j, c in enumerate(self.numeric_cols_)
+                    if not np.all(np.isfinite(num_arr[:, j]))
+                ]
+                raise ValueError(f"Numeric covariate columns contain NaN or Inf values: {bad}")
             self.numeric_mean_ = np.mean(num_arr, axis=0)
             sd = np.std(num_arr, axis=0)
             self.numeric_scale_ = np.where(sd > _EPS, sd, 1.0)
@@ -154,6 +174,10 @@ class CovariateDesignEncoder:
         if self.cat_cols_:
             cat_blocks: list[np.ndarray] = []
             for col in self.cat_cols_:
+                if bool(data[col].isna().any()):
+                    raise ValueError(
+                        f"Categorical covariate column {col!r} contains missing (NaN/None) values."
+                    )
                 vals = data[col].astype(str).to_numpy()
                 uniq = sorted(np.unique(vals).tolist())
                 # Drop first category as reference to avoid collinearity with site intercepts
@@ -171,6 +195,13 @@ class CovariateDesignEncoder:
         if sp_candidates:
             self.spline_cols_fitted_ = list(sp_candidates)
             sp_raw = data[self.spline_cols_fitted_].to_numpy(dtype=np.float64)
+            if not np.all(np.isfinite(sp_raw)):
+                bad = [
+                    c
+                    for j, c in enumerate(self.spline_cols_fitted_)
+                    if not np.all(np.isfinite(sp_raw[:, j]))
+                ]
+                raise ValueError(f"Spline covariate columns contain NaN or Inf values: {bad}")
             st = SplineTransformer(
                 n_knots=self.n_knots,
                 degree=self.spline_degree_,
@@ -211,22 +242,53 @@ class CovariateDesignEncoder:
             arr = np.asarray(data, dtype=np.float64)
             if arr.ndim == 1:
                 arr = arr[:, None]
+            if arr.ndim != 2:
+                raise ValueError(f"Expected 1D or 2D covariate array; got shape {arr.shape}.")
+            if arr.shape[1] != self.n_features_out_:
+                raise ValueError(
+                    f"Expected {self.n_features_out_} covariate columns, got {arr.shape[1]}."
+                )
+            if arr.shape[0] == 0:
+                return np.empty((0, self.n_features_out_), dtype=np.float64)
+            if not np.all(np.isfinite(arr)):
+                raise ValueError("Covariate array contains NaN or Inf values.")
             assert self.numeric_mean_ is not None and self.numeric_scale_ is not None
             return np.asarray((arr - self.numeric_mean_) / self.numeric_scale_, dtype=np.float64)
 
         if not isinstance(data, pd.DataFrame):
             raise TypeError(f"Expected DataFrame matching fit() schema; got {type(data)!r}.")
 
+        required_cols = list(
+            dict.fromkeys(self.numeric_cols_ + self.cat_cols_ + self.spline_cols_fitted_)
+        )
+        missing_cols = [c for c in required_cols if c not in data.columns]
+        if missing_cols:
+            raise ValueError(f"Missing covariate/spline columns in DataFrame: {missing_cols}")
+
+        if len(data) == 0:
+            return np.empty((0, self.n_features_out_), dtype=np.float64)
+
         parts: list[np.ndarray] = []
 
         if self.numeric_cols_:
             assert self.numeric_mean_ is not None and self.numeric_scale_ is not None
             num_arr = data[self.numeric_cols_].to_numpy(dtype=np.float64)
+            if not np.all(np.isfinite(num_arr)):
+                bad = [
+                    c
+                    for j, c in enumerate(self.numeric_cols_)
+                    if not np.all(np.isfinite(num_arr[:, j]))
+                ]
+                raise ValueError(f"Numeric covariate columns contain NaN or Inf values: {bad}")
             parts.append((num_arr - self.numeric_mean_) / self.numeric_scale_)
 
         if self.cat_cols_ and self.cat_mean_ is not None and self.cat_scale_ is not None:
             cat_blocks: list[np.ndarray] = []
             for col in self.cat_cols_:
+                if bool(data[col].isna().any()):
+                    raise ValueError(
+                        f"Categorical covariate column {col!r} contains missing (NaN/None) values."
+                    )
                 vals = data[col].astype(str).to_numpy()
                 for cat_val in self.cat_categories_.get(col, []):
                     cat_blocks.append((vals == cat_val).astype(np.float64)[:, None])
@@ -237,6 +299,13 @@ class CovariateDesignEncoder:
         if self.spline_cols_fitted_:
             assert self.spline_mean_ is not None and self.spline_scale_ is not None
             sp_raw = data[self.spline_cols_fitted_].to_numpy(dtype=np.float64)
+            if not np.all(np.isfinite(sp_raw)):
+                bad = [
+                    c
+                    for j, c in enumerate(self.spline_cols_fitted_)
+                    if not np.all(np.isfinite(sp_raw[:, j]))
+                ]
+                raise ValueError(f"Spline covariate columns contain NaN or Inf values: {bad}")
             sp_blocks = [
                 _eval_bspline_linear_extrap(
                     sp_raw[:, j],

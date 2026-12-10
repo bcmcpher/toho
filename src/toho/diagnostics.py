@@ -14,7 +14,10 @@ from sklearn.metrics import r2_score, roc_auc_score
 from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 
+from toho.covariates import CovariateDesignEncoder, fit_covariate_effects
+
 _EPS = 1e-8
+_MAX_MULTICLASS_CATEGORIES = 20
 
 
 def _mean_site_eta2(x: np.ndarray, sites: np.ndarray) -> float:
@@ -154,7 +157,8 @@ def _oos_covariate_score(
         return ("r2", float(r2_score(y, preds)))
 
     uniq = sorted(s_v.astype(str).unique().tolist())
-    if len(uniq) == 2:
+    n_classes = len(uniq)
+    if n_classes == 2:
         y_bin = (s_v.astype(str).to_numpy() == uniq[1]).astype(np.int64)
         min_c = int(min(np.sum(y_bin == 0), np.sum(y_bin == 1)))
         eff_splits = min(n_splits, min_c)
@@ -170,6 +174,27 @@ def _oos_covariate_score(
             clf.fit(x_tr, y_bin[tr_idx])
             probs[te_idx] = clf.predict_proba(x_te)[:, 1]
         return ("auc", float(roc_auc_score(y_bin, probs)))
+
+    if 2 < n_classes <= _MAX_MULTICLASS_CATEGORIES:
+        label_map = {val: idx for idx, val in enumerate(uniq)}
+        y_cat = np.array([label_map[v] for v in s_v.astype(str).to_numpy()], dtype=np.int64)
+        _, counts = np.unique(y_cat, return_counts=True)
+        eff_splits = min(n_splits, int(np.min(counts)))
+        if eff_splits < 2:
+            return ("ovr_auc", None)
+        skf = StratifiedKFold(n_splits=eff_splits, shuffle=True, random_state=random_state)
+        probs_mc = np.zeros((len(y_cat), n_classes), dtype=np.float64)
+        for tr_idx, te_idx in skf.split(x_v, y_cat):
+            sc = StandardScaler()
+            x_tr = sc.fit_transform(x_v[tr_idx])
+            x_te = sc.transform(x_v[te_idx])
+            clf = LogisticRegression(max_iter=1000, random_state=random_state)
+            clf.fit(x_tr, y_cat[tr_idx])
+            probs_mc[te_idx] = clf.predict_proba(x_te)
+        return (
+            "ovr_auc",
+            float(roc_auc_score(y_cat, probs_mc, multi_class="ovr", average="macro")),
+        )
 
     return ("skipped", None)
 
@@ -194,6 +219,8 @@ class HarmonizationAudit:
     oos_site_rf_auc_harmonized: float | None = None
     covar_preservation: dict[str, dict[str, Any]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    mean_site_eta2_adjusted_raw: float | None = None
+    mean_site_eta2_adjusted_harmonized: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary of all audit metrics."""
@@ -206,6 +233,8 @@ class HarmonizationAudit:
             "site_counts": self.site_counts,
             "mean_site_eta2_raw": self.mean_site_eta2_raw,
             "mean_site_eta2_harmonized": self.mean_site_eta2_harmonized,
+            "mean_site_eta2_adjusted_raw": self.mean_site_eta2_adjusted_raw,
+            "mean_site_eta2_adjusted_harmonized": self.mean_site_eta2_adjusted_harmonized,
             "cov_frob_raw": self.cov_frob_raw,
             "cov_frob_harmonized": self.cov_frob_harmonized,
             "oos_site_lr_auc_raw": self.oos_site_lr_auc_raw,
@@ -222,8 +251,18 @@ class HarmonizationAudit:
             f"toho Harmonization Audit (N={self.n_samples}, P={self.n_features}, sites={self.n_sites}, "
             f"min_n={self.min_site_n}, median_n={self.median_site_n:.1f})",
             f"  Mean Site eta^2 : {self.mean_site_eta2_raw:.4f} -> {self.mean_site_eta2_harmonized:.4f}",
-            f"  Cov Frobenius   : {self.cov_frob_raw:.4f} -> {self.cov_frob_harmonized:.4f}",
         ]
+        if (
+            self.mean_site_eta2_adjusted_raw is not None
+            and self.mean_site_eta2_adjusted_harmonized is not None
+        ):
+            lines.append(
+                f"  Adj Site eta^2  : {self.mean_site_eta2_adjusted_raw:.4f} -> "
+                f"{self.mean_site_eta2_adjusted_harmonized:.4f}"
+            )
+        lines.append(
+            f"  Cov Frobenius   : {self.cov_frob_raw:.4f} -> {self.cov_frob_harmonized:.4f}"
+        )
         if self.oos_site_lr_auc_raw is not None and self.oos_site_lr_auc_harmonized is not None:
             lines.append(
                 f"  OOS Site LR AUC : {self.oos_site_lr_auc_raw:.4f} -> {self.oos_site_lr_auc_harmonized:.4f}"
@@ -253,15 +292,29 @@ def audit_harmonization(
     site_col: str = "site_id",
     covar_cols: Sequence[str] | None = None,
     *,
+    spline_cols: Sequence[str] | None = None,
     n_splits: int = 5,
     random_state: int = 42,
     run_classifiers: bool = True,
     extra_warnings: Sequence[str] | None = None,
 ) -> HarmonizationAudit:
     """Audit site-effect removal, covariance alignment, and biological covariate preservation."""
+    if len(raw_df) != len(harmonized_df):
+        raise ValueError(
+            f"raw_df ({len(raw_df)} rows) and harmonized_df ({len(harmonized_df)} rows) must have the same length."
+        )
+    if site_col not in raw_df.columns:
+        raise ValueError(f"site_col={site_col!r} not found in raw_df.")
+    if bool(raw_df[site_col].isna().any()):
+        raise ValueError(f"site_col={site_col!r} in raw_df contains missing (NaN/None) values.")
+
     fcols = list(feature_cols)
     x_raw = raw_df[fcols].to_numpy(dtype=np.float64)
     x_harm = harmonized_df[fcols].to_numpy(dtype=np.float64)
+    if not np.all(np.isfinite(x_raw)):
+        raise ValueError("raw_df feature columns contain NaN or Inf values.")
+    if not np.all(np.isfinite(x_harm)):
+        raise ValueError("harmonized_df feature columns contain NaN or Inf values.")
     sites = raw_df[site_col].astype(str).to_numpy()
 
     uniq_sites, counts_arr = np.unique(sites, return_counts=True)
@@ -273,6 +326,26 @@ def audit_harmonization(
     eta2_harm = _mean_site_eta2(x_harm, sites)
     cov_raw = _mean_pairwise_cov_frob(x_raw, sites)
     cov_harm = _mean_pairwise_cov_frob(x_harm, sites)
+
+    # Covariate-adjusted (residual) site eta^2 via joint [Site | C] biological residualization
+    eta2_adj_raw: float | None = None
+    eta2_adj_harm: float | None = None
+    present_covs = [c for c in (covar_cols or []) if c in raw_df.columns]
+    present_splines = [c for c in (spline_cols or []) if c in raw_df.columns]
+    adj_cols = list(dict.fromkeys(present_covs + present_splines))
+    if adj_cols:
+        complete_mask = raw_df[adj_cols].notna().all(axis=1).to_numpy()
+        if int(np.sum(complete_mask)) >= 3:
+            sub_df = raw_df.loc[complete_mask].reset_index(drop=True)
+            c_mat = CovariateDesignEncoder(
+                covar_cols=present_covs,
+                spline_cols=present_splines,
+            ).fit_transform(sub_df)
+            if c_mat is not None and c_mat.shape[1] > 0:
+                r_raw, _ = fit_covariate_effects(x_raw[complete_mask], sites[complete_mask], c_mat)
+                r_harm, _ = fit_covariate_effects(x_harm[complete_mask], sites[complete_mask], c_mat)
+                eta2_adj_raw = _mean_site_eta2(r_raw, sites[complete_mask])
+                eta2_adj_harm = _mean_site_eta2(r_harm, sites[complete_mask])
 
     lr_raw: float | None = None
     lr_harm: float | None = None
@@ -324,4 +397,6 @@ def audit_harmonization(
         oos_site_rf_auc_harmonized=rf_harm,
         covar_preservation=covar_pres,
         warnings=audit_warnings,
+        mean_site_eta2_adjusted_raw=eta2_adj_raw,
+        mean_site_eta2_adjusted_harmonized=eta2_adj_harm,
     )

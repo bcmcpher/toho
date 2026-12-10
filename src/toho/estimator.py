@@ -11,6 +11,7 @@ from typing import Any, Literal, overload
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.utils.validation import check_is_fitted
 
 from toho.covariates import CovariateDesignEncoder, fit_covariate_effects
 from toho.diagnostics import HarmonizationAudit, audit_harmonization
@@ -19,7 +20,43 @@ from toho.quantile import QuantileBarycenterMap
 from toho.transport import BuresWassersteinMap, CovShrinkageMode
 
 _EPS = 1e-8
-_SCHEMA_VERSION = "0.1.0"
+_SCHEMA_VERSION = "0.1.1"
+_SUPPORTED_SCHEMA_MAJOR = 0
+_MAX_SUPPORTED_SCHEMA_MINOR = 1
+
+
+def _coerce_id_array(
+    values: pd.Series | Sequence[Any] | np.ndarray,
+    name: str,
+) -> np.ndarray:
+    """Validate that an identifier column/array has no missing values and return a string ndarray."""
+    if isinstance(values, pd.Series):
+        if bool(values.isna().any()):
+            raise ValueError(f"{name} contains missing (NaN/None) values.")
+        return values.astype(str).to_numpy()
+    arr_obj = np.asarray(values, dtype=object)
+    if bool(np.any(pd.isna(arr_obj))):
+        raise ValueError(f"{name} contains missing (NaN/None) values.")
+    return arr_obj.astype(str)
+
+
+def _validate_schema_version(raw_version: Any) -> tuple[int, int, int]:
+    """Parse and validate `.toho` archive schema version for compatibility."""
+    if not isinstance(raw_version, str):
+        raise ValueError(
+            f"Invalid or missing schema_version in toho model archive: {raw_version!r}."
+        )
+    parts = raw_version.strip().split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        raise ValueError(f"Malformed schema_version in toho model archive: {raw_version!r}.")
+    major, minor, patch = int(parts[0]), int(parts[1]), int(parts[2])
+    if major != _SUPPORTED_SCHEMA_MAJOR or minor > _MAX_SUPPORTED_SCHEMA_MINOR:
+        raise ValueError(
+            f"Unsupported toho model schema_version {raw_version!r}; "
+            f"this version of toho supports schema versions "
+            f"{_SUPPORTED_SCHEMA_MAJOR}.0.x–{_SUPPORTED_SCHEMA_MAJOR}.{_MAX_SUPPORTED_SCHEMA_MINOR}.x."
+        )
+    return (major, minor, patch)
 
 
 class TohoRegimeWarning(UserWarning):
@@ -118,22 +155,36 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                         raise ValueError("Could not auto-detect any numeric feature columns in DataFrame.")
             else:
                 fcols = list(self.feature_cols_)
+                missing = [c for c in fcols if c not in X.columns]
+                if missing:
+                    raise ValueError(f"Missing feature_cols in DataFrame: {missing}")
 
             x_arr = X[fcols].to_numpy(dtype=np.float64)
             if sites is not None:
-                s_arr = np.asarray(sites).astype(str)
+                s_arr = _coerce_id_array(sites, "sites")
+                if len(s_arr) != x_arr.shape[0]:
+                    raise ValueError(
+                        f"Length of sites ({len(s_arr)}) does not match X rows ({x_arr.shape[0]})."
+                    )
             else:
                 if self.site_col not in X.columns:
                     raise ValueError(f"site_col={self.site_col!r} not found in DataFrame.")
-                s_arr = X[self.site_col].astype(str).to_numpy()
+                s_arr = _coerce_id_array(X[self.site_col], f"site_col={self.site_col!r}")
 
             cov_obj: pd.DataFrame | np.ndarray | None = covars if covars is not None else X
 
             subj_arr: np.ndarray | None = None
             if subjects is not None:
-                subj_arr = np.asarray(subjects).astype(str)
-            elif self.subject_col is not None and self.subject_col in X.columns:
-                subj_arr = X[self.subject_col].astype(str).to_numpy()
+                subj_arr = _coerce_id_array(subjects, "subjects")
+                if len(subj_arr) != x_arr.shape[0]:
+                    raise ValueError(
+                        f"Length of subjects ({len(subj_arr)}) does not match X rows ({x_arr.shape[0]})."
+                    )
+            elif self.subject_col is not None:
+                if self.subject_col in X.columns:
+                    subj_arr = _coerce_id_array(X[self.subject_col], f"subject_col={self.subject_col!r}")
+                elif is_fit:
+                    raise ValueError(f"subject_col={self.subject_col!r} not found in DataFrame.")
             return (x_arr, s_arr, cov_obj, subj_arr, fcols)
 
         x_arr = np.asarray(X, dtype=np.float64)
@@ -141,10 +192,10 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             raise ValueError(f"Expected 2D feature array; got shape {x_arr.shape}.")
         if sites is None:
             raise ValueError("`sites` must be provided when passing a NumPy array to TohoHarmonizer.")
-        s_arr = np.asarray(sites).astype(str)
+        s_arr = _coerce_id_array(sites, "sites")
         if len(s_arr) != x_arr.shape[0]:
             raise ValueError(f"Length of sites ({len(s_arr)}) does not match X rows ({x_arr.shape[0]}).")
-        subj_arr = np.asarray(subjects).astype(str) if subjects is not None else None
+        subj_arr = _coerce_id_array(subjects, "subjects") if subjects is not None else None
         if subj_arr is not None and len(subj_arr) != x_arr.shape[0]:
             raise ValueError(
                 f"Length of subjects ({len(subj_arr)}) does not match X rows ({x_arr.shape[0]})."
@@ -165,6 +216,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         x_tr, sites_tr, cov_input, subjs_tr, fcols = self._resolve_inputs(
             X, sites=sites, covars=covars, subjects=subjects, is_fit=True
         )
+        if x_tr.shape[0] == 0:
+            raise ValueError("Input feature matrix X must contain at least one sample.")
         if not np.all(np.isfinite(x_tr)):
             raise ValueError("Input feature matrix contains NaN or Inf values.")
 
@@ -226,7 +279,10 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             self.long_sd_: np.ndarray | None = np.where(sd_g > _EPS, sd_g, 1.0)
             z0_tr = (x_tr - self.long_mu_) / self.long_sd_
 
-            self.lme_ = LongitudinalLMEEffects(n_passes=2).fit(z0_tr, sites_tr, subjs_tr, c_tr)
+            self.lme_ = LongitudinalLMEEffects(
+                n_passes=2,
+                ridge_alpha=self.ridge_alpha,
+            ).fit(z0_tr, sites_tr, subjs_tr, c_tr)
             self.beta_: np.ndarray | None = (
                 self.lme_.beta_
                 if (self.lme_.beta_ is not None and self.lme_.beta_.shape[0] > 0)
@@ -273,9 +329,11 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.is_fitted_: bool = True
         return self
 
+    def __sklearn_is_fitted__(self) -> bool:
+        return bool(getattr(self, "is_fitted_", False))
+
     def _check_is_fitted(self) -> None:
-        if not getattr(self, "is_fitted_", False):
-            raise RuntimeError("This TohoHarmonizer instance is not fitted yet. Call 'fit' first.")
+        check_is_fitted(self, "is_fitted_")
 
     def _format_output(
         self,
@@ -305,8 +363,12 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             raise ValueError(
                 f"Expected {self.n_features_in_} features, got {x_arr.shape[1]}."
             )
+        if not np.all(np.isfinite(x_arr)):
+            raise ValueError("Input feature matrix contains NaN or Inf values.")
 
         c_arr = self.covariate_encoder_.transform(cov_input)
+        if x_arr.shape[0] == 0:
+            return self._format_output(X, np.empty((0, self.n_features_in_), dtype=np.float64))
         cov_eff = (
             c_arr @ self.beta_
             if (c_arr is not None and self.beta_ is not None)
@@ -368,7 +430,15 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         x_harm, sites_arr, cov_input, subjs_arr, _ = self._resolve_inputs(
             X, sites=sites, covars=covars, subjects=subjects, is_fit=False
         )
+        if x_harm.shape[1] != self.n_features_in_:
+            raise ValueError(
+                f"Expected {self.n_features_in_} features, got {x_harm.shape[1]}."
+            )
+        if not np.all(np.isfinite(x_harm)):
+            raise ValueError("Input feature matrix contains NaN or Inf values.")
         c_arr = self.covariate_encoder_.transform(cov_input)
+        if x_harm.shape[0] == 0:
+            return self._format_output(X, np.empty((0, self.n_features_in_), dtype=np.float64))
         cov_eff = (
             c_arr @ self.beta_
             if (c_arr is not None and self.beta_ is not None)
@@ -507,7 +577,10 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         with np.load(in_path, allow_pickle=False) as data:
             arrays = {k: np.asarray(data[k]) for k in data.files}
 
+        if "__toho_meta_json__" not in arrays:
+            raise ValueError(f"Invalid or corrupted toho model archive {in_path}: missing metadata.")
         meta = json.loads(bytes(arrays["__toho_meta_json__"].tolist()).decode("utf-8"))
+        _validate_schema_version(meta.get("schema_version"))
         params = meta["params"]
         obj = cls(
             feature_cols=params["feature_cols"],
@@ -637,6 +710,7 @@ def harmonize_table(
         feature_cols=harm.feature_cols_,
         site_col=site_col,
         covar_cols=covar_cols,
+        spline_cols=spline_cols,
         run_classifiers=run_audit_classifiers,
         extra_warnings=harm.fit_warnings_,
     )

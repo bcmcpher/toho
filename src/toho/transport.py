@@ -52,9 +52,11 @@ def compute_bures_wasserstein_barycenter(
     weights: dict[str, float],
     n_iter: int = 12,
     floor: float = 1e-5,
+    tol: float = 1e-9,
 ) -> tuple[np.ndarray, float]:
     """Compute the weighted Bures-Wasserstein Fréchet barycenter via Alvarez-Esteban (2016) fixed-point iteration.
 
+    Stops early when relative Frobenius change `<= tol` (set `tol=0.0` to always run all `n_iter` steps).
     Returns `(bary_cov, last_rel_delta)`.
     """
     sites = sorted(site_covs.keys())
@@ -64,6 +66,7 @@ def compute_bures_wasserstein_barycenter(
         bary_cov += weights[s] * site_covs[s]
 
     last_delta = 0.0
+    tol_f = max(0.0, float(tol))
     for _ in range(max(1, int(n_iter))):
         prev = bary_cov
         b_sq, b_inv = sym_psd_sqrt(bary_cov, floor=floor)
@@ -76,6 +79,8 @@ def compute_bures_wasserstein_barycenter(
         bary_cov = 0.5 * (bary_cov + bary_cov.T)
         denom = max(float(linalg.norm(prev, ord="fro")), 1e-12)
         last_delta = float(linalg.norm(bary_cov - prev, ord="fro")) / denom
+        if tol_f > 0.0 and last_delta <= tol_f:
+            break
 
     return (bary_cov, last_delta)
 
@@ -96,6 +101,7 @@ class BuresWassersteinMap:
         cov_shrinkage: CovShrinkageMode = "double",
         reference_site: str | None = None,
         eig_floor: float = 1e-5,
+        tol: float = 1e-9,
     ) -> None:
         if cov_shrinkage not in ("double", "lw", "none"):
             raise ValueError(
@@ -105,6 +111,7 @@ class BuresWassersteinMap:
         self.cov_shrinkage: CovShrinkageMode = cov_shrinkage
         self.reference_site = reference_site
         self.eig_floor = float(eig_floor)
+        self.tol = max(0.0, float(tol))
 
         self.target_mean_: np.ndarray | None = None
         self.target_cov_: np.ndarray | None = None
@@ -174,6 +181,7 @@ class BuresWassersteinMap:
                 weights,
                 n_iter=self.n_iter,
                 floor=self.eig_floor,
+                tol=self.tol,
             )
 
         site_maps: dict[str, np.ndarray] = {}
@@ -238,6 +246,7 @@ class BuresWassersteinMap:
             "cov_shrinkage": self.cov_shrinkage,
             "reference_site": self.reference_site,
             "eig_floor": self.eig_floor,
+            "tol": self.tol,
             "barycenter_delta": self.barycenter_delta_,
             "site_names": site_names,
             "site_counts": {s: self.site_counts_[s] for s in site_names},
@@ -266,6 +275,7 @@ class BuresWassersteinMap:
             cov_shrinkage=meta["cov_shrinkage"],
             reference_site=meta["reference_site"],
             eig_floor=float(meta["eig_floor"]),
+            tol=float(meta.get("tol", 1e-9)),
         )
         site_names = list(meta["site_names"])
         obj.target_mean_ = np.asarray(arrays["bw_target_mean"], dtype=np.float64)

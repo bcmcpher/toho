@@ -10,6 +10,7 @@ from typing import Literal
 
 import pandas as pd
 
+from toho import __version__
 from toho.diagnostics import audit_harmonization
 from toho.estimator import TohoHarmonizer
 from toho.transport import CovShrinkageMode
@@ -74,6 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="toho",
         description="Transport-Optimal Harmonization Operator (Regularized Bures-Wasserstein OT).",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     # fit-transform
@@ -103,6 +105,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Marginal quantile pre-alignment: auto (default), true, or false.",
     )
     p_ft.add_argument(
+        "--quantile-auto-min-n",
+        type=int,
+        default=25,
+        help="Minimum per-site sample size required to auto-enable quantile pre-alignment.",
+    )
+    p_ft.add_argument(
         "--quantile-shrinkage-n0",
         type=float,
         default=25.0,
@@ -121,7 +129,25 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional canonical reference site (default: Bures-Wasserstein barycenter).",
     )
+    p_ft.add_argument("--n-knots", type=int, default=4, help="Number of B-spline knots for --spline-cols.")
+    p_ft.add_argument(
+        "--ridge-alpha",
+        type=float,
+        default=1e-2,
+        help="Ridge regularization strength for biological covariate slopes.",
+    )
+    p_ft.add_argument(
+        "--barycenter-iter",
+        type=int,
+        default=12,
+        help="Maximum fixed-point iterations for Bures-Wasserstein barycenter.",
+    )
     p_ft.add_argument("--save-model", type=Path, default=None, help="Optional path to save fitted .toho model.")
+    p_ft.add_argument(
+        "--audit",
+        action="store_true",
+        help="Run harmonization audit and print summary to stdout.",
+    )
     p_ft.add_argument("--audit-json", type=Path, default=None, help="Optional path to write JSON audit report.")
     p_ft.add_argument(
         "--no-classifiers",
@@ -143,6 +169,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--features-prefix", type=str, default=None, help="Feature column prefix.")
     p_au.add_argument("--site-col", type=str, default="site_id", help="Site/batch column name.")
     p_au.add_argument("--covar-cols", type=str, default=None, help="Comma-separated biological covariates.")
+    p_au.add_argument(
+        "--spline-cols",
+        type=str,
+        default=None,
+        help="Comma-separated numeric covariates modeled with cubic B-splines for adjusted eta^2.",
+    )
     p_au.add_argument("--out-json", type=Path, default=None, help="Optional JSON output path.")
     p_au.add_argument("--no-classifiers", action="store_true", help="Skip OOS LR/RF site classifiers.")
 
@@ -168,9 +200,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             spline_cols=splines,
             subject_col=args.subject_col,
             quantile_pre=_parse_quantile_pre(args.quantile_pre),
+            quantile_auto_min_n=int(args.quantile_auto_min_n),
             quantile_shrinkage_n0=float(args.quantile_shrinkage_n0),
             cov_shrinkage=cov_shrink,
             reference_site=args.reference_site,
+            n_knots=int(args.n_knots),
+            ridge_alpha=float(args.ridge_alpha),
+            barycenter_iter=int(args.barycenter_iter),
         )
         harm_df = harm.fit_transform(df)
         assert isinstance(harm_df, pd.DataFrame)
@@ -179,18 +215,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.save_model is not None:
             harm.save(args.save_model)
 
-        if args.audit_json is not None:
+        if args.audit or args.audit_json is not None:
             audit = audit_harmonization(
                 df,
                 harm_df,
                 feature_cols=harm.feature_cols_,
                 site_col=args.site_col,
                 covar_cols=covars,
+                spline_cols=splines,
                 run_classifiers=not args.no_classifiers,
                 extra_warnings=harm.fit_warnings_,
             )
-            args.audit_json.parent.mkdir(parents=True, exist_ok=True)
-            args.audit_json.write_text(json.dumps(audit.to_dict(), indent=2), encoding="utf-8")
+            if args.audit_json is not None:
+                args.audit_json.parent.mkdir(parents=True, exist_ok=True)
+                args.audit_json.write_text(json.dumps(audit.to_dict(), indent=2), encoding="utf-8")
             print(audit.summary())
         return 0
 
@@ -209,12 +247,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if fcols is None:
             raise ValueError("Provide --features or --features-prefix for `toho audit`.")
         covars = _parse_csv_arg(args.covar_cols)
+        splines = _parse_csv_arg(args.spline_cols)
         audit = audit_harmonization(
             raw_df,
             harm_df,
             feature_cols=fcols,
             site_col=args.site_col,
             covar_cols=covars,
+            spline_cols=splines,
             run_classifiers=not args.no_classifiers,
         )
         print(audit.summary())

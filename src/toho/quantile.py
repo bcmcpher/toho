@@ -10,13 +10,14 @@ _EPS = 1e-8
 
 
 def _enforce_strictly_increasing(knots: np.ndarray) -> np.ndarray:
-    """Add an infinitesimal strictly-increasing ramp so piecewise linear inversion is exact."""
+    """Add an infinitesimal strictly-increasing ramp when ties exist so piecewise inversion is exact."""
     out = np.array(knots, dtype=np.float64, copy=True)
     n_q, n_p = out.shape
     for j in range(n_p):
         col = out[:, j]
         span = max(float(col[-1] - col[0]), 1e-6)
-        out[:, j] = col + np.linspace(0.0, 1e-6 * span, n_q)
+        if np.any(np.diff(col) <= 1e-12 * span):
+            out[:, j] = col + np.linspace(0.0, 1e-6 * span, n_q)
     return out
 
 
@@ -56,8 +57,6 @@ class QuantileBarycenterMap:
 
         site_knots: dict[str, np.ndarray] = {}
         site_counts: dict[str, int] = {}
-        site_loc: dict[str, np.ndarray] = {}
-        site_scale: dict[str, np.ndarray] = {}
         weights: list[float] = []
         knot_stack: list[np.ndarray] = []
 
@@ -66,16 +65,10 @@ class QuantileBarycenterMap:
             n_s = int(xs.shape[0])
             site_counts[s] = n_s
             if n_s < 3:
-                kn = np.quantile(resid_tr, q_grid, axis=0)
                 mu_s = np.mean(xs, axis=0) if n_s >= 1 else np.mean(resid_tr, axis=0)
-                sd_s = np.std(resid_tr, axis=0)
+                kn = np.quantile(resid_tr, q_grid, axis=0) - np.mean(resid_tr, axis=0)[None, :] + mu_s[None, :]
             else:
                 kn = np.quantile(xs, q_grid, axis=0)
-                mu_s = np.mean(xs, axis=0)
-                sd_s = np.std(xs, axis=0)
-            sd_s = np.where(sd_s > _EPS, sd_s, 1.0)
-            site_loc[s] = mu_s
-            site_scale[s] = sd_s
             kn = _enforce_strictly_increasing(kn)
             site_knots[s] = kn
             knot_stack.append(kn)
@@ -102,7 +95,7 @@ class QuantileBarycenterMap:
                 k_sd = np.where(k_sd > _EPS, k_sd, 1.0)
                 s_shape = (kn - k_mu) / k_sd
                 shrunk_shape = w_s * s_shape + (1.0 - w_s) * b_shape
-                kn_new = site_loc[s][None, :] + site_scale[s][None, :] * shrunk_shape
+                kn_new = k_mu + k_sd * shrunk_shape
                 site_knots[s] = _enforce_strictly_increasing(kn_new)
         else:
             for s in uniq_sites:

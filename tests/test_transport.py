@@ -133,3 +133,29 @@ def test_reference_site_and_exact_inverse() -> None:
 
     with pytest.raises(ValueError, match="reference_site"):
         BuresWassersteinMap(reference_site="MISSING").fit(z, sites)
+
+
+def test_barycenter_early_stopping_and_degenerate_regimes() -> None:
+    rng = np.random.default_rng(17)
+    covs = {f"S{i}": _random_spd(rng, 4, scale=0.8 + 0.2 * i) for i in range(3)}
+    weights = {f"S{i}": 1.0 / 3.0 for i in range(3)}
+
+    bary_tol, delta_tol = compute_bures_wasserstein_barycenter(covs, weights, n_iter=50, tol=1e-9)
+    bary_full, delta_full = compute_bures_wasserstein_barycenter(covs, weights, n_iter=50, tol=0.0)
+    assert delta_tol <= 1e-9
+    assert delta_full <= 1e-9
+    assert np.allclose(bary_tol, bary_full, atol=1e-8)
+
+    # Single-feature (P=1) + ultra-small site (n_s=2 < 5) falls back to global cov with alpha=0.0
+    z_1d = np.concatenate([rng.normal(0.0, 1.0, (20, 1)), rng.normal(3.0, 0.5, (2, 1))], axis=0)
+    sites_1d = np.array(["A"] * 20 + ["Tiny"] * 2)
+    bw = BuresWassersteinMap(cov_shrinkage="double", tol=1e-10).fit(z_1d, sites_1d)
+    assert bw.site_blend_alphas_["Tiny"] == 0.0
+    assert bw.global_cov_ is not None
+    assert np.allclose(bw.site_covs_["Tiny"], bw.global_cov_, atol=1e-12)
+    z_h = bw.transform(z_1d, sites_1d)
+    assert np.allclose(bw.inverse_transform(z_h, sites_1d), z_1d, atol=1e-10)
+
+    # Single-site fit is exact identity
+    bw_single = BuresWassersteinMap().fit(z_1d[:20], sites_1d[:20])
+    assert np.allclose(bw_single.transform(z_1d[:20], sites_1d[:20]), z_1d[:20], atol=1e-12)
