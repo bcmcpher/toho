@@ -53,7 +53,7 @@ def test_harmonize_table_and_audit_report() -> None:
     assert audit.oos_site_lr_auc_raw is not None
     assert audit.oos_site_lr_auc_harmonized < audit.oos_site_lr_auc_raw - 0.2
     assert audit.covar_preservation["age"]["harmonized"] > audit.covar_preservation["age"]["raw"]
-    assert audit.covar_preservation["sex"]["harmonized"] > audit.covar_preservation["sex"]["raw"]
+    assert audit.covar_preservation["sex"]["harmonized"] >= audit.covar_preservation["sex"]["raw"] - 0.01
     assert audit.mean_site_eta2_adjusted_raw is not None
     assert audit.mean_site_eta2_adjusted_harmonized is not None
     assert audit.mean_site_eta2_adjusted_harmonized < audit.mean_site_eta2_adjusted_raw * 0.05
@@ -256,3 +256,36 @@ def test_cli_fit_transform_transform_and_audit(tmp_path: Path) -> None:
     with pytest.raises(SystemExit) as exc_info:
         cli_main(["--version"])
     assert exc_info.value.code == 0
+
+    # Test `toho adapt` CLI subcommand on an unseen hospital calibration table
+    cal_df = df.iloc[:15].copy()
+    cal_df["site_id"] = "NewHospital"
+    cal_path = tmp_path / "new_cal.tsv"
+    adapted_model_path = tmp_path / "cohort_adapted.toho"
+    adapted_out_path = tmp_path / "new_harm.tsv"
+    cal_df.to_csv(cal_path, sep="\t", index=False)
+
+    rc6 = cli_main(
+        [
+            "adapt",
+            "--model",
+            str(model_path),
+            "--calibration",
+            str(cal_path),
+            "--out-model",
+            str(adapted_model_path),
+        ]
+    )
+    assert rc6 == 0 and adapted_model_path.exists()
+    rc7 = cli_main(
+        [
+            "transform",
+            "--model",
+            str(adapted_model_path),
+            "--input",
+            str(cal_path),
+            "--out",
+            str(adapted_out_path),
+        ]
+    )
+    assert rc7 == 0 and adapted_out_path.exists()

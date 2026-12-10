@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Literal
 
 import numpy as np
@@ -11,10 +12,21 @@ from sklearn.covariance import LedoitWolf
 CovShrinkageMode = Literal["double", "lw", "none"]
 
 
+def _eigh_thread_context(dim: int) -> AbstractContextManager[Any]:
+    """Bound BLAS threads during small/medium symmetric eigendecompositions to avoid oversubscription."""
+    try:
+        from threadpoolctl import threadpool_limits  # type: ignore[import-untyped]
+    except Exception:
+        return nullcontext()
+    limit = 1 if dim <= 512 else 4
+    ctx: AbstractContextManager[Any] = threadpool_limits(limits=limit, user_api="blas")
+    return ctx
+
+
 def sym_psd_sqrt(mat: np.ndarray, floor: float = 1e-5) -> tuple[np.ndarray, np.ndarray]:
     """Return `(mat^{1/2}, mat^{-1/2})` for a symmetric PSD matrix with eigenvalue floor."""
     sym = 0.5 * (mat + mat.T)
-    evals, evecs = linalg.eigh(sym)
+    evals, evecs = linalg.eigh(sym, driver="evd", check_finite=False)
     evals = np.maximum(evals, floor)
     sq = (evecs * np.sqrt(evals)[None, :]) @ evecs.T
     inv_sq = (evecs * (1.0 / np.sqrt(evals))[None, :]) @ evecs.T
@@ -24,10 +36,26 @@ def sym_psd_sqrt(mat: np.ndarray, floor: float = 1e-5) -> tuple[np.ndarray, np.n
 def sym_psd_inv(mat: np.ndarray, floor: float = 1e-8) -> np.ndarray:
     """Return the symmetric inverse `mat^{-1}` of a symmetric positive-definite matrix."""
     sym = 0.5 * (mat + mat.T)
-    evals, evecs = linalg.eigh(sym)
+    evals, evecs = linalg.eigh(sym, driver="evd", check_finite=False)
     evals = np.maximum(evals, floor)
     inv_m = (evecs * (1.0 / evals)[None, :]) @ evecs.T
     return np.asarray(0.5 * (inv_m + inv_m.T), dtype=np.float64)
+
+
+def _monge_brenier_pair(
+    source_cov: np.ndarray,
+    target_cov: np.ndarray,
+    floor: float = 1e-5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute `(A, A^{-1})` jointly from two eigendecompositions instead of three."""
+    s_sq, s_inv = sym_psd_sqrt(source_cov, floor=floor)
+    mid, mid_inv = sym_psd_sqrt(s_sq @ target_cov @ s_sq, floor=floor)
+    a_mat = s_inv @ mid @ s_inv
+    a_inv = s_sq @ mid_inv @ s_sq
+    return (
+        np.asarray(0.5 * (a_mat + a_mat.T), dtype=np.float64),
+        np.asarray(0.5 * (a_inv + a_inv.T), dtype=np.float64),
+    )
 
 
 def monge_brenier_map(
@@ -41,10 +69,9 @@ def monge_brenier_map(
         `A = Sigma_s^{-1/2} (Sigma_s^{1/2} Sigma_t Sigma_s^{1/2})^{1/2} Sigma_s^{-1/2}`
     which satisfies `A Sigma_s A = Sigma_t` and minimizes `E[||Z - A Z||_2^2]`.
     """
-    s_sq, s_inv = sym_psd_sqrt(source_cov, floor=floor)
-    mid, _ = sym_psd_sqrt(s_sq @ target_cov @ s_sq, floor=floor)
-    a_mat = s_inv @ mid @ s_inv
-    return np.asarray(0.5 * (a_mat + a_mat.T), dtype=np.float64)
+    with _eigh_thread_context(source_cov.shape[0]):
+        a_mat, _ = _monge_brenier_pair(source_cov, target_cov, floor=floor)
+    return a_mat
 
 
 def compute_bures_wasserstein_barycenter(
@@ -67,20 +94,21 @@ def compute_bures_wasserstein_barycenter(
 
     last_delta = 0.0
     tol_f = max(0.0, float(tol))
-    for _ in range(max(1, int(n_iter))):
-        prev = bary_cov
-        b_sq, b_inv = sym_psd_sqrt(bary_cov, floor=floor)
-        inner_sum = np.zeros((n_p, n_p), dtype=np.float64)
-        for s in sites:
-            prod = b_sq @ site_covs[s] @ b_sq
-            p_sq, _ = sym_psd_sqrt(prod, floor=floor)
-            inner_sum += weights[s] * p_sq
-        bary_cov = b_inv @ (inner_sum @ inner_sum) @ b_inv
-        bary_cov = 0.5 * (bary_cov + bary_cov.T)
-        denom = max(float(linalg.norm(prev, ord="fro")), 1e-12)
-        last_delta = float(linalg.norm(bary_cov - prev, ord="fro")) / denom
-        if tol_f > 0.0 and last_delta <= tol_f:
-            break
+    with _eigh_thread_context(n_p):
+        for _ in range(max(1, int(n_iter))):
+            prev = bary_cov
+            b_sq, b_inv = sym_psd_sqrt(bary_cov, floor=floor)
+            inner_sum = np.zeros((n_p, n_p), dtype=np.float64)
+            for s in sites:
+                prod = b_sq @ site_covs[s] @ b_sq
+                p_sq, _ = sym_psd_sqrt(prod, floor=floor)
+                inner_sum += weights[s] * p_sq
+            bary_cov = b_inv @ (inner_sum @ inner_sum) @ b_inv
+            bary_cov = 0.5 * (bary_cov + bary_cov.T)
+            denom = max(float(linalg.norm(prev, ord="fro")), 1e-12)
+            last_delta = float(linalg.norm(bary_cov - prev, ord="fro")) / denom
+            if tol_f > 0.0 and last_delta <= tol_f:
+                break
 
     return (bary_cov, last_delta)
 
@@ -186,15 +214,15 @@ class BuresWassersteinMap:
 
         site_maps: dict[str, np.ndarray] = {}
         site_inv_maps: dict[str, np.ndarray] = {}
-        for s in uniq_sites:
-            if self.reference_site is not None and s == self.reference_site:
-                a_s = np.eye(n_p, dtype=np.float64)
-                a_inv = np.eye(n_p, dtype=np.float64)
-            else:
-                a_s = monge_brenier_map(site_covs[s], target_cov, floor=self.eig_floor)
-                a_inv = sym_psd_inv(a_s, floor=1e-10)
-            site_maps[s] = a_s
-            site_inv_maps[s] = a_inv
+        with _eigh_thread_context(n_p):
+            for s in uniq_sites:
+                if self.reference_site is not None and s == self.reference_site:
+                    a_s = np.eye(n_p, dtype=np.float64)
+                    a_inv = np.eye(n_p, dtype=np.float64)
+                else:
+                    a_s, a_inv = _monge_brenier_pair(site_covs[s], target_cov, floor=self.eig_floor)
+                site_maps[s] = a_s
+                site_inv_maps[s] = a_inv
 
         self.target_mean_ = np.asarray(target_mean, dtype=np.float64)
         self.target_cov_ = np.asarray(target_cov, dtype=np.float64)
@@ -207,6 +235,67 @@ class BuresWassersteinMap:
         self.site_blend_alphas_ = site_alphas
         self.barycenter_delta_ = bary_delta
         self.is_fitted_ = True
+        return self
+
+    def adapt_site(
+        self,
+        z_cal: np.ndarray,
+        site_name: str,
+        *,
+        overwrite: bool = False,
+    ) -> BuresWassersteinMap:
+        """Register a closed-form Monge-Brenier map for an unseen site using frozen target & global_cov.
+
+        Requires zero access to original training site rows and leaves all previously fitted
+        site maps and the target barycenter/reference completely unchanged.
+        """
+        if (
+            not self.is_fitted_
+            or self.target_mean_ is None
+            or self.target_cov_ is None
+            or self.global_cov_ is None
+        ):
+            raise RuntimeError("BuresWassersteinMap must be fitted before adapt_site().")
+        s_key = str(site_name)
+        if s_key in self.site_maps_ and not overwrite:
+            raise ValueError(
+                f"Site {s_key!r} is already registered; pass overwrite=True to replace its map."
+            )
+        z_arr = np.asarray(z_cal, dtype=np.float64)
+        n_p = int(self.target_mean_.shape[0])
+        if z_arr.ndim != 2 or z_arr.shape[1] != n_p:
+            raise ValueError(f"Expected 2D array with {n_p} features; got shape {z_arr.shape}.")
+        n_s = int(z_arr.shape[0])
+        if n_s == 0:
+            raise ValueError(f"Calibration batch for site {s_key!r} must contain at least one sample.")
+
+        mu_s = np.mean(z_arr, axis=0)
+        if n_s >= 5:
+            if self.cov_shrinkage == "none":
+                cov_s = np.atleast_2d(np.cov(z_arr, rowvar=False)) + 1e-4 * np.eye(n_p)
+                alpha = 1.0
+            else:
+                lw = LedoitWolf().fit(z_arr)
+                cov_lw = np.asarray(lw.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
+                if self.cov_shrinkage == "lw":
+                    cov_s = cov_lw
+                    alpha = 1.0
+                else:
+                    alpha = min(1.0, float(n_s) / float(max(2 * n_p, 12)))
+                    cov_s = alpha * cov_lw + (1.0 - alpha) * self.global_cov_
+        else:
+            cov_s = self.global_cov_.copy()
+            alpha = 0.0
+
+        with _eigh_thread_context(n_p):
+            a_s, a_inv = _monge_brenier_pair(cov_s, self.target_cov_, floor=self.eig_floor)
+
+        self.site_means_[s_key] = mu_s
+        self.site_covs_[s_key] = cov_s
+        self.site_maps_[s_key] = a_s
+        self.site_inv_maps_[s_key] = a_inv
+        self.site_counts_[s_key] = n_s
+        self.site_blend_alphas_[s_key] = alpha
         return self
 
     def transform(self, z: np.ndarray, sites: np.ndarray) -> np.ndarray:

@@ -112,6 +112,56 @@ class QuantileBarycenterMap:
         self.is_fitted_ = True
         return self
 
+    def adapt_site(
+        self,
+        resid_cal: np.ndarray,
+        site_name: str,
+        *,
+        min_n: int = 25,
+        overwrite: bool = False,
+    ) -> bool:
+        """Register Empirical-Bayes shrunk quantile knots for an unseen site when `n_cal >= min_n`.
+
+        Returns True if quantile knots were registered, or False if `n_cal < min_n` (in which case
+        the site safely passes through Stage 2 unchanged and relies on affine double-shrinkage BW-OT).
+        """
+        if not self.is_fitted_ or self.target_knots_ is None:
+            raise RuntimeError("QuantileBarycenterMap must be fitted before adapt_site().")
+        s_key = str(site_name)
+        if s_key in self.site_knots_ and not overwrite:
+            raise ValueError(
+                f"Site {s_key!r} is already registered in QuantileBarycenterMap; pass overwrite=True."
+            )
+        arr = np.asarray(resid_cal, dtype=np.float64)
+        n_s = int(arr.shape[0])
+        if n_s < int(min_n):
+            return False
+
+        q_grid = np.linspace(0.01, 0.99, self.n_quantiles, dtype=np.float64)
+        kn = _enforce_strictly_increasing(np.quantile(arr, q_grid, axis=0))
+
+        if self.shrinkage_n0 > 0.0:
+            t_mu = np.mean(self.target_knots_, axis=0, keepdims=True)
+            t_sd = np.std(self.target_knots_, axis=0, keepdims=True)
+            t_sd = np.where(t_sd > _EPS, t_sd, 1.0)
+            t_shape = (self.target_knots_ - t_mu) / t_sd
+
+            k_mu = np.mean(kn, axis=0, keepdims=True)
+            k_sd = np.std(kn, axis=0, keepdims=True)
+            k_sd = np.where(k_sd > _EPS, k_sd, 1.0)
+            s_shape = (kn - k_mu) / k_sd
+
+            w_s = float(n_s) / (float(n_s) + self.shrinkage_n0)
+            shrunk_shape = w_s * s_shape + (1.0 - w_s) * t_shape
+            kn = _enforce_strictly_increasing(k_mu + k_sd * shrunk_shape)
+        else:
+            w_s = 1.0
+
+        self.site_knots_[s_key] = kn
+        self.site_counts_[s_key] = n_s
+        self.effective_shrinkage_weights_[s_key] = w_s
+        return True
+
     def _iqr_indices(self) -> tuple[int, int]:
         q25 = int(round(0.25 * (self.n_quantiles - 1)))
         q75 = int(round(0.75 * (self.n_quantiles - 1)))

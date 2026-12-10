@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import warnings
 from collections.abc import Sequence
@@ -13,16 +14,20 @@ import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.utils.validation import check_is_fitted
 
-from toho.covariates import CovariateDesignEncoder, fit_covariate_effects
+from toho.covariates import (
+    CovariateDesignEncoder,
+    fit_covariate_and_site_effects,
+    fit_log_scale_effects,
+)
 from toho.diagnostics import HarmonizationAudit, audit_harmonization
 from toho.longitudinal import LongitudinalLMEEffects
 from toho.quantile import QuantileBarycenterMap
 from toho.transport import BuresWassersteinMap, CovShrinkageMode
 
 _EPS = 1e-8
-_SCHEMA_VERSION = "0.1.1"
+_SCHEMA_VERSION = "0.2.0"
 _SUPPORTED_SCHEMA_MAJOR = 0
-_MAX_SUPPORTED_SCHEMA_MINOR = 1
+_MAX_SUPPORTED_SCHEMA_MINOR = 2
 
 
 def _coerce_id_array(
@@ -59,6 +64,29 @@ def _validate_schema_version(raw_version: Any) -> tuple[int, int, int]:
     return (major, minor, patch)
 
 
+def _compute_site_skew_excess(resid: np.ndarray, sites: np.ndarray) -> float:
+    """Return max across sites of mean_feature(|skewness|) above Gaussian sampling floor sqrt(6/n_s)."""
+    uniq_sites = np.unique(sites)
+    if len(uniq_sites) == 0 or resid.shape[1] == 0:
+        return 0.0
+    best = 0.0
+    for s in uniq_sites:
+        xs = resid[sites == s]
+        n_s = int(xs.shape[0])
+        if n_s < 4:
+            continue
+        centered = xs - np.mean(xs, axis=0, keepdims=True)
+        m2 = np.mean(centered**2, axis=0)
+        m3 = np.mean(centered**3, axis=0)
+        valid = m2 > (_EPS**2)
+        sk = np.zeros(resid.shape[1], dtype=np.float64)
+        sk[valid] = np.abs(m3[valid] / (m2[valid] ** 1.5))
+        excess_s = float(np.mean(sk)) - float(np.sqrt(6.0 / float(n_s)))
+        if excess_s > best:
+            best = excess_s
+    return best
+
+
 class TohoRegimeWarning(UserWarning):
     """Warning emitted when small-N site counts trigger a harmonization regime guardrail."""
 
@@ -91,6 +119,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         subject_col: str | None = None,
         quantile_pre: bool | Literal["auto"] = "auto",
         quantile_auto_min_n: int = 25,
+        quantile_auto_min_skew: float = 0.35,
         n_quantiles: int = 101,
         quantile_shrinkage_n0: float = 25.0,
         cov_shrinkage: CovShrinkageMode = "double",
@@ -98,6 +127,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         n_knots: int = 4,
         ridge_alpha: float = 1e-2,
         barycenter_iter: int = 12,
+        heteroscedastic: bool = False,
+        scale_ridge_alpha: float = 1.0,
+        scale_log_clip: float = 2.0,
         return_features_only: bool = False,
     ) -> None:
         self.feature_cols = feature_cols
@@ -107,6 +139,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.subject_col = subject_col
         self.quantile_pre = quantile_pre
         self.quantile_auto_min_n = quantile_auto_min_n
+        self.quantile_auto_min_skew = quantile_auto_min_skew
         self.n_quantiles = n_quantiles
         self.quantile_shrinkage_n0 = quantile_shrinkage_n0
         self.cov_shrinkage = cov_shrinkage
@@ -114,6 +147,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.n_knots = n_knots
         self.ridge_alpha = ridge_alpha
         self.barycenter_iter = barycenter_iter
+        self.heteroscedastic = heteroscedastic
+        self.scale_ridge_alpha = scale_ridge_alpha
+        self.scale_log_clip = scale_log_clip
         self.return_features_only = return_features_only
 
     def _resolve_inputs(
@@ -233,10 +269,12 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         }
         min_site_n = int(np.min(counts_arr)) if len(counts_arr) > 0 else 0
 
-        # Resolve quantile_pre regime guardrail
+        # Resolve quantile_pre sample-size regime guardrail (skewness check runs after Stage 1/1b)
+        check_auto_skew = False
         if self.quantile_pre == "auto":
             if min_site_n >= int(self.quantile_auto_min_n):
                 use_quantile = True
+                check_auto_skew = float(self.quantile_auto_min_skew) > 0.0
             else:
                 use_quantile = False
                 msg = (
@@ -260,7 +298,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             raise ValueError(
                 f"quantile_pre must be True, False, or 'auto'; got {self.quantile_pre!r}."
             )
-        self.quantile_active_: bool = use_quantile
+        self.quantile_skew_excess_: float = 0.0
 
         # Stage 1: Biological covariate encoding (+ optional longitudinal LME random intercepts)
         self.covariate_encoder_ = CovariateDesignEncoder(
@@ -295,14 +333,57 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             )
             u_tr_eff = self.lme_.predict_subject_effects(subjs_tr, x_tr.shape[1])
             resid_tr = z0_tr - cov_tr_eff - u_tr_eff
+            site_intercepts = self.lme_.site_effects_
         else:
             self.long_mu_ = None
             self.long_sd_ = None
-            resid_tr, self.beta_ = fit_covariate_effects(
+            resid_tr, self.beta_, site_intercepts = fit_covariate_and_site_effects(
                 x_tr, sites_tr, c_tr, ridge_alpha=self.ridge_alpha
             )
 
+        # Stage 1b: Optional heteroscedastic biological log-scale whitening (BW-OT-LS)
+        self.heteroscedastic_active_: bool = False
+        self.scale_beta_: np.ndarray | None = None
+        self.scale_target_intercept_: np.ndarray | None = None
+        self.scale_site_offsets_: dict[str, np.ndarray] = {}
+        if self.heteroscedastic and c_tr is not None and c_tr.shape[1] > 0:
+            if self.reference_site is not None:
+                if self.reference_site not in site_intercepts:
+                    raise ValueError(
+                        f"reference_site={self.reference_site!r} was not found in training sites "
+                        f"{sorted(site_intercepts.keys())}."
+                    )
+                target_int = site_intercepts[self.reference_site].copy()
+            else:
+                n_tot_f = float(x_tr.shape[0])
+                target_int = np.zeros(x_tr.shape[1], dtype=np.float64)
+                for s, g_s in site_intercepts.items():
+                    target_int += (float(self.site_counts_[s]) / n_tot_f) * g_s
+
+            site_offsets = {s: g_s - target_int for s, g_s in site_intercepts.items()}
+            offset_mat = self._lookup_scale_offsets(sites_tr, site_offsets, x_tr.shape[1])
+            e_tr = resid_tr - offset_mat - target_int[None, :]
+            scale_beta = fit_log_scale_effects(
+                e_tr,
+                sites_tr,
+                c_tr,
+                ridge_alpha=self.scale_ridge_alpha,
+                log_clip=self.scale_log_clip,
+            )
+            if scale_beta is not None:
+                self.heteroscedastic_active_ = True
+                self.scale_beta_ = scale_beta
+                self.scale_target_intercept_ = target_int
+                self.scale_site_offsets_ = site_offsets
+                sigma_bio_tr = self._predict_bio_scale(c_tr)
+                resid_tr = e_tr / sigma_bio_tr
+
         # Stage 2: Optional 1D Wasserstein / Empirical-Bayes Shrink-Quantile marginal alignment
+        if check_auto_skew:
+            self.quantile_skew_excess_ = _compute_site_skew_excess(resid_tr, sites_tr)
+            use_quantile = self.quantile_skew_excess_ >= float(self.quantile_auto_min_skew)
+        self.quantile_active_: bool = use_quantile
+
         if self.quantile_active_:
             self.quantile_map_: QuantileBarycenterMap | None = QuantileBarycenterMap(
                 n_quantiles=self.n_quantiles,
@@ -334,6 +415,24 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
 
     def _check_is_fitted(self) -> None:
         check_is_fitted(self, "is_fitted_")
+
+    @staticmethod
+    def _lookup_scale_offsets(
+        sites: np.ndarray,
+        site_offsets: dict[str, np.ndarray],
+        n_features: int,
+    ) -> np.ndarray:
+        out = np.zeros((len(sites), n_features), dtype=np.float64)
+        for s, off in site_offsets.items():
+            mask = sites == s
+            if np.any(mask):
+                out[mask] = off
+        return out
+
+    def _predict_bio_scale(self, c_arr: np.ndarray | None) -> np.ndarray:
+        assert self.scale_beta_ is not None and c_arr is not None
+        log_var = np.clip(c_arr @ self.scale_beta_, -2.0 * self.scale_log_clip, 2.0 * self.scale_log_clip)
+        return np.asarray(np.exp(0.5 * log_var), dtype=np.float64)
 
     def _format_output(
         self,
@@ -388,12 +487,24 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             u_eff = None
             resid = x_arr - cov_eff
 
+        sigma_bio: np.ndarray | None = None
+        if self.heteroscedastic_active_ and self.scale_target_intercept_ is not None:
+            sigma_bio = self._predict_bio_scale(c_arr)
+            offset_mat = self._lookup_scale_offsets(
+                sites_arr, self.scale_site_offsets_, x_arr.shape[1]
+            )
+            resid = (resid - offset_mat - self.scale_target_intercept_[None, :]) / sigma_bio
+
         if self.quantile_active_ and self.quantile_map_ is not None:
             resid = self.quantile_map_.transform(resid, sites_arr)
 
         z = (resid - self.resid_mean_) / self.resid_scale_
         z_harm = self.bw_map_.transform(z, sites_arr)
         resid_harm = z_harm * self.resid_scale_ + self.resid_mean_
+
+        if self.heteroscedastic_active_ and self.scale_target_intercept_ is not None:
+            assert sigma_bio is not None
+            resid_harm = resid_harm * sigma_bio + self.scale_target_intercept_[None, :]
 
         if self.use_longitudinal_:
             assert self.long_mu_ is not None and self.long_sd_ is not None and u_eff is not None
@@ -458,12 +569,24 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             u_eff = None
             resid_harm = x_harm - cov_eff
 
+        sigma_bio: np.ndarray | None = None
+        if self.heteroscedastic_active_ and self.scale_target_intercept_ is not None:
+            sigma_bio = self._predict_bio_scale(c_arr)
+            resid_harm = (resid_harm - self.scale_target_intercept_[None, :]) / sigma_bio
+
         z_harm = (resid_harm - self.resid_mean_) / self.resid_scale_
         z_rec = self.bw_map_.inverse_transform(z_harm, sites_arr)
         resid_rec = z_rec * self.resid_scale_ + self.resid_mean_
 
         if self.quantile_active_ and self.quantile_map_ is not None:
             resid_rec = self.quantile_map_.inverse_transform(resid_rec, sites_arr)
+
+        if self.heteroscedastic_active_ and self.scale_target_intercept_ is not None:
+            assert sigma_bio is not None
+            offset_mat = self._lookup_scale_offsets(
+                sites_arr, self.scale_site_offsets_, x_harm.shape[1]
+            )
+            resid_rec = resid_rec * sigma_bio + offset_mat + self.scale_target_intercept_[None, :]
 
         if self.use_longitudinal_:
             assert self.long_mu_ is not None and self.long_sd_ is not None and u_eff is not None
@@ -478,6 +601,120 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         del input_features
         self._check_is_fitted()
         return np.asarray(self.feature_cols_, dtype=object)
+
+    def adapt_unseen_site(
+        self,
+        X_cal: pd.DataFrame | np.ndarray,
+        *,
+        site_name: str | None = None,
+        sites: Sequence[Any] | np.ndarray | None = None,
+        covars: pd.DataFrame | np.ndarray | None = None,
+        subjects: Sequence[Any] | np.ndarray | None = None,
+        allow_quantile: bool = True,
+        overwrite: bool = False,
+        inplace: bool = False,
+    ) -> TohoHarmonizer:
+        """Calibrate one or more unseen sites onto the frozen barycenter/reference using a small calibration batch.
+
+        Uses frozen biological mean/scale parameters, global Ledoit-Wolf covariance, and target
+        barycenter without requiring access to original training sites. Leaves all previously
+        fitted sites and the target distribution completely unchanged.
+
+        Parameters
+        ----------
+        X_cal : DataFrame or ndarray
+            Calibration observations from one or more unseen sites.
+        site_name : str, optional
+            If provided, treats all rows in `X_cal` as belonging to this single site identifier
+            (overrides `site_col` / `sites`).
+        allow_quantile : bool, default=True
+            If True and this harmonizer has an active quantile map, registers shrunk quantile
+            knots for any adapted site with `n_cal >= quantile_auto_min_n`.
+        overwrite : bool, default=False
+            If False, raises `ValueError` if an adapted site is already registered.
+        inplace : bool, default=False
+            If False (default), returns an adapted deep copy without mutating `self`.
+        """
+        self._check_is_fitted()
+        target = self if inplace else copy.deepcopy(self)
+
+        eff_sites: Sequence[Any] | np.ndarray | None = sites
+        if site_name is not None:
+            n_rows = len(X_cal)
+            eff_sites = np.full(n_rows, str(site_name), dtype=object)
+
+        x_cal, sites_cal, cov_input, subjs_cal, _ = target._resolve_inputs(
+            X_cal, sites=eff_sites, covars=covars, subjects=subjects, is_fit=False
+        )
+        if x_cal.shape[0] == 0:
+            raise ValueError("Calibration batch X_cal must contain at least one sample.")
+        if x_cal.shape[1] != target.n_features_in_:
+            raise ValueError(
+                f"Expected {target.n_features_in_} features, got {x_cal.shape[1]}."
+            )
+        if not np.all(np.isfinite(x_cal)):
+            raise ValueError("Calibration feature matrix contains NaN or Inf values.")
+
+        c_cal = target.covariate_encoder_.transform(cov_input)
+        cov_eff = (
+            c_cal @ target.beta_
+            if (c_cal is not None and target.beta_ is not None)
+            else np.zeros_like(x_cal)
+        )
+
+        if target.use_longitudinal_:
+            assert target.long_mu_ is not None and target.long_sd_ is not None and target.lme_ is not None
+            z0 = (x_cal - target.long_mu_) / target.long_sd_
+            u_eff = (
+                target.lme_.predict_subject_effects(subjs_cal, x_cal.shape[1])
+                if subjs_cal is not None
+                else np.zeros_like(z0)
+            )
+            resid_all = z0 - cov_eff - u_eff
+        else:
+            resid_all = x_cal - cov_eff
+
+        sigma_bio_all: np.ndarray | None = (
+            target._predict_bio_scale(c_cal)
+            if (target.heteroscedastic_active_ and target.scale_target_intercept_ is not None)
+            else None
+        )
+
+        uniq_cal_sites = sorted(np.unique(sites_cal).tolist())
+        for s in uniq_cal_sites:
+            if s in target.bw_map_.site_maps_ and not overwrite:
+                raise ValueError(
+                    f"Site {s!r} is already registered in TohoHarmonizer; pass overwrite=True to replace."
+                )
+
+        for s in uniq_cal_sites:
+            mask = sites_cal == s
+            resid_s = resid_all[mask]
+            n_s = int(resid_s.shape[0])
+
+            if target.heteroscedastic_active_ and target.scale_target_intercept_ is not None:
+                assert sigma_bio_all is not None
+                offset_s = np.mean(resid_s, axis=0) - target.scale_target_intercept_
+                target.scale_site_offsets_[s] = offset_s
+                resid_s = (
+                    resid_s - offset_s[None, :] - target.scale_target_intercept_[None, :]
+                ) / sigma_bio_all[mask]
+
+            if allow_quantile and target.quantile_active_ and target.quantile_map_ is not None:
+                registered = target.quantile_map_.adapt_site(
+                    resid_s,
+                    s,
+                    min_n=target.quantile_auto_min_n,
+                    overwrite=overwrite,
+                )
+                if registered:
+                    resid_s = target.quantile_map_.transform(resid_s, np.full(n_s, s))
+
+            z_s = (resid_s - target.resid_mean_) / target.resid_scale_
+            target.bw_map_.adapt_site(z_s, s, overwrite=overwrite)
+            target.site_counts_[s] = n_s
+
+        return target
 
     def save(self, path: str | Path) -> Path:
         """Serialize fitted harmonizer to disk.
@@ -521,6 +758,20 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             arrays["long_mu"] = self.long_mu_
             arrays["long_sd"] = self.long_sd_
 
+        scale_meta: dict[str, Any] | None = None
+        if (
+            self.heteroscedastic_active_
+            and self.scale_beta_ is not None
+            and self.scale_target_intercept_ is not None
+        ):
+            scale_sites = sorted(self.scale_site_offsets_.keys())
+            scale_meta = {"site_names": scale_sites}
+            arrays["scale_beta"] = self.scale_beta_
+            arrays["scale_target_intercept"] = self.scale_target_intercept_
+            arrays["scale_site_offsets"] = np.stack(
+                [self.scale_site_offsets_[s] for s in scale_sites], axis=0
+            )
+
         meta: dict[str, Any] = {
             "schema_version": _SCHEMA_VERSION,
             "params": {
@@ -531,6 +782,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 "subject_col": self.subject_col,
                 "quantile_pre": self.quantile_pre,
                 "quantile_auto_min_n": self.quantile_auto_min_n,
+                "quantile_auto_min_skew": self.quantile_auto_min_skew,
                 "n_quantiles": self.n_quantiles,
                 "quantile_shrinkage_n0": self.quantile_shrinkage_n0,
                 "cov_shrinkage": self.cov_shrinkage,
@@ -538,6 +790,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 "n_knots": self.n_knots,
                 "ridge_alpha": self.ridge_alpha,
                 "barycenter_iter": self.barycenter_iter,
+                "heteroscedastic": self.heteroscedastic,
+                "scale_ridge_alpha": self.scale_ridge_alpha,
+                "scale_log_clip": self.scale_log_clip,
                 "return_features_only": self.return_features_only,
             },
             "fitted": {
@@ -545,7 +800,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 "n_features_in_": self.n_features_in_,
                 "site_counts_": self.site_counts_,
                 "quantile_active_": self.quantile_active_,
+                "quantile_skew_excess_": self.quantile_skew_excess_,
                 "use_longitudinal_": self.use_longitudinal_,
+                "heteroscedastic_active_": self.heteroscedastic_active_,
                 "fit_warnings_": self.fit_warnings_,
                 "has_beta": self.beta_ is not None,
             },
@@ -553,6 +810,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             "bw_map": bw_meta,
             "quantile_map": q_meta,
             "lme": lme_meta,
+            "scale_model": scale_meta,
         }
         meta_bytes = np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8)
         arrays["__toho_meta_json__"] = meta_bytes
@@ -590,6 +848,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             subject_col=params["subject_col"],
             quantile_pre=params["quantile_pre"],
             quantile_auto_min_n=int(params["quantile_auto_min_n"]),
+            quantile_auto_min_skew=float(params.get("quantile_auto_min_skew", 0.0)),
             n_quantiles=int(params["n_quantiles"]),
             quantile_shrinkage_n0=float(params["quantile_shrinkage_n0"]),
             cov_shrinkage=params["cov_shrinkage"],
@@ -597,6 +856,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             n_knots=int(params["n_knots"]),
             ridge_alpha=float(params["ridge_alpha"]),
             barycenter_iter=int(params["barycenter_iter"]),
+            heteroscedastic=bool(params.get("heteroscedastic", False)),
+            scale_ridge_alpha=float(params.get("scale_ridge_alpha", 1.0)),
+            scale_log_clip=float(params.get("scale_log_clip", 2.0)),
             return_features_only=bool(params["return_features_only"]),
         )
         fitted = meta["fitted"]
@@ -604,7 +866,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         obj.n_features_in_ = int(fitted["n_features_in_"])
         obj.site_counts_ = {str(k): int(v) for k, v in fitted["site_counts_"].items()}
         obj.quantile_active_ = bool(fitted["quantile_active_"])
+        obj.quantile_skew_excess_ = float(fitted.get("quantile_skew_excess_", 0.0))
         obj.use_longitudinal_ = bool(fitted["use_longitudinal_"])
+        obj.heteroscedastic_active_ = bool(fitted.get("heteroscedastic_active_", False))
         obj.fit_warnings_ = list(fitted["fit_warnings_"])
 
         obj.resid_mean_ = np.asarray(arrays["resid_mean"], dtype=np.float64)
@@ -628,6 +892,20 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             obj.long_mu_ = None
             obj.long_sd_ = None
 
+        scale_meta = meta.get("scale_model")
+        if scale_meta is not None:
+            scale_sites = list(scale_meta["site_names"])
+            offs = np.asarray(arrays["scale_site_offsets"], dtype=np.float64)
+            obj.scale_beta_ = np.asarray(arrays["scale_beta"], dtype=np.float64)
+            obj.scale_target_intercept_ = np.asarray(
+                arrays["scale_target_intercept"], dtype=np.float64
+            )
+            obj.scale_site_offsets_ = {s: offs[i] for i, s in enumerate(scale_sites)}
+        else:
+            obj.scale_beta_ = None
+            obj.scale_target_intercept_ = None
+            obj.scale_site_offsets_ = {}
+
         obj.is_fitted_ = True
         return obj
 
@@ -649,6 +927,8 @@ def harmonize_table(
     quantile_shrinkage_n0: float = 25.0,
     cov_shrinkage: CovShrinkageMode = "double",
     reference_site: str | None = None,
+    heteroscedastic: bool = False,
+    scale_ridge_alpha: float = 1.0,
     return_diagnostics: Literal[False] = False,
     run_audit_classifiers: bool = True,
 ) -> pd.DataFrame: ...
@@ -667,6 +947,8 @@ def harmonize_table(
     quantile_shrinkage_n0: float = 25.0,
     cov_shrinkage: CovShrinkageMode = "double",
     reference_site: str | None = None,
+    heteroscedastic: bool = False,
+    scale_ridge_alpha: float = 1.0,
     return_diagnostics: Literal[True],
     run_audit_classifiers: bool = True,
 ) -> tuple[pd.DataFrame, HarmonizationAudit]: ...
@@ -684,6 +966,8 @@ def harmonize_table(
     quantile_shrinkage_n0: float = 25.0,
     cov_shrinkage: CovShrinkageMode = "double",
     reference_site: str | None = None,
+    heteroscedastic: bool = False,
+    scale_ridge_alpha: float = 1.0,
     return_diagnostics: bool = False,
     run_audit_classifiers: bool = True,
 ) -> pd.DataFrame | tuple[pd.DataFrame, HarmonizationAudit]:
@@ -698,6 +982,8 @@ def harmonize_table(
         quantile_shrinkage_n0=quantile_shrinkage_n0,
         cov_shrinkage=cov_shrinkage,
         reference_site=reference_site,
+        heteroscedastic=heteroscedastic,
+        scale_ridge_alpha=scale_ridge_alpha,
     )
     harm_out = harm.fit_transform(df)
     assert isinstance(harm_out, pd.DataFrame)

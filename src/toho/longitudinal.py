@@ -21,6 +21,7 @@ class LongitudinalLMEEffects:
         self.ridge_alpha = float(ridge_alpha)
 
         self.beta_: np.ndarray | None = None
+        self.site_effects_: dict[str, np.ndarray] = {}
         self.subject_to_idx_: dict[str, int] = {}
         self.subject_intercepts_: np.ndarray | None = None
         self.lambda_u_: np.ndarray | None = None
@@ -117,6 +118,7 @@ class LongitudinalLMEEffects:
             lambda_u = var_e / var_u
 
         self.beta_ = beta_hat
+        self.site_effects_ = {s: gamma_hat[i].copy() for i, s in enumerate(uniq_sites)}
         self.subject_to_idx_ = subj_to_idx
         self.subject_intercepts_ = u_hat
         self.lambda_u_ = lambda_u

@@ -142,6 +142,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=12,
         help="Maximum fixed-point iterations for Bures-Wasserstein barycenter.",
     )
+    p_ft.add_argument(
+        "--heteroscedastic",
+        action="store_true",
+        help="Enable BW-OT-LS biological log-scale preservation across covariates.",
+    )
+    p_ft.add_argument(
+        "--scale-ridge-alpha",
+        type=float,
+        default=1.0,
+        help="Ridge regularization for BW-OT-LS biological log-scale slopes.",
+    )
     p_ft.add_argument("--save-model", type=Path, default=None, help="Optional path to save fitted .toho model.")
     p_ft.add_argument(
         "--audit",
@@ -160,6 +171,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--model", type=Path, required=True, help="Path to saved .toho / .npz / .joblib model.")
     p_tr.add_argument("--input", type=Path, required=True, help="Input table to harmonize.")
     p_tr.add_argument("--out", type=Path, required=True, help="Output harmonized table path.")
+
+    # adapt
+    p_ad = sub.add_parser(
+        "adapt",
+        help="Calibrate one or more unseen sites onto a frozen `toho` model using a local calibration table.",
+    )
+    p_ad.add_argument("--model", type=Path, required=True, help="Path to frozen .toho / .npz / .joblib model.")
+    p_ad.add_argument("--calibration", type=Path, required=True, help="Calibration table for unseen site(s).")
+    p_ad.add_argument("--out-model", type=Path, required=True, help="Output path for the adapted model.")
+    p_ad.add_argument(
+        "--site-name",
+        type=str,
+        default=None,
+        help="Optional single site name overriding site_col in the calibration table.",
+    )
+    p_ad.add_argument(
+        "--no-quantile",
+        action="store_true",
+        help="Disable quantile knot registration for adapted sites (use affine double-shrinkage BW-OT only).",
+    )
+    p_ad.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow overwriting an already-registered site map.",
+    )
 
     # audit
     p_au = sub.add_parser("audit", help="Audit raw vs. harmonized tables and print/save diagnostics.")
@@ -207,6 +243,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             n_knots=int(args.n_knots),
             ridge_alpha=float(args.ridge_alpha),
             barycenter_iter=int(args.barycenter_iter),
+            heteroscedastic=bool(args.heteroscedastic),
+            scale_ridge_alpha=float(args.scale_ridge_alpha),
         )
         harm_df = harm.fit_transform(df)
         assert isinstance(harm_df, pd.DataFrame)
@@ -238,6 +276,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         harm_df = harm.transform(df)
         assert isinstance(harm_df, pd.DataFrame)
         _write_table(harm_df, args.out)
+        return 0
+
+    if args.command == "adapt":
+        harm = TohoHarmonizer.load(args.model)
+        cal_df = _read_table(args.calibration)
+        adapted = harm.adapt_unseen_site(
+            cal_df,
+            site_name=args.site_name,
+            allow_quantile=not args.no_quantile,
+            overwrite=bool(args.overwrite),
+            inplace=False,
+        )
+        adapted.save(args.out_model)
         return 0
 
     if args.command == "audit":

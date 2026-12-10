@@ -401,10 +401,27 @@ def fit_covariate_effects(
     carries the `ridge_alpha` penalty (so site fixed effects are unpenalized), then returns
     `(x_tr - c_tr @ beta, beta)`.
     """
-    if c_tr is None or c_tr.shape[1] == 0:
-        return (x_tr.copy(), None)
+    resid_tr, beta, _ = fit_covariate_and_site_effects(
+        x_tr, sites_tr, c_tr, ridge_alpha=ridge_alpha
+    )
+    return (resid_tr, beta)
 
-    uniq_sites = np.unique(sites_tr)
+
+def fit_covariate_and_site_effects(
+    x_tr: np.ndarray,
+    sites_tr: np.ndarray,
+    c_tr: np.ndarray | None,
+    ridge_alpha: float = 1e-2,
+) -> tuple[np.ndarray, np.ndarray | None, dict[str, np.ndarray]]:
+    """Jointly estimate site fixed intercepts `gamma_s` and biological slopes `beta`.
+
+    Returns `(x_tr - c_tr @ beta, beta, site_intercepts)`.
+    """
+    uniq_sites = sorted(np.unique(sites_tr).tolist())
+    if c_tr is None or c_tr.shape[1] == 0:
+        site_means = {s: np.mean(x_tr[sites_tr == s], axis=0) for s in uniq_sites}
+        return (x_tr.copy(), None, site_means)
+
     s_oh = np.column_stack([(sites_tr == s).astype(np.float64) for s in uniq_sites])
     design = np.hstack([s_oh, c_tr])
     n_s = s_oh.shape[1]
@@ -416,6 +433,76 @@ def fit_covariate_effects(
     gram = design.T @ design + reg
     gram[:n_s, :n_s] += 1e-10 * np.eye(n_s, dtype=np.float64)
     theta = np.linalg.solve(gram, design.T @ x_tr)
+    gamma = np.asarray(theta[:n_s, :], dtype=np.float64)
     beta = np.asarray(theta[n_s:, :], dtype=np.float64)
+    site_intercepts = {s: gamma[i].copy() for i, s in enumerate(uniq_sites)}
     resid_tr = x_tr - c_tr @ beta
-    return (resid_tr, beta)
+    return (resid_tr, beta, site_intercepts)
+
+
+def fit_log_scale_effects(
+    e_tr: np.ndarray,
+    sites_tr: np.ndarray,
+    c_tr: np.ndarray | None,
+    *,
+    ridge_alpha: float = 1.0,
+    max_iter: int = 12,
+    tol: float = 1e-6,
+    log_clip: float = 2.0,
+) -> np.ndarray | None:
+    """Fit penalized Gamma-GLM biological log-variance slopes jointly with site log-variance intercepts.
+
+    Maximizes the exact penalized normal/Gamma profile log-likelihood for
+    `e_{i,p} ~ N(0, exp(alpha_{s_i, p} + c_i^T theta_p))` using vectorized Fisher scoring
+    with a single pre-factored Hessian across all features `P`.
+
+    Returns `scale_beta` (`n_c × P`) modeling `log(sigma^2_bio(c))` (so `sigma_bio(c) = exp(0.5 * c @ scale_beta)`).
+    """
+    if c_tr is None or c_tr.shape[1] == 0:
+        return None
+
+    uniq_sites = sorted(np.unique(sites_tr).tolist())
+    n_s = len(uniq_sites)
+    n_c = c_tr.shape[1]
+    n_p = e_tr.shape[1]
+
+    s_oh = np.column_stack([(sites_tr == s).astype(np.float64) for s in uniq_sites])
+    design = np.hstack([s_oh, c_tr])
+
+    # Normalize per-feature scale before squaring for numerical invariance across feature units
+    feat_sd = np.std(e_tr, axis=0)
+    feat_sd = np.where(feat_sd > _EPS, feat_sd, 1.0)
+    e_sq = (e_tr / feat_sd[None, :]) ** 2
+
+    # Initialize site log-variance intercepts from per-site empirical variance
+    omega = np.zeros((n_s + n_c, n_p), dtype=np.float64)
+    for i, s in enumerate(uniq_sites):
+        m = sites_tr == s
+        v_s = np.mean(e_sq[m], axis=0) if np.any(m) else np.ones(n_p, dtype=np.float64)
+        omega[i] = np.log(np.maximum(v_s, 1e-4))
+
+    # Constant Fisher information matrix (D^T D + 2 R), Cholesky-factored once
+    reg = np.zeros((n_s + n_c, n_s + n_c), dtype=np.float64)
+    reg[:n_s, :n_s] = 1e-6 * np.eye(n_s, dtype=np.float64)
+    reg[n_s:, n_s:] = max(float(ridge_alpha), 1e-4) * np.eye(n_c, dtype=np.float64)
+    fisher = design.T @ design + 2.0 * reg
+    chol = np.linalg.cholesky(fisher)
+
+    eta_lim = max(4.0, 2.0 * float(log_clip) + 2.0)
+    for _ in range(max(1, int(max_iter))):
+        eta = np.clip(design @ omega, -eta_lim, eta_lim)
+        ratio = np.minimum(e_sq * np.exp(-eta), 25.0)
+        grad = design.T @ (ratio - 1.0) - 2.0 * (reg @ omega)
+        # Solve (L L^T) step = grad
+        y_tmp = np.linalg.solve(chol, grad)
+        step = np.linalg.solve(chol.T, y_tmp)
+        # Damp large Newton steps for guaranteed monotone convergence
+        max_step = float(np.max(np.abs(step)))
+        if max_step > 1.5:
+            step = step * (1.5 / max_step)
+        omega = omega + step
+        if float(np.max(np.abs(step))) < tol:
+            break
+
+    scale_beta = np.asarray(omega[n_s:, :], dtype=np.float64)
+    return scale_beta
