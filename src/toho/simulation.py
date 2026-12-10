@@ -8,6 +8,7 @@ nested, or irregular/upgraded longitudinal study designs.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -201,6 +202,37 @@ def _apply_domain_mapping(
     )
 
 
+def _resolve_site_counts(
+    n_per_site: int | tuple[int, ...],
+    n_sites: int,
+    *,
+    imbalance: float = 0.0,
+) -> list[int]:
+    """Resolve per-site sample counts from an int, explicit sequence, or power-law imbalance."""
+    if isinstance(n_per_site, tuple):
+        if len(n_per_site) != n_sites:
+            raise ValueError(
+                f"Length of per-site counts ({len(n_per_site)}) must match n_sites ({n_sites})."
+            )
+        if any(c < 1 for c in n_per_site):
+            raise ValueError("All per-site sample counts must be >= 1.")
+        return [int(c) for c in n_per_site]
+
+    base_n = int(n_per_site)
+    if base_n < 1:
+        raise ValueError("Per-site sample count must be >= 1.")
+    if imbalance <= 0.0 or n_sites <= 1:
+        return [base_n] * n_sites
+
+    # Power-law / Zipf weights keeping total N ≈ n_sites * base_n with realistic hub + tiny sites
+    ranks = np.arange(1, n_sites + 1, dtype=np.float64)
+    weights = ranks ** (-float(imbalance))
+    weights /= np.sum(weights)
+    total = base_n * n_sites
+    counts = np.maximum(3, np.round(weights * total).astype(int))
+    return [int(c) for c in counts]
+
+
 @dataclass(frozen=True)
 class SimulationSpec:
     """Composable specification for generating synthetic multi-site and longitudinal cohorts."""
@@ -209,10 +241,12 @@ class SimulationSpec:
     design: StudyDesign = "cross_sectional"
     n_sites: int = 5
     n_features: int = 12
-    n_train_per_site: int = 60
-    n_test_per_site: int = 40
+    n_train_per_site: int | tuple[int, ...] = 60
+    n_test_per_site: int | tuple[int, ...] = 40
+    site_size_imbalance: float = 0.0
     # Longitudinal options (used when design != "cross_sectional")
     n_subjects: int = 100
+    n_subjects_per_site: tuple[int, ...] | None = None
     visits_per_subject: int = 3
     train_subject_frac: float = 0.75
     upgrade_frac: float = 0.35
@@ -229,11 +263,17 @@ class SimulationSpec:
     within_block_corr: float = 0.45
     bio_shash_eps: float = 0.0
     bio_shash_delta: float = 1.0
+    n_subtypes: int = 1
+    subtype_sep: float = 1.8
+    unobserved_confounder_sd: float = 0.0
     # Normative extreme-tail anomalies injected into test set
     patient_frac: float = 0.0
     outlier_feature_frac: float = 0.20
     outlier_z_shift: float = -3.0
     # Site / batch distortion mechanisms
+    n_vendors: int = 0
+    vendor_shift_sd: float = 0.8
+    site_affected_feature_frac: float = 1.0
     site_shift_sd: float = 1.4
     site_log_scale_sd: float = 0.25
     site_cov_rot: float = 0.40
@@ -243,9 +283,18 @@ class SimulationSpec:
     bart_iqm_drift: bool = False
     bart_leaf_scale: float = 1.5
     domain: DomainMode = "continuous"
+    # Feature geometry & real-world measurement imperfections
+    feature_scale_log10_sd: float = 0.0
+    collinear_feature_pairs: int = 0
+    qc_outlier_frac: float = 0.0
+    qc_outlier_sd: float = 6.0
+    age_bin_width: float = 0.0
+    site_mislabel_frac: float = 0.0
+    lod_quantile: float = 0.0
     # Metadata & seed
     seed: int = 42
     name: str | None = None
+    description: str = ""
 
 
 @dataclass(frozen=True)
@@ -303,14 +352,40 @@ class SimulatedCohort:
             flags.append("irregular_visits")
         if self.spec.informative_dropout:
             flags.append("informative_dropout")
+        if self.spec.n_vendors > 0:
+            flags.append(f"vendors={self.spec.n_vendors}")
+        if self.spec.site_affected_feature_frac < 1.0:
+            flags.append(f"sparse_site={self.spec.site_affected_feature_frac:.0%}")
+        if self.spec.qc_outlier_frac > 0:
+            flags.append(f"qc_outliers={self.spec.qc_outlier_frac:.0%}")
+        if self.spec.unobserved_confounder_sd > 0:
+            flags.append("unobserved_confounder")
+        if self.spec.feature_scale_log10_sd > 0:
+            flags.append(f"scale_10^{self.spec.feature_scale_log10_sd:.1f}")
+        if self.spec.collinear_feature_pairs > 0:
+            flags.append(f"collinear_pairs={self.spec.collinear_feature_pairs}")
+        if self.spec.age_bin_width > 0:
+            flags.append(f"age_bin={self.spec.age_bin_width:g}y")
+        if self.spec.site_mislabel_frac > 0:
+            flags.append(f"mislabel={self.spec.site_mislabel_frac:.0%}")
+        if self.spec.lod_quantile > 0:
+            flags.append(f"lod_q={self.spec.lod_quantile:.2f}")
+        if self.spec.n_subtypes > 1:
+            flags.append(f"subtypes={self.spec.n_subtypes}")
 
         lines = [
             f"SimulatedCohort({self.name!r}, design={self.spec.design})",
-            f"  Shapes     : train={len(self.train_df)}x{len(self.feature_cols)}, "
-            f"test={len(self.test_df)}x{len(self.feature_cols)}, sites={self.spec.n_sites}",
-            f"  Covariates : covar_cols={self.covar_cols}, spline_cols={self.spline_cols}, "
-            f"age_overlap={self.spec.age_overlap}",
         ]
+        if self.spec.description:
+            lines.append(f"  Preset     : {self.spec.description}")
+        lines.extend(
+            [
+                f"  Shapes     : train={len(self.train_df)}x{len(self.feature_cols)}, "
+                f"test={len(self.test_df)}x{len(self.feature_cols)}, sites={self.spec.n_sites}",
+                f"  Covariates : covar_cols={self.covar_cols}, spline_cols={self.spline_cols}, "
+                f"age_overlap={self.spec.age_overlap}",
+            ]
+        )
         if self.subject_col is not None:
             n_tr_s = int(self.train_df[self.subject_col].nunique())
             n_te_s = int(self.test_df[self.subject_col].nunique())
@@ -325,6 +400,7 @@ class SimulatedCohort:
 SIMULATION_PRESETS: dict[str, SimulationSpec] = {
     "balanced_gaussian": SimulationSpec(
         name="balanced_gaussian",
+        description="Clean homoscedastic Gaussian baseline with full age overlap across balanced sites and moderate mean/covariance shifts.",
         age_overlap="full",
         nonlinear_age=False,
         site_shift_sd=1.2,
@@ -333,6 +409,7 @@ SIMULATION_PRESETS: dict[str, SimulationSpec] = {
     ),
     "small_n": SimulationSpec(
         name="small_n",
+        description="Small-N training sites (n=10/site, P=12) with mild SHASH skewness to test small-N double-shrinkage and auto quantile guardrails.",
         n_sites=5,
         n_features=12,
         n_train_per_site=10,
@@ -343,6 +420,7 @@ SIMULATION_PRESETS: dict[str, SimulationSpec] = {
     ),
     "high_dim": SimulationSpec(
         name="high_dim",
+        description="High-dimensional P >> N regime (P=120, n=15/site across 6 sites) with block ROI networks and SHASH skewness testing double covariance shrinkage.",
         n_sites=6,
         n_features=120,
         n_train_per_site=15,
@@ -354,6 +432,7 @@ SIMULATION_PRESETS: dict[str, SimulationSpec] = {
     ),
     "confounded": SimulationSpec(
         name="confounded",
+        description="Strongly age-, sex-, and 3-class diagnosis-imbalanced hospitals with nonlinear cubic lifespan trajectories testing biological preservation.",
         n_sites=4,
         n_features=12,
         n_train_per_site=80,
@@ -365,6 +444,7 @@ SIMULATION_PRESETS: dict[str, SimulationSpec] = {
     ),
     "disjoint_age": SimulationSpec(
         name="disjoint_age",
+        description="Zero age overlap across 4 sites (pediatric through senior spans) with cubic age trends testing B-spline boundary extrapolation.",
         n_sites=4,
         n_features=16,
         n_train_per_site=70,
@@ -376,6 +456,7 @@ SIMULATION_PRESETS: dict[str, SimulationSpec] = {
     ),
     "heteroscedastic": SimulationSpec(
         name="heteroscedastic",
+        description="Age- and sex-dependent biological variance (ComBatLS-style heteroscedasticity) testing BW-OT-LS scale preservation.",
         n_sites=4,
         n_features=12,
         n_train_per_site=100,
@@ -387,6 +468,7 @@ SIMULATION_PRESETS: dict[str, SimulationSpec] = {
     ),
     "pcn_shash": SimulationSpec(
         name="pcn_shash",
+        description="PCNtoolkit-inspired HBR-SHASH normative cohort with heteroscedastic biology, site-varying skew/kurtosis, and 20% test patients with sparse -3 SD tail deviations.",
         n_sites=5,
         n_features=20,
         n_train_per_site=80,
@@ -403,6 +485,7 @@ SIMULATION_PRESETS: dict[str, SimulationSpec] = {
     ),
     "site_age_slope": SimulationSpec(
         name="site_age_slope",
+        description="HBR site x age random slopes (tau=0.5) deliberately violating the shared biological slope assumption across sites.",
         n_sites=5,
         n_features=16,
         n_train_per_site=70,
@@ -413,6 +496,7 @@ SIMULATION_PRESETS: dict[str, SimulationSpec] = {
     ),
     "bart_iqm": SimulationSpec(
         name="bart_iqm",
+        description="BARTharm-style 32-tree nonlinear acquisition-physics (IQM) drift with age-motion coupling and within-site software heterogeneity.",
         n_sites=5,
         n_features=16,
         n_train_per_site=70,
@@ -424,6 +508,7 @@ SIMULATION_PRESETS: dict[str, SimulationSpec] = {
     ),
     "cov_drift": SimulationSpec(
         name="cov_drift",
+        description="Lifespan network dedifferentiation where true biological correlation weakens with age (0.72 -> 0.18) under site covariance rotations.",
         n_sites=4,
         n_features=12,
         n_train_per_site=90,
@@ -434,6 +519,7 @@ SIMULATION_PRESETS: dict[str, SimulationSpec] = {
     ),
     "constrained_domains": SimulationSpec(
         name="constrained_domains",
+        description="Mixed non-neuroimaging tabular domains combining strictly positive LogNormal, bounded [0, 1] logistic-normal, and zero-inflated features.",
         n_sites=4,
         n_features=18,
         n_train_per_site=80,
@@ -444,6 +530,7 @@ SIMULATION_PRESETS: dict[str, SimulationSpec] = {
     ),
     "longitudinal_crossed": SimulationSpec(
         name="longitudinal_crossed",
+        description="Traveling-subjects design where every subject is scanned across all 4 sites, split strictly by unseen test subjects for 1-NN fingerprinting.",
         design="longitudinal_crossed",
         n_sites=4,
         n_features=12,
@@ -454,6 +541,7 @@ SIMULATION_PRESETS: dict[str, SimulationSpec] = {
     ),
     "longitudinal_nested": SimulationSpec(
         name="longitudinal_nested",
+        description="Strictly nested longitudinal cohort (subject subset of site, 3 visits) with individual random slopes and AD vs. CN atrophy progression.",
         design="longitudinal_nested",
         n_sites=4,
         n_features=10,
@@ -466,6 +554,7 @@ SIMULATION_PRESETS: dict[str, SimulationSpec] = {
     ),
     "longitudinal_upgrades": SimulationSpec(
         name="longitudinal_upgrades",
+        description="Clinical longitudinal cohort with continuous irregular visit times, 35% mid-study scanner upgrades, and severity-driven informative dropout.",
         design="longitudinal_upgrades",
         n_sites=4,
         n_features=10,
@@ -479,6 +568,59 @@ SIMULATION_PRESETS: dict[str, SimulationSpec] = {
         site_shift_sd=1.4,
         site_cov_rot=0.35,
     ),
+    "imbalanced_sites": SimulationSpec(
+        name="imbalanced_sites",
+        description="Hub-and-spoke multi-center consortium (n=160 down to n=4 across 7 sites) nested under 3 parent scanner vendors with SHASH skewness.",
+        n_sites=7,
+        n_features=16,
+        n_train_per_site=(160, 90, 50, 28, 14, 7, 4),
+        n_test_per_site=35,
+        n_vendors=3,
+        vendor_shift_sd=0.9,
+        age_overlap="partial",
+        site_shash_eps_sd=0.35,
+        site_shash_log_delta_sd=0.14,
+    ),
+    "sparse_artifacts": SimulationSpec(
+        name="sparse_artifacts",
+        description="Localized site effects on 40% of features (60% strictly site-free), multi-order feature scales (10^4 span), and near-collinear feature pairs.",
+        n_sites=5,
+        n_features=20,
+        n_train_per_site=60,
+        n_test_per_site=40,
+        site_affected_feature_frac=0.40,
+        feature_scale_log10_sd=2.0,
+        collinear_feature_pairs=3,
+        site_shift_sd=1.6,
+        site_cov_rot=0.50,
+    ),
+    "dirty_qc": SimulationSpec(
+        name="dirty_qc",
+        description="Messy real-world registry with 4% +/-6 SD gross QC spikes, 4% mislabeled site IDs, 5-year binned ages, and an unobserved biological confounder.",
+        n_sites=5,
+        n_features=16,
+        n_train_per_site=70,
+        n_test_per_site=45,
+        qc_outlier_frac=0.04,
+        qc_outlier_sd=6.0,
+        site_mislabel_frac=0.04,
+        age_bin_width=5.0,
+        unobserved_confounder_sd=0.8,
+        site_shash_eps_sd=0.25,
+    ),
+    "multimodal_subtypes": SimulationSpec(
+        name="multimodal_subtypes",
+        description="Three unobserved biological subpopulations (multimodality) combined with biological heteroscedasticity and 5% limit-of-detection left-censoring.",
+        n_sites=5,
+        n_features=16,
+        n_train_per_site=80,
+        n_test_per_site=50,
+        n_subtypes=3,
+        subtype_sep=2.0,
+        heteroscedastic=True,
+        lod_quantile=0.05,
+        site_shash_eps_sd=0.30,
+    ),
 }
 
 
@@ -487,9 +629,25 @@ def list_simulation_presets() -> list[str]:
     return sorted(SIMULATION_PRESETS.keys())
 
 
+def describe_simulation_presets() -> dict[str, str]:
+    """Return an ordered mapping of `{preset_name: description}` for all built-in simulation presets."""
+    return {name: SIMULATION_PRESETS[name].description for name in list_simulation_presets()}
+
+
 def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) -> SimulatedCohort:
     p = spec.n_features
     fcols = [f"feat_{j}" for j in range(p)]
+
+    train_counts = _resolve_site_counts(
+        spec.n_train_per_site, spec.n_sites, imbalance=spec.site_size_imbalance
+    )
+    test_counts = _resolve_site_counts(spec.n_test_per_site, spec.n_sites, imbalance=0.0)
+
+    n_aff = (
+        p
+        if spec.site_affected_feature_frac >= 1.0
+        else max(1, min(p, int(round(p * spec.site_affected_feature_frac))))
+    )
 
     bio_corr = _block_correlation_matrix(
         p, n_blocks=spec.n_blocks, within_corr=spec.within_block_corr
@@ -513,7 +671,7 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
                 )
             )
 
-    # Biological mean, scale, and SHASH trajectories
+    # Biological mean, scale, SHASH, unobserved confounder, and latent subtype trajectories
     w_age1 = rng.normal(0.0, 0.70, size=p)
     w_age2 = rng.normal(0.0, 0.45, size=p) if spec.nonlinear_age else np.zeros(p)
     w_age3 = rng.normal(0.0, 0.20, size=p) if spec.nonlinear_age else np.zeros(p)
@@ -525,6 +683,16 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
         "MCI": np.array([0.75 if (j // 2) % 2 == 0 else -0.75 for j in range(p)]),
         "AD": np.array([1.55 if (j // 2) % 2 == 0 else -1.55 for j in range(p)]),
     }
+
+    w_unobs = (
+        rng.normal(0.0, spec.unobserved_confounder_sd, size=p)
+        if spec.unobserved_confounder_sd > 0.0
+        else np.zeros(p)
+    )
+    subtype_centers = np.zeros((max(1, spec.n_subtypes), p), dtype=np.float64)
+    if spec.n_subtypes > 1:
+        raw_centers = rng.normal(0.0, spec.subtype_sep * 0.55, size=(spec.n_subtypes, p))
+        subtype_centers = raw_centers - np.mean(raw_centers, axis=0, keepdims=True)
 
     s_age = rng.uniform(0.14, 0.30, size=p) if spec.heteroscedastic else np.zeros(p)
     s_age2 = rng.uniform(0.04, 0.15, size=p) if spec.heteroscedastic else np.zeros(p)
@@ -538,28 +706,65 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
     eps_bio_age = rng.normal(0.0, 0.10, size=p) if spec.bio_shash_eps > 0.0 else np.zeros(p)
     delta_bio_base = np.full(p, spec.bio_shash_delta, dtype=np.float64)
 
-    # First sample demographics, latent Z, and site parameters across all sites
+    # Hierarchical vendor effects (optional) + site parameters (masked to affected features)
     site_names = [f"Site_{s}" for s in range(spec.n_sites)]
+    vendor_mu: list[np.ndarray] = []
+    vendor_log_sd: list[np.ndarray] = []
+    if spec.n_vendors > 0:
+        for _ in range(spec.n_vendors):
+            v_m = rng.normal(0.0, spec.vendor_shift_sd, size=p)
+            v_s = rng.normal(0.0, 0.12, size=p)
+            v_m[n_aff:] = 0.0
+            v_s[n_aff:] = 0.0
+            vendor_mu.append(v_m)
+            vendor_log_sd.append(v_s)
+
     site_params: dict[str, dict[str, np.ndarray]] = {}
-    for s_name in site_names:
+    site_to_vendor: dict[str, str] = {}
+    for s_idx, s_name in enumerate(site_names):
+        mu_s = rng.normal(0.0, spec.site_shift_sd, size=p)
+        log_sig_s = rng.normal(0.0, spec.site_log_scale_sd, size=p)
+        beta_slp_s = rng.normal(0.0, spec.site_age_slope_sd, size=p)
+        eps_s = rng.normal(0.0, spec.site_shash_eps_sd, size=p)
+        log_del_s = rng.normal(0.0, spec.site_shash_log_delta_sd, size=p)
+
+        if spec.n_vendors > 0:
+            v_idx = s_idx % spec.n_vendors
+            site_to_vendor[s_name] = f"Vendor_{v_idx}"
+            mu_s = mu_s + vendor_mu[v_idx]
+            log_sig_s = log_sig_s + vendor_log_sd[v_idx]
+
+        # Enforce exact site-free clean features when site_affected_feature_frac < 1.0
+        mu_s[n_aff:] = 0.0
+        log_sig_s[n_aff:] = 0.0
+        beta_slp_s[n_aff:] = 0.0
+        eps_s[n_aff:] = 0.0
+        log_del_s[n_aff:] = 0.0
+
+        rot_s = np.eye(p, dtype=np.float64)
+        rot_s[:n_aff, :n_aff] = _unit_row_spd_rotation(rng, n_aff, spec.site_cov_rot)
+
         site_params[s_name] = {
-            "mu": rng.normal(0.0, spec.site_shift_sd, size=p),
-            "sigma": np.exp(rng.normal(0.0, spec.site_log_scale_sd, size=p)),
-            "beta_slope": rng.normal(0.0, spec.site_age_slope_sd, size=p),
-            "eps": rng.normal(0.0, spec.site_shash_eps_sd, size=p),
-            "delta_mult": np.exp(rng.normal(0.0, spec.site_shash_log_delta_sd, size=p)),
-            "rot": _unit_row_spd_rotation(rng, p, spec.site_cov_rot),
+            "mu": mu_s,
+            "sigma": np.exp(log_sig_s),
+            "beta_slope": beta_slp_s,
+            "eps": eps_s,
+            "delta_mult": np.exp(log_del_s),
+            "rot": rot_s,
         }
 
     age_parts: list[np.ndarray] = []
     sex_parts: list[np.ndarray] = []
     dx_parts: list[np.ndarray] = []
     site_parts: list[np.ndarray] = []
+    vendor_parts: list[np.ndarray] = []
     is_tr_parts: list[np.ndarray] = []
     z_parts: list[np.ndarray] = []
     x_true_parts: list[np.ndarray] = []
     x_obs_parts: list[np.ndarray] = []
     iqm_parts: list[np.ndarray] = []
+    unobs_parts: list[np.ndarray] = []
+    subtype_parts: list[np.ndarray] = []
     is_pat_te_parts: list[np.ndarray] = []
     out_mask_te_parts: list[np.ndarray] = []
 
@@ -569,8 +774,8 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
     site_field = np.array([1.5 if s % 2 == 0 else 3.0 for s in range(spec.n_sites)])
 
     for s_idx, s_name in enumerate(site_names):
-        n_tr = spec.n_train_per_site
-        n_te = spec.n_test_per_site
+        n_tr = train_counts[s_idx]
+        n_te = test_counts[s_idx]
         n_tot = n_tr + n_te
 
         age_lo, age_hi = _site_age_range(s_idx, spec.n_sites, spec.age_overlap)
@@ -594,6 +799,19 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
             probs /= probs.sum()
             dx_arr = rng.choice(["CN", "MCI", "AD"], size=n_tot, p=probs)
             dx_eff = np.vstack([dx_mc_map[str(d)] for d in dx_arr])
+
+        # Optional unobserved biological confounder (differs across sites, omitted from covar_cols)
+        u_site_shift = 0.45 * (s_idx - 0.5 * (spec.n_sites - 1)) if spec.n_sites > 1 else 0.0
+        u_unobs = rng.normal(u_site_shift, 1.0, size=n_tot) if spec.unobserved_confounder_sd > 0.0 else np.zeros(n_tot)
+        unobs_eff = u_unobs[:, None] * w_unobs
+
+        # Optional latent biological subpopulations (multimodality)
+        if spec.n_subtypes > 1:
+            sub_ids = rng.integers(0, spec.n_subtypes, size=n_tot)
+            sub_eff = subtype_centers[sub_ids]
+        else:
+            sub_ids = np.zeros(n_tot, dtype=np.int64)
+            sub_eff = np.zeros((n_tot, p), dtype=np.float64)
 
         # Draw correlated latent normative centiles
         z_raw = rng.normal(0.0, 1.0, size=(n_tot, p))
@@ -627,6 +845,8 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
             + (age_z**3)[:, None] * w_age3
             + sex_num[:, None] * w_sex
             + dx_eff
+            + unobs_eff
+            + sub_eff
         )
         sigma_bio = np.exp(
             age_z[:, None] * s_age
@@ -680,40 +900,119 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
         sex_parts.append(sex)
         dx_parts.append(dx_arr)
         site_parts.append(np.full(n_tot, s_name))
+        if spec.n_vendors > 0:
+            vendor_parts.append(np.full(n_tot, site_to_vendor[s_name]))
         is_tr_parts.append(is_tr)
         z_parts.append(z_lat)
         x_true_parts.append(x_true)
         x_obs_parts.append(x_obs)
+        unobs_parts.append(u_unobs)
+        subtype_parts.append(sub_ids)
         is_pat_te_parts.append(is_pat_te)
         out_mask_te_parts.append(out_mask_te)
 
     age_all = np.concatenate(age_parts)
     age_z_all = (age_all - 47.0) / 19.0
     sex_all = np.concatenate(sex_parts)
-    site_all = np.concatenate(site_parts)
+    site_true_all = np.concatenate(site_parts)
     is_tr_all = np.concatenate(is_tr_parts)
     z_all = np.vstack(z_parts)
     x_true_all = np.vstack(x_true_parts)
     x_obs_all = np.vstack(x_obs_parts)
 
-    meta: dict[str, Any] = {}
+    meta: dict[str, Any] = {
+        "site_train_counts": dict(zip(site_names, train_counts, strict=True)),
+        "site_test_counts": dict(zip(site_names, test_counts, strict=True)),
+    }
+    if n_aff < p:
+        meta["affected_feature_cols"] = fcols[:n_aff]
+        meta["clean_feature_cols"] = fcols[n_aff:]
+    if spec.n_vendors > 0:
+        meta["vendor_col"] = "vendor"
+    if spec.unobserved_confounder_sd > 0.0:
+        unobs_all = np.concatenate(unobs_parts)
+        meta["unobserved_confounder_train"] = unobs_all[is_tr_all]
+        meta["unobserved_confounder_test"] = unobs_all[~is_tr_all]
+    if spec.n_subtypes > 1:
+        sub_all = np.concatenate(subtype_parts)
+        meta["subtype_train"] = sub_all[is_tr_all]
+        meta["subtype_test"] = sub_all[~is_tr_all]
+
     if spec.bart_iqm_drift:
         iqm_all = np.vstack(iqm_parts)
         u_tree = np.column_stack([iqm_all, age_z_all])
         bart_shift = _eval_bart_tree_ensemble(rng, u_tree, p, n_trees=32, leaf_scale=spec.bart_leaf_scale)
+        bart_shift[:, n_aff:] = 0.0
         x_obs_all = x_obs_all + bart_shift
         meta["iqm_cols"] = iqm_cols
     else:
         iqm_all = None
+
+    # Optional near-collinear feature pairs (kept within affected block to preserve clean features)
+    if spec.collinear_feature_pairs > 0:
+        pool_size = n_aff if n_aff >= 2 else p
+        n_pairs = min(spec.collinear_feature_pairs, pool_size // 2)
+        for j in range(n_pairs):
+            src = j
+            dst = pool_size - 1 - j
+            x_true_all[:, dst] = 0.985 * x_true_all[:, src] + 0.05 * x_true_all[:, dst]
+            x_obs_all[:, dst] = 0.985 * x_obs_all[:, src] + 0.05 * x_obs_all[:, dst]
 
     x_true_all, x_obs_all, dom_meta = _apply_domain_mapping(
         rng, x_true_all, x_obs_all, age_z_all, spec.domain
     )
     meta.update(dom_meta)
 
+    # Optional extreme mixed feature scales (spanning multiple orders of magnitude)
+    if spec.feature_scale_log10_sd > 0.0 and spec.domain in ("continuous", "positive"):
+        scales = 10.0 ** rng.uniform(-spec.feature_scale_log10_sd, spec.feature_scale_log10_sd, size=p)
+        x_true_all = x_true_all * scales[None, :]
+        x_obs_all = x_obs_all * scales[None, :]
+        meta["feature_scales"] = scales
+
+    # Optional gross QC / technical outliers injected strictly into x_obs (x_true remains clean)
+    if spec.qc_outlier_frac > 0.0:
+        n_all = len(x_obs_all)
+        # Higher QC failure probability on odd-indexed sites to mimic site-concentrated QC issues
+        site_odd = np.array([int(s.split("_")[1]) % 2 == 1 for s in site_true_all], dtype=bool)
+        row_probs = np.where(site_odd, 1.5 * spec.qc_outlier_frac, 0.5 * spec.qc_outlier_frac)
+        row_probs = np.clip(row_probs, 0.0, 0.5)
+        qc_mask = rng.random(n_all) < row_probs
+        if np.any(qc_mask):
+            feat_sd = np.maximum(np.std(x_obs_all, axis=0), 1e-6)
+            n_qc = int(np.sum(qc_mask))
+            signs = rng.choice([-1.0, 1.0], size=(n_qc, p))
+            mags = rng.uniform(0.75 * spec.qc_outlier_sd, 1.25 * spec.qc_outlier_sd, size=(n_qc, p))
+            x_obs_all[qc_mask] = x_obs_all[qc_mask] + signs * mags * feat_sd[None, :]
+        meta["qc_outlier_mask_train"] = qc_mask[is_tr_all]
+        meta["qc_outlier_mask_test"] = qc_mask[~is_tr_all]
+
+    # Optional limit-of-detection (LOD) left-censoring on observed features
+    if spec.lod_quantile > 0.0:
+        lod_floors = np.quantile(x_obs_all, spec.lod_quantile, axis=0)
+        x_obs_all = np.maximum(x_obs_all, lod_floors[None, :])
+        meta["lod_floors"] = lod_floors
+
+    # Optional coarse age discretization and site mislabeling on observed metadata columns
+    age_obs = (
+        np.round(age_all / spec.age_bin_width) * spec.age_bin_width
+        if spec.age_bin_width > 0.0
+        else age_all
+    )
+    site_obs = site_true_all.copy()
+    if spec.site_mislabel_frac > 0.0 and spec.n_sites > 1:
+        flip_mask = rng.random(len(site_obs)) < spec.site_mislabel_frac
+        for idx in np.where(flip_mask)[0]:
+            others = [s for s in site_names if s != site_obs[idx]]
+            site_obs[idx] = str(rng.choice(others))
+        meta["true_site_train"] = site_true_all[is_tr_all]
+        meta["true_site_test"] = site_true_all[~is_tr_all]
+
     df_all = pd.DataFrame(x_obs_all, columns=fcols)
-    df_all["site_id"] = site_all
-    df_all["age"] = age_all
+    df_all["site_id"] = site_obs
+    if spec.n_vendors > 0:
+        df_all["vendor"] = np.concatenate(vendor_parts)
+    df_all["age"] = age_obs
     df_all["sex"] = sex_all
     covar_cols = ["age", "sex"]
     spline_cols = ["age"] if spec.nonlinear_age else []
@@ -754,12 +1053,43 @@ def _simulate_longitudinal(spec: SimulationSpec, rng: np.random.Generator) -> Si
     p = spec.n_features
     fcols = [f"feat_{j}" for j in range(p)]
     site_names = [f"Site_{s}" for s in range(spec.n_sites)]
+    n_aff = (
+        p
+        if spec.site_affected_feature_frac >= 1.0
+        else max(1, min(p, int(round(p * spec.site_affected_feature_frac))))
+    )
 
-    site_shifts = {s: rng.normal(0.0, spec.site_shift_sd, size=p) for s in site_names}
-    site_scales = {s: np.exp(rng.normal(0.0, spec.site_log_scale_sd, size=p)) for s in site_names}
-    site_rots = {s: _unit_row_spd_rotation(rng, p, spec.site_cov_rot) for s in site_names}
-    site_eps = {s: rng.normal(0.0, spec.site_shash_eps_sd, size=p) for s in site_names}
-    site_dmult = {s: np.exp(rng.normal(0.0, spec.site_shash_log_delta_sd, size=p)) for s in site_names}
+    site_shifts: dict[str, np.ndarray] = {}
+    site_scales: dict[str, np.ndarray] = {}
+    site_rots: dict[str, np.ndarray] = {}
+    site_eps: dict[str, np.ndarray] = {}
+    site_dmult: dict[str, np.ndarray] = {}
+    site_to_vendor: dict[str, str] = {}
+
+    vendor_mu = [rng.normal(0.0, spec.vendor_shift_sd, size=p) for _ in range(spec.n_vendors)]
+    for v_m in vendor_mu:
+        v_m[n_aff:] = 0.0
+
+    for s_idx, s_name in enumerate(site_names):
+        sh = rng.normal(0.0, spec.site_shift_sd, size=p)
+        lsc = rng.normal(0.0, spec.site_log_scale_sd, size=p)
+        ep = rng.normal(0.0, spec.site_shash_eps_sd, size=p)
+        ld = rng.normal(0.0, spec.site_shash_log_delta_sd, size=p)
+        if spec.n_vendors > 0:
+            v_idx = s_idx % spec.n_vendors
+            site_to_vendor[s_name] = f"Vendor_{v_idx}"
+            sh = sh + vendor_mu[v_idx]
+        sh[n_aff:] = 0.0
+        lsc[n_aff:] = 0.0
+        ep[n_aff:] = 0.0
+        ld[n_aff:] = 0.0
+        rot = np.eye(p, dtype=np.float64)
+        rot[:n_aff, :n_aff] = _unit_row_spd_rotation(rng, n_aff, spec.site_cov_rot)
+        site_shifts[s_name] = sh
+        site_scales[s_name] = np.exp(lsc)
+        site_rots[s_name] = rot
+        site_eps[s_name] = ep
+        site_dmult[s_name] = np.exp(ld)
 
     has_shash = (
         spec.bio_shash_eps > 0.0
@@ -772,17 +1102,36 @@ def _simulate_longitudinal(spec: SimulationSpec, rng: np.random.Generator) -> Si
     )
     bio_chol = np.linalg.cholesky(bio_corr)
 
-    n_train_subj = max(1, int(round(spec.n_subjects * spec.train_subject_frac)))
+    # Optional per-site subject counts for nested/upgrades designs
+    subj_base_sites: list[int]
+    if spec.design != "longitudinal_crossed" and (
+        spec.n_subjects_per_site is not None or spec.site_size_imbalance > 0.0
+    ):
+        if spec.n_subjects_per_site is not None:
+            per_site_subjs = _resolve_site_counts(spec.n_subjects_per_site, spec.n_sites)
+        else:
+            avg_s = max(2, spec.n_subjects // max(1, spec.n_sites))
+            per_site_subjs = _resolve_site_counts(
+                avg_s, spec.n_sites, imbalance=spec.site_size_imbalance
+            )
+        subj_base_sites = [s_i for s_i, cnt in enumerate(per_site_subjs) for _ in range(cnt)]
+        rng.shuffle(subj_base_sites)
+        n_total_subjects = len(subj_base_sites)
+    else:
+        n_total_subjects = spec.n_subjects
+        subj_base_sites = [i % spec.n_sites for i in range(n_total_subjects)]
+
+    n_train_subj = max(1, int(round(n_total_subjects * spec.train_subject_frac)))
     tr_rows: list[dict[str, Any]] = []
     te_rows: list[dict[str, Any]] = []
     x_true_tr: list[np.ndarray] = []
     x_true_te: list[np.ndarray] = []
 
     if spec.design == "longitudinal_crossed":
-        subj_traits = rng.normal(0.0, 1.4, size=(spec.n_subjects, p))
-        subj_ages = rng.uniform(22.0, 68.0, size=spec.n_subjects)
+        subj_traits = rng.normal(0.0, 1.4, size=(n_total_subjects, p))
+        subj_ages = rng.uniform(22.0, 68.0, size=n_total_subjects)
         w_age = rng.normal(0.0, 0.35, size=p)
-        for i in range(spec.n_subjects):
+        for i in range(n_total_subjects):
             age_z = (subj_ages[i] - 45.0) / 15.0
             for s_name in site_names:
                 z_eps = rng.normal(0.0, 1.0, size=p) @ bio_chol.T
@@ -804,6 +1153,8 @@ def _simulate_longitudinal(spec: SimulationSpec, rng: np.random.Generator) -> Si
                 row: dict[str, Any] = {fcols[j]: float(x_o[j]) for j in range(p)}
                 row["subject_id"] = f"sub_{i:03d}"
                 row["site_id"] = s_name
+                if spec.n_vendors > 0:
+                    row["vendor"] = site_to_vendor[s_name]
                 row["age"] = float(subj_ages[i])
                 if i < n_train_subj:
                     tr_rows.append(row)
@@ -812,18 +1163,29 @@ def _simulate_longitudinal(spec: SimulationSpec, rng: np.random.Generator) -> Si
                     te_rows.append(row)
                     x_true_te.append(x_t)
 
+        tr_df = pd.DataFrame(tr_rows)
+        te_df = pd.DataFrame(te_rows)
+        xt_tr_arr = np.vstack(x_true_tr)
+        xt_te_arr = np.vstack(x_true_te)
+        meta_c: dict[str, Any] = {}
+        if spec.n_vendors > 0:
+            meta_c["vendor_col"] = "vendor"
+        if n_aff < p:
+            meta_c["affected_feature_cols"] = fcols[:n_aff]
+            meta_c["clean_feature_cols"] = fcols[n_aff:]
         return SimulatedCohort(
             name=spec.name or "sim_longitudinal_crossed",
             spec=spec,
-            train_df=pd.DataFrame(tr_rows),
-            test_df=pd.DataFrame(te_rows),
-            x_true_train=np.vstack(x_true_tr),
-            x_true_test=np.vstack(x_true_te),
+            train_df=tr_df,
+            test_df=te_df,
+            x_true_train=xt_tr_arr,
+            x_true_test=xt_te_arr,
             feature_cols=fcols,
             covar_cols=["age"],
             spline_cols=[],
             subject_col="subject_id",
             bio_corr=bio_corr,
+            metadata=meta_c,
         )
 
     # Nested or mid-study scanner upgrades longitudinal cohort
@@ -831,8 +1193,8 @@ def _simulate_longitudinal(spec: SimulationSpec, rng: np.random.Generator) -> Si
     ad_baseline = rng.uniform(-0.90, -0.45, size=p)
     ad_extra_slope = rng.uniform(-0.24, -0.10, size=p)
 
-    for i in range(spec.n_subjects):
-        base_s = i % spec.n_sites
+    for i in range(n_total_subjects):
+        base_s = subj_base_sites[i]
         upgraded = spec.design == "longitudinal_upgrades" and bool(rng.random() < spec.upgrade_frac)
         upgrade_s = (base_s + 1) % spec.n_sites
         is_ad = (
@@ -850,7 +1212,12 @@ def _simulate_longitudinal(spec: SimulationSpec, rng: np.random.Generator) -> Si
             n_visits = (
                 2
                 if severity > 0.7 and rng.random() < 0.70
-                else int(rng.choice([max(2, spec.visits_per_subject), max(3, spec.visits_per_subject + 1)], p=[0.55, 0.45]))
+                else int(
+                    rng.choice(
+                        [max(2, spec.visits_per_subject), max(3, spec.visits_per_subject + 1)],
+                        p=[0.55, 0.45],
+                    )
+                )
             )
         else:
             n_visits = max(2, spec.visits_per_subject)
@@ -885,6 +1252,8 @@ def _simulate_longitudinal(spec: SimulationSpec, rng: np.random.Generator) -> Si
             row = {fcols[j]: float(x_o[j]) for j in range(p)}
             row["subject_id"] = f"S{i:03d}"
             row["site_id"] = s_name
+            if spec.n_vendors > 0:
+                row["vendor"] = site_to_vendor[s_name]
             row["time"] = float(t)
             if spec.include_dx != "none":
                 row["dx"] = dx_label
@@ -895,21 +1264,49 @@ def _simulate_longitudinal(spec: SimulationSpec, rng: np.random.Generator) -> Si
                 te_rows.append(row)
                 x_true_te.append(x_t)
 
+    tr_df = pd.DataFrame(tr_rows)
+    te_df = pd.DataFrame(te_rows)
+    xt_tr_arr = np.vstack(x_true_tr)
+    xt_te_arr = np.vstack(x_true_te)
+
+    meta_l: dict[str, Any] = {}
+    if spec.n_vendors > 0:
+        meta_l["vendor_col"] = "vendor"
+    if n_aff < p:
+        meta_l["affected_feature_cols"] = fcols[:n_aff]
+        meta_l["clean_feature_cols"] = fcols[n_aff:]
+    if spec.feature_scale_log10_sd > 0.0:
+        scales = 10.0 ** rng.uniform(-spec.feature_scale_log10_sd, spec.feature_scale_log10_sd, size=p)
+        tr_df[fcols] = tr_df[fcols].to_numpy(dtype=np.float64) * scales[None, :]
+        te_df[fcols] = te_df[fcols].to_numpy(dtype=np.float64) * scales[None, :]
+        xt_tr_arr = xt_tr_arr * scales[None, :]
+        xt_te_arr = xt_te_arr * scales[None, :]
+        meta_l["feature_scales"] = scales
+
     covar_cols = ["time", "dx"] if spec.include_dx != "none" else ["time"]
     return SimulatedCohort(
         name=spec.name or f"sim_{spec.design}",
         spec=spec,
-        train_df=pd.DataFrame(tr_rows),
-        test_df=pd.DataFrame(te_rows),
-        x_true_train=np.vstack(x_true_tr),
-        x_true_test=np.vstack(x_true_te),
+        train_df=tr_df,
+        test_df=te_df,
+        x_true_train=xt_tr_arr,
+        x_true_test=xt_te_arr,
         feature_cols=fcols,
         covar_cols=covar_cols,
         spline_cols=[],
         subject_col="subject_id",
         random_slope_col="time",
         bio_corr=bio_corr,
+        metadata=meta_l,
     )
+
+
+def _coerce_count_override(val: Any) -> int | tuple[int, ...]:
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, (Sequence, np.ndarray)) and not isinstance(val, (str, bytes)):
+        return tuple(int(v) for v in val)
+    raise TypeError(f"Expected int or sequence of ints for per-site counts; got {type(val)!r}.")
 
 
 def simulate_cohort(
@@ -925,17 +1322,9 @@ def simulate_cohort(
         instance, or `None` to start from the default `SimulationSpec()`.
     **overrides
         Any field of `SimulationSpec` to override on top of the selected preset/spec (e.g.,
-        `n_sites=6`, `n_features=50`, `age_overlap="disjoint"`, `heteroscedastic=True`,
-        `site_shash_eps_sd=0.4`, `bart_iqm_drift=True`, `seed=123`).
-
-    Examples
-    --------
-    >>> from toho.simulation import simulate_cohort, list_simulation_presets
-    >>> coh = simulate_cohort("pcn_shash", n_features=20, seed=7)
-    >>> coh_custom = simulate_cohort(
-    ...     n_sites=4, n_features=16, age_overlap="disjoint",
-    ...     heteroscedastic=True, bart_iqm_drift=True,
-    ... )
+        `n_train_per_site=[160, 80, 30, 10, 5]`, `site_size_imbalance=1.0`,
+        `site_affected_feature_frac=0.4`, `qc_outlier_frac=0.04`, `n_vendors=3`,
+        `age_overlap="disjoint"`, `heteroscedastic=True`, `bart_iqm_drift=True`, `seed=123`).
     """
     if preset is None:
         base = SimulationSpec()
@@ -955,9 +1344,34 @@ def simulate_cohort(
     if unknown:
         raise ValueError(f"Unknown SimulationSpec override(s): {unknown}")
 
-    spec = replace(base, **overrides) if overrides else base
+    norm_overrides = dict(overrides)
+    for count_key in ("n_train_per_site", "n_test_per_site"):
+        if count_key in norm_overrides:
+            coerced = _coerce_count_override(norm_overrides[count_key])
+            norm_overrides[count_key] = coerced
+            if isinstance(coerced, tuple) and "n_sites" not in norm_overrides:
+                norm_overrides["n_sites"] = len(coerced)
+    if "n_subjects_per_site" in norm_overrides and norm_overrides["n_subjects_per_site"] is not None:
+        coerced_sub = _coerce_count_override(norm_overrides["n_subjects_per_site"])
+        if not isinstance(coerced_sub, tuple):
+            raise TypeError("n_subjects_per_site must be a sequence of ints or None.")
+        norm_overrides["n_subjects_per_site"] = coerced_sub
+        if "n_sites" not in norm_overrides:
+            norm_overrides["n_sites"] = len(coerced_sub)
+
+    spec = replace(base, **norm_overrides) if norm_overrides else base
     if spec.n_sites < 1 or spec.n_features < 1:
         raise ValueError("n_sites and n_features must both be >= 1.")
+    if not (0.0 < spec.site_affected_feature_frac <= 1.0):
+        raise ValueError("site_affected_feature_frac must be in (0, 1].")
+    if not (0.0 <= spec.qc_outlier_frac < 1.0):
+        raise ValueError("qc_outlier_frac must be in [0, 1).")
+    if not (0.0 <= spec.site_mislabel_frac < 1.0):
+        raise ValueError("site_mislabel_frac must be in [0, 1).")
+    if not (0.0 <= spec.lod_quantile < 0.5):
+        raise ValueError("lod_quantile must be in [0, 0.5).")
+    if spec.n_subtypes < 1:
+        raise ValueError("n_subtypes must be >= 1.")
 
     rng = np.random.default_rng(spec.seed)
     if spec.design == "cross_sectional":

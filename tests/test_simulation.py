@@ -13,6 +13,7 @@ from toho import (
     SimulationSpec,
     TohoHarmonizer,
     TohoRegimeWarning,
+    describe_simulation_presets,
     list_simulation_presets,
     simulate_cohort,
 )
@@ -39,6 +40,9 @@ def test_all_presets_generate_valid_cohorts_and_fit_toho(preset_name: str) -> No
     overrides: dict[str, object] = {"seed": 101}
     if preset_name == "high_dim":
         overrides["n_features"] = 24
+    elif preset_name == "imbalanced_sites":
+        overrides["n_train_per_site"] = [40, 25, 14, 7, 4]
+        overrides["n_test_per_site"] = 10
     elif not preset_name.startswith("longitudinal_"):
         overrides["n_train_per_site"] = 20
         overrides["n_test_per_site"] = 10
@@ -54,6 +58,10 @@ def test_all_presets_generate_valid_cohorts_and_fit_toho(preset_name: str) -> No
     assert np.all(np.isfinite(coh.train_df[coh.feature_cols].to_numpy()))
     assert np.all(np.isfinite(coh.test_df[coh.feature_cols].to_numpy()))
     assert "SimulatedCohort" in coh.summary()
+    assert "Preset     :" in coh.summary()
+
+    descs = describe_simulation_presets()
+    assert preset_name in descs and len(descs[preset_name]) > 20
 
     # Verify every preset plugs straight into TohoHarmonizer without error
     with warnings.catch_warnings():
@@ -143,3 +151,73 @@ def test_simulation_error_handling() -> None:
         simulate_cohort(123)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match=">= 1"):
         simulate_cohort(SimulationSpec(n_sites=0))
+    with pytest.raises(ValueError, match="must match n_sites"):
+        simulate_cohort(n_sites=3, n_train_per_site=[20, 10])
+    with pytest.raises(ValueError, match="site_affected_feature_frac"):
+        simulate_cohort(site_affected_feature_frac=0.0)
+    with pytest.raises(ValueError, match="lod_quantile"):
+        simulate_cohort(lod_quantile=0.6)
+
+
+def test_variable_site_counts_sparse_artifacts_dirty_qc_and_multimodal_invariants() -> None:
+    # 1. Explicit per-site sample count array auto-infers n_sites & exact site counts
+    counts = [60, 30, 15, 5]
+    c_imb = simulate_cohort(n_train_per_site=counts, n_test_per_site=12, n_vendors=2, seed=201)
+    assert c_imb.spec.n_sites == 4
+    assert "vendor" in c_imb.train_df.columns
+    for idx, expected_n in enumerate(counts):
+        assert int((c_imb.train_df["site_id"] == f"Site_{idx}").sum()) == expected_n
+
+    # Power-law site_size_imbalance produces strictly non-uniform counts (Site_0 > Site_last)
+    c_zipf = simulate_cohort(n_sites=6, n_train_per_site=40, site_size_imbalance=1.1, seed=202)
+    sc = c_zipf.metadata["site_train_counts"]
+    assert sc["Site_0"] > sc["Site_5"] * 2
+
+    # Longitudinal per-site subject counts
+    c_l_imb = simulate_cohort(
+        "longitudinal_nested", n_subjects_per_site=[30, 15, 6], visits_per_subject=3, seed=203
+    )
+    assert c_l_imb.spec.n_sites == 3
+    assert c_l_imb.full_df["subject_id"].nunique() == 51
+
+    # 2. Sparse site effects: clean features have EXACT zero site distortion (x_obs == x_true)
+    c_sparse = simulate_cohort(
+        n_sites=4,
+        n_features=10,
+        n_train_per_site=25,
+        n_test_per_site=15,
+        site_affected_feature_frac=0.4,
+        feature_scale_log10_sd=2.0,
+        collinear_feature_pairs=2,
+        seed=204,
+    )
+    clean_cols = c_sparse.metadata["clean_feature_cols"]
+    assert len(clean_cols) == 6
+    clean_idx = [c_sparse.feature_cols.index(c) for c in clean_cols]
+    assert np.allclose(
+        c_sparse.train_df[clean_cols].to_numpy(),
+        c_sparse.x_true_train[:, clean_idx],
+        atol=1e-12,
+    )
+    # Mixed feature scales span > 2 orders of magnitude
+    scales = c_sparse.metadata["feature_scales"]
+    assert float(np.max(scales) / np.min(scales)) > 100.0
+    # Near-collinear feature pairs inside affected block have high correlation
+    x_tr_arr = c_sparse.train_df[c_sparse.feature_cols].to_numpy()
+    assert abs(float(np.corrcoef(x_tr_arr[:, 0], x_tr_arr[:, 3])[0, 1])) > 0.90
+
+    # 3. Dirty QC: binned ages, mislabeled sites, QC spikes, and unobserved biological confounder
+    c_dirty = simulate_cohort("dirty_qc", n_train_per_site=60, n_test_per_site=40, seed=205)
+    assert np.allclose(c_dirty.train_df["age"].to_numpy() % 5.0, 0.0, atol=1e-12)
+    assert "true_site_test" in c_dirty.metadata
+    assert bool(np.any(c_dirty.metadata["true_site_test"] != c_dirty.test_df["site_id"].to_numpy()))
+    assert bool(np.any(c_dirty.metadata["qc_outlier_mask_train"]))
+    assert "unobserved_confounder_test" in c_dirty.metadata
+    assert "unobserved_confounder" not in c_dirty.covar_cols
+
+    # 4. Multimodal subtypes + LOD censoring floor
+    c_mm = simulate_cohort("multimodal_subtypes", n_train_per_site=50, n_test_per_site=30, seed=206)
+    assert "subtype_test" in c_mm.metadata
+    assert set(c_mm.metadata["subtype_test"].tolist()).issubset({0, 1, 2})
+    floors = c_mm.metadata["lod_floors"]
+    assert np.all(c_mm.train_df[c_mm.feature_cols].to_numpy() >= floors[None, :] - 1e-12)

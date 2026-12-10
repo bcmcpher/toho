@@ -118,9 +118,62 @@ toho transform --model cohort_model.toho --input test.tsv --out test_harmonized.
 | Regime | Recommended Configuration |
 | :--- | :--- |
 | **Small-$N$ sites** ($\min_s n_s < 25$) | `quantile_pre=False` (or `"auto"`) + `cov_shrinkage="double"` |
-| **Moderate / large-$N$ skewed features** ($\min_s n_s \ge 25$) | `quantile_pre="auto"` (`Shrink-Quantile + BW-OT`, `quantile_shrinkage_n0=25.0`) |
-| **Longitudinal / repeated measures** | Add `subject_col="subject_id"` (`Longitudinal [Shrink-Quantile +] BW-OT`) |
+| **Skewed / non-Gaussian features** ($\min_s n_s \ge 25$) | `quantile_pre="auto"` (skewness-aware `Shrink-Quantile + BW-OT`) |
+| **Heteroscedastic biological variance** (lifespan/sex) | Add `heteroscedastic=True` (`BW-OT-LS`) |
+| **Longitudinal / repeated measures** | Add `subject_col="subject_id"` (+ `lme_solver="reml"`, `random_slope_col="time"`) |
+| **Onboard a brand-new unseen site** ($n_{\text{cal}} \ge 3$) | Call `harm.adapt_unseen_site(cal_df)` or `toho adapt` |
 | **Pin to a canonical scanner/site** | Set `reference_site="Site_Ref"` |
+
+---
+
+## Synthetic Cohort Simulator (`toho.simulation`)
+
+`toho` ships a composable, zero-extra-dependency simulator (`simulate_cohort`) for stress-testing harmonization assumptions against known biological ground truth (`x_true_train`, `x_true_test`, latent normative centiles, and outlier masks):
+
+```python
+from toho import describe_simulation_presets, simulate_cohort
+
+# Inspect all built-in presets and their descriptions
+for name, desc in describe_simulation_presets().items():
+    print(f"{name:22s}  {desc}")
+
+# Generate from a preset with optional overrides
+coh = simulate_cohort("pcn_shash", n_sites=6, n_features=30, seed=7)
+print(coh.summary())
+
+# Or compose arbitrary stress mechanisms directly
+custom = simulate_cohort(
+    n_train_per_site=[160, 80, 35, 12, 5],
+    n_features=20,
+    age_overlap="disjoint",
+    heteroscedastic=True,
+    site_shash_eps_sd=0.4,
+    qc_outlier_frac=0.04,
+)
+```
+
+### Built-in Presets
+
+| Preset | What It Sets Up & Stress-Tests |
+| :--- | :--- |
+| `balanced_gaussian` | Clean homoscedastic Gaussian baseline with full age overlap across balanced sites and moderate mean/covariance shifts. |
+| `small_n` | Small-$N$ training sites (`n=10/site`, `P=12`) with mild SHASH skewness testing double shrinkage and small-$N$ quantile guardrails. |
+| `high_dim` | High-dimensional $P \gg N$ (`P=120`, `n=15/site`, 6 sites) with block ROI networks and SHASH skewness testing double covariance shrinkage. |
+| `confounded` | Strongly age-, sex-, and 3-class diagnosis-imbalanced hospitals with nonlinear cubic lifespan curves testing biological preservation. |
+| `disjoint_age` | Zero age overlap across 4 sites (pediatric through senior spans) with cubic age trends testing B-spline boundary extrapolation. |
+| `heteroscedastic` | Age- and sex-dependent biological variance (`ComBatLS`-style heteroscedasticity) testing `BW-OT-LS` scale preservation. |
+| `pcn_shash` | `PCNtoolkit`-inspired HBR-SHASH normative cohort with heteroscedastic biology, site-varying skew/kurtosis, and 20% test patients with sparse `-3 SD` tail deviations. |
+| `site_age_slope` | HBR site $\times$ age random slopes ($\tau=0.5$) violating the shared biological slope assumption across sites. |
+| `bart_iqm` | `BARTharm`-style 32-tree nonlinear acquisition-physics (IQM) drift with age–motion coupling and within-site software heterogeneity. |
+| `cov_drift` | Lifespan network dedifferentiation where true biological correlation weakens with age (`0.72 → 0.18`) under site covariance rotations. |
+| `constrained_domains` | Mixed non-neuroimaging tabular domains combining strictly positive LogNormal, bounded `[0, 1]` logistic-normal, and zero-inflated features. |
+| `longitudinal_crossed` | Traveling-subjects design (every subject scanned at all 4 sites), split strictly by unseen test subjects for cross-scanner `1-NN` fingerprinting. |
+| `longitudinal_nested` | Strictly nested longitudinal cohort (`subject ⊂ site`, 3 visits) with individual random slopes and `AD` vs. `CN` atrophy progression. |
+| `longitudinal_upgrades` | Clinical longitudinal cohort with continuous irregular visit times, 35% mid-study scanner upgrades, and severity-driven informative dropout. |
+| `imbalanced_sites` | Hub-and-spoke consortium (`n=160` down to `n=4` across 7 sites) nested under 3 parent scanner vendors with SHASH skewness. |
+| `sparse_artifacts` | Localized site effects on 40% of features (60% strictly site-free), multi-order feature scales (`10^4` span), and near-collinear pairs. |
+| `dirty_qc` | Messy registry with 4% `±6 SD` gross QC spikes, 4% mislabeled site IDs, 5-year binned ages, and an unobserved biological confounder. |
+| `multimodal_subtypes` | Three unobserved biological subpopulations (multimodality) with biological heteroscedasticity and 5% limit-of-detection left-censoring. |
 
 ---
 

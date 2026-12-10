@@ -19,6 +19,7 @@ from toho.simulation import (
     SIMULATION_PRESETS,
     SimulatedCohort,
     SimulationSpec,
+    describe_simulation_presets,
     list_simulation_presets,
     simulate_cohort,
 )
@@ -48,6 +49,7 @@ __all__ = [
     "__version__",
     "audit_harmonization",
     "compute_bures_wasserstein_barycenter",
+    "describe_simulation_presets",
     "fit_covariate_and_site_effects",
     "fit_covariate_effects",
     "fit_log_scale_effects",
