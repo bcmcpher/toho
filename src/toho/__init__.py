@@ -15,6 +15,13 @@ from toho.estimator import (
 )
 from toho.longitudinal import LMESolverMode, LongitudinalLMEEffects
 from toho.quantile import QuantileBarycenterMap
+from toho.simulation import (
+    SIMULATION_PRESETS,
+    SimulatedCohort,
+    SimulationSpec,
+    list_simulation_presets,
+    simulate_cohort,
+)
 from toho.transport import (
     BuresWassersteinMap,
     compute_bures_wasserstein_barycenter,
@@ -33,6 +40,9 @@ __all__ = [
     "LMESolverMode",
     "LongitudinalLMEEffects",
     "QuantileBarycenterMap",
+    "SIMULATION_PRESETS",
+    "SimulatedCohort",
+    "SimulationSpec",
     "TohoHarmonizer",
     "TohoRegimeWarning",
     "__version__",
@@ -42,7 +52,9 @@ __all__ = [
     "fit_covariate_effects",
     "fit_log_scale_effects",
     "harmonize_table",
+    "list_simulation_presets",
     "monge_brenier_map",
+    "simulate_cohort",
     "sym_psd_inv",
     "sym_psd_sqrt",
 ]
