@@ -20,12 +20,12 @@ from toho.covariates import (
     fit_log_scale_effects,
 )
 from toho.diagnostics import HarmonizationAudit, audit_harmonization
-from toho.longitudinal import LongitudinalLMEEffects
+from toho.longitudinal import LMESolverMode, LongitudinalLMEEffects
 from toho.quantile import QuantileBarycenterMap
 from toho.transport import BuresWassersteinMap, CovShrinkageMode
 
 _EPS = 1e-8
-_SCHEMA_VERSION = "0.2.0"
+_SCHEMA_VERSION = "0.2.1"
 _SUPPORTED_SCHEMA_MAJOR = 0
 _MAX_SUPPORTED_SCHEMA_MINOR = 2
 
@@ -117,6 +117,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         covar_cols: Sequence[str] | None = None,
         spline_cols: Sequence[str] | None = None,
         subject_col: str | None = None,
+        random_slope_col: str | None = None,
+        lme_solver: LMESolverMode = "ridge_blup",
         quantile_pre: bool | Literal["auto"] = "auto",
         quantile_auto_min_n: int = 25,
         quantile_auto_min_skew: float = 0.35,
@@ -137,6 +139,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.covar_cols = covar_cols
         self.spline_cols = spline_cols
         self.subject_col = subject_col
+        self.random_slope_col = random_slope_col
+        self.lme_solver = lme_solver
         self.quantile_pre = quantile_pre
         self.quantile_auto_min_n = quantile_auto_min_n
         self.quantile_auto_min_skew = quantile_auto_min_skew
@@ -159,11 +163,13 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         sites: Sequence[Any] | np.ndarray | None,
         covars: pd.DataFrame | np.ndarray | None,
         subjects: Sequence[Any] | np.ndarray | None,
+        random_slopes: Sequence[Any] | np.ndarray | None,
         is_fit: bool,
     ) -> tuple[
         np.ndarray,
         np.ndarray,
         pd.DataFrame | np.ndarray | None,
+        np.ndarray | None,
         np.ndarray | None,
         list[str] | None,
     ]:
@@ -182,6 +188,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                         excluded.update(self.spline_cols)
                     if self.subject_col is not None:
                         excluded.add(self.subject_col)
+                    if self.random_slope_col is not None:
+                        excluded.add(self.random_slope_col)
                     fcols = [
                         str(c)
                         for c in X.columns
@@ -221,7 +229,25 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     subj_arr = _coerce_id_array(X[self.subject_col], f"subject_col={self.subject_col!r}")
                 elif is_fit:
                     raise ValueError(f"subject_col={self.subject_col!r} not found in DataFrame.")
-            return (x_arr, s_arr, cov_obj, subj_arr, fcols)
+
+            slope_arr: np.ndarray | None = None
+            if random_slopes is not None:
+                slope_arr = np.asarray(random_slopes, dtype=np.float64).ravel()
+                if len(slope_arr) != x_arr.shape[0]:
+                    raise ValueError(
+                        f"Length of random_slopes ({len(slope_arr)}) does not match X rows ({x_arr.shape[0]})."
+                    )
+            elif self.random_slope_col is not None:
+                if self.random_slope_col in X.columns:
+                    slope_arr = X[self.random_slope_col].to_numpy(dtype=np.float64).ravel()
+                elif is_fit:
+                    raise ValueError(
+                        f"random_slope_col={self.random_slope_col!r} not found in DataFrame."
+                    )
+            if slope_arr is not None and not np.all(np.isfinite(slope_arr)):
+                raise ValueError("random_slope_col / random_slopes contains NaN or Inf values.")
+
+            return (x_arr, s_arr, cov_obj, subj_arr, slope_arr, fcols)
 
         x_arr = np.asarray(X, dtype=np.float64)
         if x_arr.ndim != 2:
@@ -236,7 +262,17 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             raise ValueError(
                 f"Length of subjects ({len(subj_arr)}) does not match X rows ({x_arr.shape[0]})."
             )
-        return (x_arr, s_arr, covars, subj_arr, None)
+        slope_arr = (
+            np.asarray(random_slopes, dtype=np.float64).ravel() if random_slopes is not None else None
+        )
+        if slope_arr is not None:
+            if len(slope_arr) != x_arr.shape[0]:
+                raise ValueError(
+                    f"Length of random_slopes ({len(slope_arr)}) does not match X rows ({x_arr.shape[0]})."
+                )
+            if not np.all(np.isfinite(slope_arr)):
+                raise ValueError("random_slopes contains NaN or Inf values.")
+        return (x_arr, s_arr, covars, subj_arr, slope_arr, None)
 
     def fit(
         self,
@@ -246,16 +282,26 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         sites: Sequence[Any] | np.ndarray | None = None,
         covars: pd.DataFrame | np.ndarray | None = None,
         subjects: Sequence[Any] | np.ndarray | None = None,
+        random_slopes: Sequence[Any] | np.ndarray | None = None,
     ) -> TohoHarmonizer:
         """Fit covariate, optional longitudinal/quantile, and BW-OT maps strictly on training data."""
         del y
-        x_tr, sites_tr, cov_input, subjs_tr, fcols = self._resolve_inputs(
-            X, sites=sites, covars=covars, subjects=subjects, is_fit=True
+        x_tr, sites_tr, cov_input, subjs_tr, slopes_tr, fcols = self._resolve_inputs(
+            X,
+            sites=sites,
+            covars=covars,
+            subjects=subjects,
+            random_slopes=random_slopes,
+            is_fit=True,
         )
         if x_tr.shape[0] == 0:
             raise ValueError("Input feature matrix X must contain at least one sample.")
         if not np.all(np.isfinite(x_tr)):
             raise ValueError("Input feature matrix contains NaN or Inf values.")
+        if slopes_tr is not None and subjs_tr is None:
+            raise ValueError(
+                "random_slope_col / random_slopes requires subject_col (or subjects=...) for longitudinal mode."
+            )
 
         self.feature_cols_: list[str] = (
             fcols if fcols is not None else [f"x{j}" for j in range(x_tr.shape[1])]
@@ -320,7 +366,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             self.lme_ = LongitudinalLMEEffects(
                 n_passes=2,
                 ridge_alpha=self.ridge_alpha,
-            ).fit(z0_tr, sites_tr, subjs_tr, c_tr)
+                solver=self.lme_solver,
+            ).fit(z0_tr, sites_tr, subjs_tr, c_tr, slope_tr=slopes_tr)
             self.beta_: np.ndarray | None = (
                 self.lme_.beta_
                 if (self.lme_.beta_ is not None and self.lme_.beta_.shape[0] > 0)
@@ -331,7 +378,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 if (c_tr is not None and self.beta_ is not None)
                 else np.zeros_like(z0_tr)
             )
-            u_tr_eff = self.lme_.predict_subject_effects(subjs_tr, x_tr.shape[1])
+            u_tr_eff = self.lme_.predict_subject_effects(subjs_tr, x_tr.shape[1], slope_vals=slopes_tr)
             resid_tr = z0_tr - cov_tr_eff - u_tr_eff
             site_intercepts = self.lme_.site_effects_
         else:
@@ -452,11 +499,17 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         sites: Sequence[Any] | np.ndarray | None = None,
         covars: pd.DataFrame | np.ndarray | None = None,
         subjects: Sequence[Any] | np.ndarray | None = None,
+        random_slopes: Sequence[Any] | np.ndarray | None = None,
     ) -> pd.DataFrame | np.ndarray:
         """Apply frozen training harmonization maps to `X` with zero test leakage."""
         self._check_is_fitted()
-        x_arr, sites_arr, cov_input, subjs_arr, _ = self._resolve_inputs(
-            X, sites=sites, covars=covars, subjects=subjects, is_fit=False
+        x_arr, sites_arr, cov_input, subjs_arr, slopes_arr, _ = self._resolve_inputs(
+            X,
+            sites=sites,
+            covars=covars,
+            subjects=subjects,
+            random_slopes=random_slopes,
+            is_fit=False,
         )
         if x_arr.shape[1] != self.n_features_in_:
             raise ValueError(
@@ -478,7 +531,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             assert self.long_mu_ is not None and self.long_sd_ is not None and self.lme_ is not None
             z0 = (x_arr - self.long_mu_) / self.long_sd_
             u_eff = (
-                self.lme_.predict_subject_effects(subjs_arr, x_arr.shape[1])
+                self.lme_.predict_subject_effects(subjs_arr, x_arr.shape[1], slope_vals=slopes_arr)
                 if subjs_arr is not None
                 else np.zeros_like(z0)
             )
@@ -522,10 +575,22 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         sites: Sequence[Any] | np.ndarray | None = None,
         covars: pd.DataFrame | np.ndarray | None = None,
         subjects: Sequence[Any] | np.ndarray | None = None,
+        random_slopes: Sequence[Any] | np.ndarray | None = None,
     ) -> pd.DataFrame | np.ndarray:
         """Fit on `X` and return the harmonized representation."""
-        return self.fit(X, y=y, sites=sites, covars=covars, subjects=subjects).transform(
-            X, sites=sites, covars=covars, subjects=subjects
+        return self.fit(
+            X,
+            y=y,
+            sites=sites,
+            covars=covars,
+            subjects=subjects,
+            random_slopes=random_slopes,
+        ).transform(
+            X,
+            sites=sites,
+            covars=covars,
+            subjects=subjects,
+            random_slopes=random_slopes,
         )
 
     def inverse_transform(
@@ -535,11 +600,17 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         sites: Sequence[Any] | np.ndarray | None = None,
         covars: pd.DataFrame | np.ndarray | None = None,
         subjects: Sequence[Any] | np.ndarray | None = None,
+        random_slopes: Sequence[Any] | np.ndarray | None = None,
     ) -> pd.DataFrame | np.ndarray:
         """Exact analytical inverse of `transform()` for all training sites."""
         self._check_is_fitted()
-        x_harm, sites_arr, cov_input, subjs_arr, _ = self._resolve_inputs(
-            X, sites=sites, covars=covars, subjects=subjects, is_fit=False
+        x_harm, sites_arr, cov_input, subjs_arr, slopes_arr, _ = self._resolve_inputs(
+            X,
+            sites=sites,
+            covars=covars,
+            subjects=subjects,
+            random_slopes=random_slopes,
+            is_fit=False,
         )
         if x_harm.shape[1] != self.n_features_in_:
             raise ValueError(
@@ -560,7 +631,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             assert self.long_mu_ is not None and self.long_sd_ is not None and self.lme_ is not None
             z0_harm = (x_harm - self.long_mu_) / self.long_sd_
             u_eff = (
-                self.lme_.predict_subject_effects(subjs_arr, x_harm.shape[1])
+                self.lme_.predict_subject_effects(subjs_arr, x_harm.shape[1], slope_vals=slopes_arr)
                 if subjs_arr is not None
                 else np.zeros_like(z0_harm)
             )
@@ -610,6 +681,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         sites: Sequence[Any] | np.ndarray | None = None,
         covars: pd.DataFrame | np.ndarray | None = None,
         subjects: Sequence[Any] | np.ndarray | None = None,
+        random_slopes: Sequence[Any] | np.ndarray | None = None,
         allow_quantile: bool = True,
         overwrite: bool = False,
         inplace: bool = False,
@@ -643,8 +715,13 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             n_rows = len(X_cal)
             eff_sites = np.full(n_rows, str(site_name), dtype=object)
 
-        x_cal, sites_cal, cov_input, subjs_cal, _ = target._resolve_inputs(
-            X_cal, sites=eff_sites, covars=covars, subjects=subjects, is_fit=False
+        x_cal, sites_cal, cov_input, subjs_cal, slopes_cal, _ = target._resolve_inputs(
+            X_cal,
+            sites=eff_sites,
+            covars=covars,
+            subjects=subjects,
+            random_slopes=random_slopes,
+            is_fit=False,
         )
         if x_cal.shape[0] == 0:
             raise ValueError("Calibration batch X_cal must contain at least one sample.")
@@ -666,7 +743,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             assert target.long_mu_ is not None and target.long_sd_ is not None and target.lme_ is not None
             z0 = (x_cal - target.long_mu_) / target.long_sd_
             u_eff = (
-                target.lme_.predict_subject_effects(subjs_cal, x_cal.shape[1])
+                target.lme_.predict_subject_effects(subjs_cal, x_cal.shape[1], slope_vals=slopes_cal)
                 if subjs_cal is not None
                 else np.zeros_like(z0)
             )
@@ -780,6 +857,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 "covar_cols": list(self.covar_cols) if self.covar_cols is not None else None,
                 "spline_cols": list(self.spline_cols) if self.spline_cols is not None else None,
                 "subject_col": self.subject_col,
+                "random_slope_col": self.random_slope_col,
+                "lme_solver": self.lme_solver,
                 "quantile_pre": self.quantile_pre,
                 "quantile_auto_min_n": self.quantile_auto_min_n,
                 "quantile_auto_min_skew": self.quantile_auto_min_skew,
@@ -846,6 +925,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             covar_cols=params["covar_cols"],
             spline_cols=params["spline_cols"],
             subject_col=params["subject_col"],
+            random_slope_col=params.get("random_slope_col"),
+            lme_solver=params.get("lme_solver", "ridge_blup"),
             quantile_pre=params["quantile_pre"],
             quantile_auto_min_n=int(params["quantile_auto_min_n"]),
             quantile_auto_min_skew=float(params.get("quantile_auto_min_skew", 0.0)),
@@ -923,6 +1004,8 @@ def harmonize_table(
     spline_cols: Sequence[str] | None = None,
     *,
     subject_col: str | None = None,
+    random_slope_col: str | None = None,
+    lme_solver: LMESolverMode = "ridge_blup",
     quantile_pre: bool | Literal["auto"] = "auto",
     quantile_shrinkage_n0: float = 25.0,
     cov_shrinkage: CovShrinkageMode = "double",
@@ -943,6 +1026,8 @@ def harmonize_table(
     spline_cols: Sequence[str] | None = None,
     *,
     subject_col: str | None = None,
+    random_slope_col: str | None = None,
+    lme_solver: LMESolverMode = "ridge_blup",
     quantile_pre: bool | Literal["auto"] = "auto",
     quantile_shrinkage_n0: float = 25.0,
     cov_shrinkage: CovShrinkageMode = "double",
@@ -962,6 +1047,8 @@ def harmonize_table(
     spline_cols: Sequence[str] | None = None,
     *,
     subject_col: str | None = None,
+    random_slope_col: str | None = None,
+    lme_solver: LMESolverMode = "ridge_blup",
     quantile_pre: bool | Literal["auto"] = "auto",
     quantile_shrinkage_n0: float = 25.0,
     cov_shrinkage: CovShrinkageMode = "double",
@@ -978,6 +1065,8 @@ def harmonize_table(
         covar_cols=covar_cols,
         spline_cols=spline_cols,
         subject_col=subject_col,
+        random_slope_col=random_slope_col,
+        lme_solver=lme_solver,
         quantile_pre=quantile_pre,
         quantile_shrinkage_n0=quantile_shrinkage_n0,
         cov_shrinkage=cov_shrinkage,

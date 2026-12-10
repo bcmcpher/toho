@@ -13,6 +13,7 @@ import pandas as pd
 from toho import __version__
 from toho.diagnostics import audit_harmonization
 from toho.estimator import TohoHarmonizer
+from toho.longitudinal import LMESolverMode
 from toho.transport import CovShrinkageMode
 
 
@@ -98,6 +99,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated numeric columns modeled with cubic B-splines.",
     )
     p_ft.add_argument("--subject-col", type=str, default=None, help="Optional subject ID column (longitudinal).")
+    p_ft.add_argument(
+        "--random-slope-col",
+        type=str,
+        default=None,
+        help="Optional numeric time/visit column for subject random slopes `(1 + col | subject)`.",
+    )
+    p_ft.add_argument(
+        "--lme-solver",
+        type=str,
+        choices=["ridge_blup", "reml"],
+        default="ridge_blup",
+        help="Longitudinal mixed-effects solver: 'ridge_blup' (fast default) or 'reml' (exact Profile REML).",
+    )
     p_ft.add_argument(
         "--quantile-pre",
         type=str,
@@ -228,6 +242,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         covars = _parse_csv_arg(args.covar_cols)
         splines = _parse_csv_arg(args.spline_cols)
         cov_shrink: CovShrinkageMode = args.cov_shrinkage
+        lme_solver: LMESolverMode = args.lme_solver
 
         harm = TohoHarmonizer(
             feature_cols=fcols,
@@ -235,6 +250,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             covar_cols=covars,
             spline_cols=splines,
             subject_col=args.subject_col,
+            random_slope_col=args.random_slope_col,
+            lme_solver=lme_solver,
             quantile_pre=_parse_quantile_pre(args.quantile_pre),
             quantile_auto_min_n=int(args.quantile_auto_min_n),
             quantile_shrinkage_n0=float(args.quantile_shrinkage_n0),

@@ -13,7 +13,7 @@ from toho.estimator import (
     TohoRegimeWarning,
     harmonize_table,
 )
-from toho.longitudinal import LongitudinalLMEEffects
+from toho.longitudinal import LMESolverMode, LongitudinalLMEEffects
 from toho.quantile import QuantileBarycenterMap
 from toho.transport import (
     BuresWassersteinMap,
@@ -30,6 +30,7 @@ __all__ = [
     "BuresWassersteinMap",
     "CovariateDesignEncoder",
     "HarmonizationAudit",
+    "LMESolverMode",
     "LongitudinalLMEEffects",
     "QuantileBarycenterMap",
     "TohoHarmonizer",
