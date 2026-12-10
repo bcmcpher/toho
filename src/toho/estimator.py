@@ -14,9 +14,9 @@ from __future__ import annotations
 import copy
 import json
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 import pandas as pd
@@ -32,6 +32,9 @@ from toho.diagnostics import HarmonizationAudit, audit_harmonization
 from toho.longitudinal import LMESolverMode, LongitudinalLMEEffects
 from toho.quantile import QuantileBarycenterMap
 from toho.transport import BuresWassersteinMap, CovShrinkageMode
+
+if TYPE_CHECKING:
+    from toho.federated import FederatedFitReport
 
 _EPS = 1e-8
 _SCHEMA_VERSION = "0.2.1"
@@ -1170,6 +1173,68 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
 
         obj.is_fitted_ = True
         return obj
+
+    @classmethod
+    def fit_federated(
+        cls,
+        site_tables: Mapping[str, pd.DataFrame | tuple[np.ndarray, np.ndarray | None]],
+        *,
+        feature_cols: Sequence[str] | None = None,
+        site_col: str = "site_id",
+        covar_cols: Sequence[str] | None = None,
+        spline_cols: Sequence[str] | None = None,
+        quantile_pre: bool | Literal["auto"] = False,
+        quantile_auto_min_n: int = 25,
+        quantile_auto_min_skew: float = 0.35,
+        n_quantiles: int = 101,
+        quantile_shrinkage_n0: float = 25.0,
+        cov_shrinkage: CovShrinkageMode = "double",
+        reference_site: str | None = None,
+        n_knots: int = 4,
+        ridge_alpha: float = 1e-2,
+        barycenter_iter: int = 12,
+        min_site_n: int = 5,
+        return_features_only: bool = False,
+    ) -> tuple[TohoHarmonizer, FederatedFitReport]:
+        """Fit a `TohoHarmonizer` across decentralized site tables with zero subject rows shared.
+
+        Convenience classmethod delegating to `toho.federated.fit_federated()`.
+
+        Parameters
+        ----------
+        site_tables : Mapping[str, DataFrame or tuple[ndarray, ndarray | None]]
+            Mapping from site ID to each hospital's local dataset.
+        min_site_n : int, default=5
+            Minimum sample count per site enforced as a privacy disclosure guardrail.
+        **kwargs
+            Standard `TohoHarmonizer` hyperparameters.
+
+        Returns
+        -------
+        tuple[TohoHarmonizer, FederatedFitReport]
+            Fitted harmonizer numerically equivalent to pooled `.fit()` plus payload/privacy report.
+        """
+        from toho.federated import fit_federated as _fit_federated
+
+        return _fit_federated(
+            site_tables,
+            feature_cols=feature_cols,
+            site_col=site_col,
+            covar_cols=covar_cols,
+            spline_cols=spline_cols,
+            quantile_pre=quantile_pre,
+            quantile_auto_min_n=quantile_auto_min_n,
+            quantile_auto_min_skew=quantile_auto_min_skew,
+            n_quantiles=n_quantiles,
+            quantile_shrinkage_n0=quantile_shrinkage_n0,
+            cov_shrinkage=cov_shrinkage,
+            reference_site=reference_site,
+            n_knots=n_knots,
+            ridge_alpha=ridge_alpha,
+            barycenter_iter=barycenter_iter,
+            min_site_n=min_site_n,
+            return_features_only=return_features_only,
+        )
 
 
 # Descriptive alias for callers expecting the method name

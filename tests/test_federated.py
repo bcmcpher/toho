@@ -1,0 +1,242 @@
+"""Unit tests for exact privacy-preserving 2-round federated BW-OT (`toho.federated`)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from toho import (
+    SiteQuantileStats,
+    SiteRound1Stats,
+    SiteRound2Stats,
+    SiteSchemaStats,
+    TohoHarmonizer,
+    aggregate_round1_stats,
+    aggregate_round2_stats,
+    build_shared_covariate_template,
+    compute_site_quantile_stats,
+    compute_site_round1_stats,
+    compute_site_round2_stats,
+    compute_site_schema_stats,
+    extract_site_harmonizer,
+    fit_federated,
+    simulate_cohort,
+)
+
+
+def _split_by_site(df: pd.DataFrame, site_col: str = "site_id") -> dict[str, pd.DataFrame]:
+    return {
+        str(s): grp.reset_index(drop=True)
+        for s, grp in df.groupby(site_col, sort=True)
+    }
+
+
+@pytest.mark.parametrize("quantile_pre", [False, True, "auto"])
+@pytest.mark.parametrize("reference_site", [None, "Site_1"])
+def test_federated_dataframe_bit_identical_to_pooled(
+    quantile_pre: bool | Literal["auto"],
+    reference_site: str | None,
+) -> None:
+    coh = simulate_cohort(
+        "pcn_shash",
+        n_sites=5,
+        n_features=12,
+        n_train_per_site=[90, 65, 45, 35, 30],
+        n_test_per_site=20,
+        include_dx="multiclass",
+        heteroscedastic=False,
+        seed=701,
+    )
+    pooled = TohoHarmonizer(
+        feature_cols=coh.feature_cols,
+        site_col=coh.site_col,
+        covar_cols=coh.covar_cols,
+        spline_cols=coh.spline_cols,
+        quantile_pre=quantile_pre,
+        reference_site=reference_site,
+    ).fit(coh.train_df)
+
+    fed, report = TohoHarmonizer.fit_federated(
+        _split_by_site(coh.train_df, coh.site_col),
+        feature_cols=coh.feature_cols,
+        site_col=coh.site_col,
+        covar_cols=coh.covar_cols,
+        spline_cols=coh.spline_cols,
+        quantile_pre=quantile_pre,
+        reference_site=reference_site,
+    )
+
+    assert fed.quantile_active_ == pooled.quantile_active_
+    assert report.n_sites == 5
+    assert report.n_samples_total == len(coh.train_df)
+    assert report.total_payload_bytes > 0
+    assert "Federated Fit Report" in report.summary()
+
+    out_pooled = pooled.transform(coh.test_df)
+    out_fed = fed.transform(coh.test_df)
+    assert isinstance(out_pooled, pd.DataFrame) and isinstance(out_fed, pd.DataFrame)
+    max_diff = float(
+        np.max(np.abs(out_pooled[coh.feature_cols].to_numpy() - out_fed[coh.feature_cols].to_numpy()))
+    )
+    assert max_diff < 1e-10
+
+    # Exact analytical inverse also matches on federated harmonizer
+    rec_fed = fed.inverse_transform(out_fed)
+    assert isinstance(rec_fed, pd.DataFrame)
+    assert np.allclose(rec_fed[coh.feature_cols].to_numpy(), coh.test_df[coh.feature_cols].to_numpy(), atol=1e-9)
+
+
+def test_federated_numpy_and_no_covariate_equivalence_on_imbalanced_sites() -> None:
+    coh = simulate_cohort(
+        n_train_per_site=[110, 55, 25, 10, 6],
+        n_test_per_site=15,
+        n_features=14,
+        seed=702,
+    )
+    x_tr = coh.train_df[coh.feature_cols].to_numpy(dtype=np.float64)
+    s_tr = coh.train_df["site_id"].astype(str).to_numpy()
+    c_tr = coh.train_df[["age"]].to_numpy(dtype=np.float64)
+    x_te = coh.test_df[coh.feature_cols].to_numpy(dtype=np.float64)
+    s_te = coh.test_df["site_id"].astype(str).to_numpy()
+    c_te = coh.test_df[["age"]].to_numpy(dtype=np.float64)
+
+    # 1. NumPy with covariates
+    pooled_c = TohoHarmonizer(quantile_pre=False).fit(x_tr, sites=s_tr, covars=c_tr)
+    site_tuples_c = {
+        s: (x_tr[s_tr == s], c_tr[s_tr == s]) for s in sorted(np.unique(s_tr).tolist())
+    }
+    fed_c, rep_c = fit_federated(site_tuples_c, quantile_pre=False, min_site_n=5)
+    assert rep_c.n_rounds == 2
+    assert np.allclose(
+        pooled_c.transform(x_te, sites=s_te, covars=c_te),
+        fed_c.transform(x_te, sites=s_te, covars=c_te),
+        atol=1e-10,
+    )
+
+    # 2. NumPy without covariates
+    pooled_0 = TohoHarmonizer(quantile_pre=False).fit(x_tr, sites=s_tr)
+    site_tuples_0: dict[str, tuple[np.ndarray, np.ndarray | None]] = {
+        s: (x_tr[s_tr == s], None) for s in sorted(np.unique(s_tr).tolist())
+    }
+    fed_0, rep_0 = fit_federated(site_tuples_0, quantile_pre=False, min_site_n=5)
+    assert rep_0.n_rounds == 2
+    assert np.allclose(
+        pooled_0.transform(x_te, sites=s_te),
+        fed_0.transform(x_te, sites=s_te),
+        atol=1e-10,
+    )
+
+
+def test_federated_privacy_guardrail_and_per_site_extraction(tmp_path: Path) -> None:
+    coh = simulate_cohort(
+        n_train_per_site=[50, 30, 4],
+        n_test_per_site=15,
+        n_features=8,
+        seed=703,
+    )
+    site_dfs = _split_by_site(coh.train_df)
+
+    # Default min_site_n=5 blocks Site_2 (n=4)
+    with pytest.raises(ValueError, match="Privacy disclosure guardrail"):
+        fit_federated(site_dfs, feature_cols=coh.feature_cols, covar_cols=coh.covar_cols, min_site_n=5)
+
+    # Explicitly lowering min_site_n=3 succeeds and matches pooled
+    fed, _ = fit_federated(
+        site_dfs,
+        feature_cols=coh.feature_cols,
+        covar_cols=coh.covar_cols,
+        spline_cols=coh.spline_cols,
+        quantile_pre=False,
+        min_site_n=3,
+    )
+    pooled = TohoHarmonizer(
+        feature_cols=coh.feature_cols,
+        covar_cols=coh.covar_cols,
+        spline_cols=coh.spline_cols,
+        quantile_pre=False,
+    ).fit(coh.train_df)
+    out_fed_all = fed.transform(coh.test_df)
+    out_pooled_all = pooled.transform(coh.test_df)
+    assert isinstance(out_fed_all, pd.DataFrame) and isinstance(out_pooled_all, pd.DataFrame)
+    assert np.allclose(
+        out_fed_all[coh.feature_cols].to_numpy(),
+        out_pooled_all[coh.feature_cols].to_numpy(),
+        atol=1e-10,
+    )
+
+    # Extract private per-site model for Site_0 only
+    site0_model = extract_site_harmonizer(fed, "Site_0")
+    assert list(site0_model.bw_map_.site_maps_.keys()) == ["Site_0"]
+    assert list(site0_model.site_counts_.keys()) == ["Site_0"]
+
+    s0_test = coh.test_df[coh.test_df["site_id"] == "Site_0"].reset_index(drop=True)
+    s1_test = coh.test_df[coh.test_df["site_id"] == "Site_1"].reset_index(drop=True)
+    s0_out = site0_model.transform(s0_test)
+    s0_full = fed.transform(s0_test)
+    assert isinstance(s0_out, pd.DataFrame) and isinstance(s0_full, pd.DataFrame)
+    assert np.allclose(s0_out[coh.feature_cols].to_numpy(), s0_full[coh.feature_cols].to_numpy(), atol=1e-12)
+
+    # Other sites pass through untouched on Site_0's private model
+    s1_out = site0_model.transform(s1_test)
+    assert isinstance(s1_out, pd.DataFrame)
+    assert np.allclose(s1_out[coh.feature_cols].to_numpy(), s1_test[coh.feature_cols].to_numpy(), atol=1e-12)
+
+    # Private model saves & reloads cleanly via .toho
+    p = tmp_path / "site0_private.toho"
+    site0_model.save(p)
+    reloaded = TohoHarmonizer.load(p)
+    assert list(reloaded.bw_map_.site_maps_.keys()) == ["Site_0"]
+    s0_re = reloaded.transform(s0_test)
+    assert isinstance(s0_re, pd.DataFrame)
+    assert np.allclose(s0_re[coh.feature_cols].to_numpy(), s0_out[coh.feature_cols].to_numpy(), atol=1e-12)
+
+
+def test_federated_npz_stats_file_exchange_round_trip(tmp_path: Path) -> None:
+    """Verify full file-based pickle-free .npz stats exchange across decoupled sites."""
+    coh = simulate_cohort(n_sites=3, n_features=6, n_train_per_site=35, n_test_per_site=10, seed=704)
+    site_dfs = _split_by_site(coh.train_df)
+
+    # Schema round via disk files
+    schema_loaded: list[SiteSchemaStats] = []
+    for s, df_s in site_dfs.items():
+        st = compute_site_schema_stats(
+            s, df_s, feature_cols=coh.feature_cols, covar_cols=coh.covar_cols, spline_cols=coh.spline_cols
+        )
+        p_file = st.save(tmp_path / f"{s}_schema.npz")
+        schema_loaded.append(SiteSchemaStats.load(p_file))
+    fcols, tmpl = build_shared_covariate_template(
+        schema_loaded, covar_cols=coh.covar_cols, spline_cols=coh.spline_cols
+    )
+
+    # Round 1 via disk files
+    r1_loaded: list[SiteRound1Stats] = []
+    for s, df_s in site_dfs.items():
+        st1 = compute_site_round1_stats(s, df_s[fcols].to_numpy(dtype=np.float64), tmpl.transform(df_s))
+        p_file = st1.save(tmp_path / f"{s}_r1.npz")
+        r1_loaded.append(SiteRound1Stats.load(p_file))
+    r1_agg = aggregate_round1_stats(r1_loaded)
+    assert r1_agg.beta is not None and r1_agg.cov_mean is not None and r1_agg.cov_scale is not None
+
+    # Quantile stats serialization smoke check + Round 2 via disk files
+    r2_loaded: list[SiteRound2Stats] = []
+    for s, df_s in site_dfs.items():
+        c_raw = tmpl.transform(df_s)
+        assert c_raw is not None
+        c_std = (c_raw - r1_agg.cov_mean) / r1_agg.cov_scale
+        resid_s = df_s[fcols].to_numpy(dtype=np.float64) - c_std @ r1_agg.beta
+
+        qs = compute_site_quantile_stats(s, resid_s)
+        qs_re = SiteQuantileStats.load(qs.save(tmp_path / f"{s}_q.npz"))
+        assert np.allclose(qs_re.knots, qs.knots, atol=1e-12)
+
+        z_s = (resid_s - r1_agg.resid_mean) / r1_agg.resid_scale
+        st2 = compute_site_round2_stats(s, z_s)
+        r2_loaded.append(SiteRound2Stats.load(st2.save(tmp_path / f"{s}_r2.npz")))
+
+    bw_fed = aggregate_round2_stats(r2_loaded)
+    assert bw_fed.is_fitted_
+    assert sorted(bw_fed.site_maps_.keys()) == ["Site_0", "Site_1", "Site_2"]

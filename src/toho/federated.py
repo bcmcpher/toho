@@ -1,0 +1,1362 @@
+"""Exact privacy-preserving 2-round federated Bures-Wasserstein Optimal Transport (`BW-OT`).
+
+Allows multi-center consortia to fit an exact `TohoHarmonizer` across distributed hospitals
+without ever sharing subject-level rows. Sites exchange only aggregate cross-products,
+moment summaries, and (optionally) 1D quantile scalars via pickle-free `.npz` + UTF-8 JSON
+packages protected by configurable minimum-sample-size (`min_site_n`) disclosure guardrails.
+
+Protocol Overview
+-----------------
+- **Optional Schema Handshake (only when DataFrames contain categorical or B-spline covariates):**
+  Sites share category vocabularies and `[min, max]` spline bounds so every site evaluates
+  identical covariate encodings.
+- **Round 1 (Covariate sufficient statistics):**
+  Each site computes `(n_s, sum_x, sum_x2, sum_c, C_s^T C_s, C_s^T X_s)` locally. The
+  aggregator solves the exact pooled Ridge-OLS system `[Site_OH | C] theta = X` for global
+  biological slopes `beta` (plus exact pooled residual mean/SD when `quantile_pre=False`).
+- **Optional Quantile Exchange (only when `quantile_pre` activates):**
+  Each site sends only `n_quantiles` aggregate quantile scalars per feature (`(101, P)`) plus
+  its per-site residual skewness summary; the aggregator builds the exact `QuantileBarycenterMap`
+  and broadcasts target knots so each site aligns residuals locally.
+- **Round 2 (Local + exact global Ledoit-Wolf covariances & BW-OT maps):**
+  Each site sends `(n_s, mu_z, cov_lw_z, sum_z, Z_s^T Z_s, sum_norm4_z)` on standardized
+  residuals. Using the exact fourth-order scalar `sum_i ||z_i||_2^4`, the aggregator recovers
+  the pooled `LedoitWolf` covariance to machine precision (`~1e-15`), computes double-shrunk
+  site covariances, the Bures-Wasserstein barycenter (or `reference_site`), and each site's
+  exact SPD Monge-Brenier map `(A_s, A_s^{-1})`.
+"""
+
+from __future__ import annotations
+
+import copy
+import io
+import json
+import warnings
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+import numpy as np
+import pandas as pd
+from sklearn.covariance import LedoitWolf
+from sklearn.preprocessing import SplineTransformer
+
+from toho.covariates import CovariateDesignEncoder, _eval_bspline_linear_extrap, _is_categorical_series
+from toho.quantile import QuantileBarycenterMap, _enforce_strictly_increasing
+from toho.transport import (
+    BuresWassersteinMap,
+    CovShrinkageMode,
+    _eigh_thread_context,
+    _monge_brenier_pair,
+    compute_bures_wasserstein_barycenter,
+)
+
+if TYPE_CHECKING:
+    from toho.estimator import TohoHarmonizer
+
+_EPS = 1e-8
+
+
+def _serialize_stats_npz(meta: dict[str, Any], arrays: dict[str, np.ndarray]) -> bytes:
+    """Serialize metadata JSON and float64 arrays into a pickle-free compressed `.npz` byte buffer."""
+    payload = dict(arrays)
+    payload["__toho_fed_meta__"] = np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8)
+    buf = io.BytesIO()
+    np.savez_compressed(buf, **payload)  # type: ignore[arg-type]
+    return buf.getvalue()
+
+
+def _deserialize_stats_npz(raw: bytes | str | Path) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """Deserialize a pickle-free `.npz` stats payload from bytes or file path."""
+    source: io.BytesIO | Path = io.BytesIO(raw) if isinstance(raw, bytes) else Path(raw)
+    with np.load(source, allow_pickle=False) as data:
+        arrays = {k: np.asarray(data[k]) for k in data.files}
+    if "__toho_fed_meta__" not in arrays:
+        raise ValueError("Invalid federated stats archive: missing __toho_fed_meta__.")
+    meta = json.loads(bytes(arrays.pop("__toho_fed_meta__").tolist()).decode("utf-8"))
+    return (meta, arrays)
+
+
+def _check_min_site_n(site_id: str, n_samples: int, min_site_n: int) -> None:
+    """Enforce minimum sample-size privacy disclosure guardrail for a participating site."""
+    if n_samples < int(min_site_n):
+        raise ValueError(
+            f"Privacy disclosure guardrail triggered for site {site_id!r}: "
+            f"n_samples={n_samples} < min_site_n={int(min_site_n)}."
+        )
+
+
+def _pooled_ledoit_wolf_cov(
+    n_total: int,
+    ztz_sum: np.ndarray,
+    sum_norm4: float,
+    sum_z: np.ndarray,
+) -> np.ndarray:
+    """Reconstruct exact pooled `sklearn.covariance.LedoitWolf` covariance from aggregate stats.
+
+    Matches `LedoitWolf().fit(Z_pooled).covariance_` to ~1e-15 using only `(N, sum Z, Z^T Z,
+    sum_i ||z_i - mu||_2^4)` without sharing any subject rows.
+    """
+    p = int(ztz_sum.shape[0])
+    n_f = float(n_total)
+    mu_g = sum_z / n_f
+    # Center empirical covariance if sum_z has tiny residual offset
+    emp_cov = (ztz_sum / n_f) - np.outer(mu_g, mu_g)
+    emp_cov = 0.5 * (emp_cov + emp_cov.T)
+
+    mu_trace = float(np.trace(emp_cov)) / float(p)
+    delta = float(np.sum((emp_cov - mu_trace * np.eye(p, dtype=np.float64)) ** 2)) / float(p)
+    if delta <= 0.0:
+        return np.asarray(emp_cov, dtype=np.float64)
+
+    beta_num = (sum_norm4 / n_f - float(np.sum(emp_cov**2))) / (float(p) * n_f)
+    shrinkage = min(max(beta_num, 0.0), delta) / delta
+    cov = (1.0 - shrinkage) * emp_cov + shrinkage * mu_trace * np.eye(p, dtype=np.float64)
+    return np.asarray(0.5 * (cov + cov.T), dtype=np.float64)
+
+
+@dataclass(frozen=True)
+class SiteSchemaStats:
+    """Lightweight pre-round covariate schema summary shared by one site (zero subject rows)."""
+
+    site_id: str
+    n_samples: int
+    feature_cols: list[str]
+    numeric_cols: list[str]
+    cat_cols: list[str]
+    cat_values: dict[str, list[str]]
+    spline_cols: list[str]
+    spline_min: np.ndarray | None = None
+    spline_max: np.ndarray | None = None
+
+    def to_bytes(self) -> bytes:
+        """Serialize schema stats to pickle-free compressed `.npz` bytes."""
+        meta = {
+            "kind": "SiteSchemaStats",
+            "site_id": self.site_id,
+            "n_samples": self.n_samples,
+            "feature_cols": self.feature_cols,
+            "numeric_cols": self.numeric_cols,
+            "cat_cols": self.cat_cols,
+            "cat_values": self.cat_values,
+            "spline_cols": self.spline_cols,
+        }
+        arrays: dict[str, np.ndarray] = {}
+        if self.spline_min is not None and self.spline_max is not None:
+            arrays["spline_min"] = self.spline_min
+            arrays["spline_max"] = self.spline_max
+        return _serialize_stats_npz(meta, arrays)
+
+    def save(self, path: str | Path) -> Path:
+        """Write schema stats to a pickle-free `.npz` file."""
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(self.to_bytes())
+        return out
+
+    @classmethod
+    def load(cls, source: bytes | str | Path) -> SiteSchemaStats:
+        """Load `SiteSchemaStats` from bytes or a `.npz` file."""
+        meta, arrays = _deserialize_stats_npz(source)
+        return cls(
+            site_id=str(meta["site_id"]),
+            n_samples=int(meta["n_samples"]),
+            feature_cols=list(meta["feature_cols"]),
+            numeric_cols=list(meta["numeric_cols"]),
+            cat_cols=list(meta["cat_cols"]),
+            cat_values={str(k): list(v) for k, v in meta["cat_values"].items()},
+            spline_cols=list(meta["spline_cols"]),
+            spline_min=np.asarray(arrays["spline_min"], dtype=np.float64) if "spline_min" in arrays else None,
+            spline_max=np.asarray(arrays["spline_max"], dtype=np.float64) if "spline_max" in arrays else None,
+        )
+
+
+@dataclass(frozen=True)
+class SiteRound1Stats:
+    """Round-1 aggregate covariate and feature cross-product sufficient statistics for one site."""
+
+    site_id: str
+    n_samples: int
+    sum_x: np.ndarray
+    sum_x2: np.ndarray
+    sum_c_raw: np.ndarray | None = None
+    ctc_raw: np.ndarray | None = None
+    ctx_raw: np.ndarray | None = None
+
+    def to_bytes(self) -> bytes:
+        """Serialize Round-1 sufficient statistics to pickle-free compressed `.npz` bytes."""
+        meta = {
+            "kind": "SiteRound1Stats",
+            "site_id": self.site_id,
+            "n_samples": self.n_samples,
+            "has_covars": self.sum_c_raw is not None,
+        }
+        arrays: dict[str, np.ndarray] = {
+            "sum_x": self.sum_x,
+            "sum_x2": self.sum_x2,
+        }
+        if self.sum_c_raw is not None and self.ctc_raw is not None and self.ctx_raw is not None:
+            arrays["sum_c_raw"] = self.sum_c_raw
+            arrays["ctc_raw"] = self.ctc_raw
+            arrays["ctx_raw"] = self.ctx_raw
+        return _serialize_stats_npz(meta, arrays)
+
+    def save(self, path: str | Path) -> Path:
+        """Write Round-1 statistics to a pickle-free `.npz` file."""
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(self.to_bytes())
+        return out
+
+    @classmethod
+    def load(cls, source: bytes | str | Path) -> SiteRound1Stats:
+        """Load `SiteRound1Stats` from bytes or a `.npz` file."""
+        meta, arrays = _deserialize_stats_npz(source)
+        has_c = bool(meta["has_covars"])
+        return cls(
+            site_id=str(meta["site_id"]),
+            n_samples=int(meta["n_samples"]),
+            sum_x=np.asarray(arrays["sum_x"], dtype=np.float64),
+            sum_x2=np.asarray(arrays["sum_x2"], dtype=np.float64),
+            sum_c_raw=np.asarray(arrays["sum_c_raw"], dtype=np.float64) if has_c else None,
+            ctc_raw=np.asarray(arrays["ctc_raw"], dtype=np.float64) if has_c else None,
+            ctx_raw=np.asarray(arrays["ctx_raw"], dtype=np.float64) if has_c else None,
+        )
+
+
+@dataclass(frozen=True)
+class Round1Aggregate:
+    """Coordinator broadcast at the end of Round 1 containing exact pooled covariate parameters."""
+
+    beta: np.ndarray | None
+    site_intercepts: dict[str, np.ndarray]
+    resid_mean: np.ndarray
+    resid_scale: np.ndarray
+    cov_mean: np.ndarray | None
+    cov_scale: np.ndarray | None
+    site_counts: dict[str, int]
+
+
+@dataclass(frozen=True)
+class SiteQuantileStats:
+    """Aggregate 1D marginal quantile knots and skewness summary for one site (zero subject rows)."""
+
+    site_id: str
+    n_samples: int
+    knots: np.ndarray
+    mean_abs_skew: float
+
+    def to_bytes(self) -> bytes:
+        """Serialize site quantile knots to pickle-free compressed `.npz` bytes."""
+        meta = {
+            "kind": "SiteQuantileStats",
+            "site_id": self.site_id,
+            "n_samples": self.n_samples,
+            "mean_abs_skew": self.mean_abs_skew,
+        }
+        return _serialize_stats_npz(meta, {"knots": self.knots})
+
+    def save(self, path: str | Path) -> Path:
+        """Write site quantile stats to a pickle-free `.npz` file."""
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(self.to_bytes())
+        return out
+
+    @classmethod
+    def load(cls, source: bytes | str | Path) -> SiteQuantileStats:
+        """Load `SiteQuantileStats` from bytes or a `.npz` file."""
+        meta, arrays = _deserialize_stats_npz(source)
+        return cls(
+            site_id=str(meta["site_id"]),
+            n_samples=int(meta["n_samples"]),
+            knots=np.asarray(arrays["knots"], dtype=np.float64),
+            mean_abs_skew=float(meta["mean_abs_skew"]),
+        )
+
+
+@dataclass(frozen=True)
+class SiteRound2Stats:
+    """Round-2 local & global Ledoit-Wolf covariance sufficient statistics for one site."""
+
+    site_id: str
+    n_samples: int
+    mu_z: np.ndarray
+    cov_lw: np.ndarray | None
+    cov_emp: np.ndarray | None
+    sum_z: np.ndarray
+    ztz: np.ndarray
+    sum_norm4: float
+
+    def to_bytes(self) -> bytes:
+        """Serialize Round-2 covariance sufficient statistics to pickle-free `.npz` bytes."""
+        meta = {
+            "kind": "SiteRound2Stats",
+            "site_id": self.site_id,
+            "n_samples": self.n_samples,
+            "sum_norm4": self.sum_norm4,
+            "has_cov_lw": self.cov_lw is not None,
+            "has_cov_emp": self.cov_emp is not None,
+        }
+        arrays: dict[str, np.ndarray] = {
+            "mu_z": self.mu_z,
+            "sum_z": self.sum_z,
+            "ztz": self.ztz,
+        }
+        if self.cov_lw is not None:
+            arrays["cov_lw"] = self.cov_lw
+        if self.cov_emp is not None:
+            arrays["cov_emp"] = self.cov_emp
+        return _serialize_stats_npz(meta, arrays)
+
+    def save(self, path: str | Path) -> Path:
+        """Write Round-2 statistics to a pickle-free `.npz` file."""
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(self.to_bytes())
+        return out
+
+    @classmethod
+    def load(cls, source: bytes | str | Path) -> SiteRound2Stats:
+        """Load `SiteRound2Stats` from bytes or a `.npz` file."""
+        meta, arrays = _deserialize_stats_npz(source)
+        return cls(
+            site_id=str(meta["site_id"]),
+            n_samples=int(meta["n_samples"]),
+            mu_z=np.asarray(arrays["mu_z"], dtype=np.float64),
+            cov_lw=np.asarray(arrays["cov_lw"], dtype=np.float64) if meta["has_cov_lw"] else None,
+            cov_emp=np.asarray(arrays["cov_emp"], dtype=np.float64) if meta["has_cov_emp"] else None,
+            sum_z=np.asarray(arrays["sum_z"], dtype=np.float64),
+            ztz=np.asarray(arrays["ztz"], dtype=np.float64),
+            sum_norm4=float(meta["sum_norm4"]),
+        )
+
+
+@dataclass(frozen=True)
+class FederatedFitReport:
+    """Audit metadata returned alongside a federated `TohoHarmonizer` fit."""
+
+    n_sites: int
+    n_samples_total: int
+    n_features: int
+    n_rounds: int
+    quantile_active: bool
+    min_site_n_guardrail: int
+    total_payload_bytes: int
+    per_site_payload_bytes: dict[str, int] = field(default_factory=dict)
+
+    def summary(self) -> str:
+        """Format a concise human-readable summary of federated communication cost."""
+        kb = self.total_payload_bytes / 1024.0
+        return (
+            f"toho Federated Fit Report (sites={self.n_sites}, N={self.n_samples_total}, "
+            f"P={self.n_features}, rounds={self.n_rounds}, quantile_active={self.quantile_active}, "
+            f"payload={kb:.1f} KB total)"
+        )
+
+
+def compute_site_schema_stats(
+    site_id: str,
+    df: pd.DataFrame,
+    *,
+    feature_cols: Sequence[str] | None = None,
+    site_col: str = "site_id",
+    covar_cols: Sequence[str] | None = None,
+    spline_cols: Sequence[str] | None = None,
+    min_site_n: int = 5,
+) -> SiteSchemaStats:
+    """Compute local covariate schema summary (column types, categories, spline bounds) for one site.
+
+    Parameters
+    ----------
+    site_id : str
+        Unique site identifier.
+    df : DataFrame
+        Site-local training table.
+    feature_cols, site_col, covar_cols, spline_cols : optional
+        Column specifications matching `TohoHarmonizer`.
+    min_site_n : int, default=5
+        Minimum sample count required for privacy disclosure protection.
+
+    Returns
+    -------
+    SiteSchemaStats
+        Aggregate schema metadata containing zero subject rows.
+    """
+    n_s = len(df)
+    _check_min_site_n(site_id, n_s, min_site_n)
+
+    cov_list = list(covar_cols) if covar_cols is not None else []
+    sp_list = list(spline_cols) if spline_cols is not None else []
+    missing_cov = list(
+        dict.fromkeys([c for c in cov_list if c not in df.columns] + [c for c in sp_list if c not in df.columns])
+    )
+    if missing_cov:
+        raise ValueError(f"Site {site_id!r} missing covariate/spline columns: {missing_cov}")
+
+    if feature_cols is not None:
+        fcols = list(feature_cols)
+        missing_f = [c for c in fcols if c not in df.columns]
+        if missing_f:
+            raise ValueError(f"Site {site_id!r} missing feature_cols: {missing_f}")
+    else:
+        excluded = {site_col, *cov_list, *sp_list}
+        fcols = [
+            str(c)
+            for c in df.columns
+            if str(c) not in excluded and pd.api.types.is_numeric_dtype(df[c].dtype)
+        ]
+        if not fcols:
+            raise ValueError(f"Site {site_id!r} could not auto-detect numeric feature columns.")
+
+    sp_set = set(sp_list)
+    numeric_cols: list[str] = []
+    cat_cols: list[str] = []
+    cat_values: dict[str, list[str]] = {}
+    for col in [c for c in cov_list if c not in sp_set]:
+        if _is_categorical_series(df[col]):
+            if bool(df[col].isna().any()):
+                raise ValueError(
+                    f"Site {site_id!r} categorical covariate {col!r} contains missing values."
+                )
+            cat_cols.append(col)
+            cat_values[col] = sorted(df[col].astype(str).unique().tolist())
+        else:
+            vals = df[col].to_numpy(dtype=np.float64)
+            if not np.all(np.isfinite(vals)):
+                raise ValueError(f"Site {site_id!r} numeric covariate {col!r} contains NaN/Inf.")
+            numeric_cols.append(col)
+
+    sp_min: np.ndarray | None = None
+    sp_max: np.ndarray | None = None
+    if sp_list:
+        sp_arr = df[sp_list].to_numpy(dtype=np.float64)
+        if not np.all(np.isfinite(sp_arr)):
+            raise ValueError(f"Site {site_id!r} spline covariates contain NaN/Inf.")
+        sp_min = np.min(sp_arr, axis=0)
+        sp_max = np.max(sp_arr, axis=0)
+
+    return SiteSchemaStats(
+        site_id=str(site_id),
+        n_samples=n_s,
+        feature_cols=fcols,
+        numeric_cols=numeric_cols,
+        cat_cols=cat_cols,
+        cat_values=cat_values,
+        spline_cols=sp_list,
+        spline_min=sp_min,
+        spline_max=sp_max,
+    )
+
+
+def build_shared_covariate_template(
+    schema_stats: Sequence[SiteSchemaStats],
+    *,
+    covar_cols: Sequence[str] | None = None,
+    spline_cols: Sequence[str] | None = None,
+    n_knots: int = 4,
+) -> tuple[list[str], CovariateDesignEncoder]:
+    """Assemble a shared unstandardized `CovariateDesignEncoder` template from site schema stats.
+
+    Establishes identical column order, global reference-dropped categorical vocabularies, and
+    exact pooled B-spline knot vectors (from global `[min, max]`) across all sites.
+    """
+    if not schema_stats:
+        raise ValueError("At least one SiteSchemaStats entry is required.")
+    fcols = list(schema_stats[0].feature_cols)
+    for st in schema_stats[1:]:
+        if st.feature_cols != fcols:
+            raise ValueError(
+                f"Feature column mismatch between sites: {schema_stats[0].site_id!r} vs {st.site_id!r}."
+            )
+
+    enc = CovariateDesignEncoder(
+        covar_cols=covar_cols,
+        spline_cols=spline_cols,
+        n_knots=n_knots,
+    )
+    enc.array_mode_ = False
+    enc.numeric_cols_ = list(schema_stats[0].numeric_cols)
+    enc.cat_cols_ = list(schema_stats[0].cat_cols)
+    enc.spline_cols_fitted_ = list(schema_stats[0].spline_cols)
+
+    out_dim = len(enc.numeric_cols_)
+    if enc.numeric_cols_:
+        enc.numeric_mean_ = np.zeros(len(enc.numeric_cols_), dtype=np.float64)
+        enc.numeric_scale_ = np.ones(len(enc.numeric_cols_), dtype=np.float64)
+
+    n_cat_cols = 0
+    for col in enc.cat_cols_:
+        all_vals = sorted({v for st in schema_stats for v in st.cat_values.get(col, [])})
+        kept = all_vals[1:] if len(all_vals) > 1 else []
+        enc.cat_categories_[col] = kept
+        n_cat_cols += len(kept)
+    if n_cat_cols > 0:
+        enc.cat_mean_ = np.zeros(n_cat_cols, dtype=np.float64)
+        enc.cat_scale_ = np.ones(n_cat_cols, dtype=np.float64)
+        out_dim += n_cat_cols
+
+    if enc.spline_cols_fitted_:
+        mins = np.min(np.vstack([st.spline_min for st in schema_stats if st.spline_min is not None]), axis=0)
+        maxs = np.max(np.vstack([st.spline_max for st in schema_stats if st.spline_max is not None]), axis=0)
+        bounds_arr = np.vstack([mins, maxs])
+        st_fit = SplineTransformer(
+            n_knots=enc.n_knots,
+            degree=enc.spline_degree_,
+            include_bias=False,
+            extrapolation="linear",
+        ).fit(bounds_arr)
+        enc.spline_knots_ = [np.asarray(bs.t, dtype=np.float64) for bs in st_fit.bsplines_]
+        n_sp_out = sum(
+            _eval_bspline_linear_extrap(bounds_arr[:, j], enc.spline_knots_[j], enc.spline_degree_).shape[1]
+            for j in range(len(enc.spline_cols_fitted_))
+        )
+        enc.spline_mean_ = np.zeros(n_sp_out, dtype=np.float64)
+        enc.spline_scale_ = np.ones(n_sp_out, dtype=np.float64)
+        out_dim += n_sp_out
+
+    enc.n_features_out_ = out_dim
+    enc.is_fitted_ = True
+    return (fcols, enc)
+
+
+def _finalize_encoder_scaling(
+    template: CovariateDesignEncoder,
+    cov_mean: np.ndarray | None,
+    cov_scale: np.ndarray | None,
+) -> CovariateDesignEncoder:
+    """Populate exact pooled `(mean, scale)` blocks onto a fitted `CovariateDesignEncoder`."""
+    enc = copy.deepcopy(template)
+    if cov_mean is None or cov_scale is None or enc.n_features_out_ == 0:
+        return enc
+    if enc.array_mode_:
+        enc.numeric_mean_ = cov_mean.copy()
+        enc.numeric_scale_ = cov_scale.copy()
+        return enc
+
+    cursor = 0
+    if enc.numeric_cols_:
+        k = len(enc.numeric_cols_)
+        enc.numeric_mean_ = cov_mean[cursor : cursor + k].copy()
+        enc.numeric_scale_ = cov_scale[cursor : cursor + k].copy()
+        cursor += k
+    if enc.cat_cols_ and enc.cat_mean_ is not None:
+        k = int(enc.cat_mean_.shape[0])
+        enc.cat_mean_ = cov_mean[cursor : cursor + k].copy()
+        enc.cat_scale_ = cov_scale[cursor : cursor + k].copy()
+        cursor += k
+    if enc.spline_cols_fitted_ and enc.spline_mean_ is not None:
+        k = int(enc.spline_mean_.shape[0])
+        enc.spline_mean_ = cov_mean[cursor : cursor + k].copy()
+        enc.spline_scale_ = cov_scale[cursor : cursor + k].copy()
+        cursor += k
+    return enc
+
+
+def compute_site_round1_stats(
+    site_id: str,
+    x_site: np.ndarray,
+    c_raw_site: np.ndarray | None = None,
+    *,
+    min_site_n: int = 5,
+) -> SiteRound1Stats:
+    """Compute Round-1 covariate and feature cross-product sufficient statistics locally at one site.
+
+    Parameters
+    ----------
+    site_id : str
+        Unique site identifier.
+    x_site : ndarray of shape (n_s, P)
+        Local site feature matrix (must be finite).
+    c_raw_site : ndarray of shape (n_s, K), optional
+        Unstandardized local covariate design matrix evaluated via the shared template.
+    min_site_n : int, default=5
+        Minimum sample-size privacy disclosure guardrail.
+
+    Returns
+    -------
+    SiteRound1Stats
+        Aggregate Round-1 sufficient statistics (zero subject rows).
+    """
+    x_arr = np.asarray(x_site, dtype=np.float64)
+    if x_arr.ndim != 2:
+        raise ValueError(f"Expected 2D feature array for site {site_id!r}; got shape {x_arr.shape}.")
+    n_s = int(x_arr.shape[0])
+    _check_min_site_n(site_id, n_s, min_site_n)
+    if not np.all(np.isfinite(x_arr)):
+        raise ValueError(f"Site {site_id!r} feature matrix contains NaN or Inf values.")
+
+    sum_x = np.sum(x_arr, axis=0)
+    sum_x2 = np.sum(x_arr**2, axis=0)
+
+    if c_raw_site is None or c_raw_site.shape[1] == 0:
+        return SiteRound1Stats(
+            site_id=str(site_id),
+            n_samples=n_s,
+            sum_x=sum_x,
+            sum_x2=sum_x2,
+        )
+
+    c_arr = np.asarray(c_raw_site, dtype=np.float64)
+    if c_arr.ndim == 1:
+        c_arr = c_arr[:, None]
+    if c_arr.shape[0] != n_s:
+        raise ValueError(f"Site {site_id!r} covariate rows ({c_arr.shape[0]}) != X rows ({n_s}).")
+    if not np.all(np.isfinite(c_arr)):
+        raise ValueError(f"Site {site_id!r} covariates contain NaN or Inf values.")
+
+    return SiteRound1Stats(
+        site_id=str(site_id),
+        n_samples=n_s,
+        sum_x=sum_x,
+        sum_x2=sum_x2,
+        sum_c_raw=np.sum(c_arr, axis=0),
+        ctc_raw=c_arr.T @ c_arr,
+        ctx_raw=c_arr.T @ x_arr,
+    )
+
+
+def aggregate_round1_stats(
+    round1_stats: Sequence[SiteRound1Stats],
+    *,
+    ridge_alpha: float = 1e-2,
+    min_site_n: int = 5,
+) -> Round1Aggregate:
+    """Solve exact pooled biological covariate slopes `beta` and residual scaling from Round-1 stats.
+
+    Algebraically transforms raw per-site cross-products into exact globally standardized
+    covariate cross-products and solves `[Site_OH | C_std] theta = X` identically to pooled
+    `fit_covariate_and_site_effects()`.
+
+    Parameters
+    ----------
+    round1_stats : Sequence[SiteRound1Stats]
+        Round-1 sufficient statistics from all participating sites.
+    ridge_alpha : float, default=1e-2
+        Ridge regularization strength on biological covariate slopes.
+    min_site_n : int, default=5
+        Minimum sample-size privacy disclosure guardrail enforced per site.
+
+    Returns
+    -------
+    Round1Aggregate
+        Exact pooled `beta`, site intercepts, covariate `(mean, scale)`, and residual `(mean, scale)`.
+    """
+    if not round1_stats:
+        raise ValueError("round1_stats must contain at least one site.")
+    ordered = sorted(round1_stats, key=lambda st: st.site_id)
+    for st in ordered:
+        _check_min_site_n(st.site_id, st.n_samples, min_site_n)
+
+    n_s = len(ordered)
+    n_tot = sum(st.n_samples for st in ordered)
+    n_tot_f = float(n_tot)
+    p = int(ordered[0].sum_x.shape[0])
+    site_counts = {st.site_id: st.n_samples for st in ordered}
+
+    has_c = ordered[0].sum_c_raw is not None
+    if not has_c:
+        site_ints = {st.site_id: st.sum_x / float(st.n_samples) for st in ordered}
+        sum_r = sum((st.sum_x for st in ordered), np.zeros(p, dtype=np.float64))
+        sum_r2 = sum((st.sum_x2 for st in ordered), np.zeros(p, dtype=np.float64))
+        r_mean = sum_r / n_tot_f
+        r_var = np.maximum(sum_r2 / n_tot_f - r_mean**2, 0.0)
+        r_sd = np.sqrt(r_var)
+        r_scale = np.where(r_sd > _EPS, r_sd, 1.0)
+        return Round1Aggregate(
+            beta=None,
+            site_intercepts=site_ints,
+            resid_mean=r_mean,
+            resid_scale=r_scale,
+            cov_mean=None,
+            cov_scale=None,
+            site_counts=site_counts,
+        )
+
+    assert ordered[0].sum_c_raw is not None and ordered[0].ctc_raw is not None
+    n_c = int(ordered[0].sum_c_raw.shape[0])
+    sum_c_tot = np.zeros(n_c, dtype=np.float64)
+    sum_c2_tot = np.zeros(n_c, dtype=np.float64)
+    for st in ordered:
+        assert st.sum_c_raw is not None and st.ctc_raw is not None
+        sum_c_tot += st.sum_c_raw
+        sum_c2_tot += np.diag(st.ctc_raw)
+
+    cov_mean = sum_c_tot / n_tot_f
+    cov_var = np.maximum(sum_c2_tot / n_tot_f - cov_mean**2, 0.0)
+    cov_sd = np.sqrt(cov_var)
+    cov_scale = np.where(cov_sd > _EPS, cov_sd, 1.0)
+    inv_sc = 1.0 / cov_scale
+
+    # Assemble exact global Gram matrix for [Site_OH | C_std] and RHS [Site_OH | C_std]^T X
+    gram = np.zeros((n_s + n_c, n_s + n_c), dtype=np.float64)
+    rhs = np.zeros((n_s + n_c, p), dtype=np.float64)
+    ctc_std_tot = np.zeros((n_c, n_c), dtype=np.float64)
+    ctx_std_tot = np.zeros((n_c, p), dtype=np.float64)
+    sum_c_std_tot = np.zeros(n_c, dtype=np.float64)
+    sum_x_tot = np.zeros(p, dtype=np.float64)
+    sum_x2_tot = np.zeros(p, dtype=np.float64)
+
+    for i, st in enumerate(ordered):
+        assert st.sum_c_raw is not None and st.ctc_raw is not None and st.ctx_raw is not None
+        ns_f = float(st.n_samples)
+        sum_c_std = (st.sum_c_raw - ns_f * cov_mean) * inv_sc
+        ctc_centered = (
+            st.ctc_raw
+            - np.outer(cov_mean, st.sum_c_raw)
+            - np.outer(st.sum_c_raw, cov_mean)
+            + ns_f * np.outer(cov_mean, cov_mean)
+        )
+        ctc_std = ctc_centered * np.outer(inv_sc, inv_sc)
+        ctx_std = (st.ctx_raw - np.outer(cov_mean, st.sum_x)) * inv_sc[:, None]
+
+        gram[i, i] = ns_f + 1e-10
+        gram[i, n_s:] = sum_c_std
+        gram[n_s:, i] = sum_c_std
+        rhs[i, :] = st.sum_x
+
+        ctc_std_tot += ctc_std
+        ctx_std_tot += ctx_std
+        sum_c_std_tot += sum_c_std
+        sum_x_tot += st.sum_x
+        sum_x2_tot += st.sum_x2
+
+    gram[n_s:, n_s:] = ctc_std_tot + float(ridge_alpha) * np.eye(n_c, dtype=np.float64)
+    rhs[n_s:, :] = ctx_std_tot
+
+    theta = np.linalg.solve(gram, rhs)
+    gamma = np.asarray(theta[:n_s, :], dtype=np.float64)
+    beta = np.asarray(theta[n_s:, :], dtype=np.float64)
+    site_ints = {ordered[i].site_id: gamma[i].copy() for i in range(n_s)}
+
+    # Exact pooled residual moments for resid = X - C_std @ beta
+    sum_r = sum_x_tot - sum_c_std_tot @ beta
+    r_mean = sum_r / n_tot_f
+    # diag(R^T R) = sum(X^2) - 2 diag(beta^T C^T X) + diag(beta^T C^T C beta)
+    cross_term = np.sum(beta * ctx_std_tot, axis=0)
+    quad_term = np.sum(beta * (ctc_std_tot @ beta), axis=0)
+    sum_r2 = sum_x2_tot - 2.0 * cross_term + quad_term
+    r_var = np.maximum(sum_r2 / n_tot_f - r_mean**2, 0.0)
+    r_sd = np.sqrt(r_var)
+    r_scale = np.where(r_sd > _EPS, r_sd, 1.0)
+
+    return Round1Aggregate(
+        beta=beta,
+        site_intercepts=site_ints,
+        resid_mean=r_mean,
+        resid_scale=r_scale,
+        cov_mean=cov_mean,
+        cov_scale=cov_scale,
+        site_counts=site_counts,
+    )
+
+
+def compute_site_quantile_stats(
+    site_id: str,
+    resid_site: np.ndarray,
+    *,
+    n_quantiles: int = 101,
+    min_site_n: int = 5,
+) -> SiteQuantileStats:
+    """Compute local 1D quantile knots and skewness summary for one site (zero subject rows)."""
+    arr = np.asarray(resid_site, dtype=np.float64)
+    n_s = int(arr.shape[0])
+    _check_min_site_n(site_id, n_s, min_site_n)
+
+    q_grid = np.linspace(0.01, 0.99, max(5, int(n_quantiles)), dtype=np.float64)
+    knots = _enforce_strictly_increasing(np.quantile(arr, q_grid, axis=0))
+
+    centered = arr - np.mean(arr, axis=0, keepdims=True)
+    m2 = np.mean(centered**2, axis=0)
+    m3 = np.mean(centered**3, axis=0)
+    valid = m2 > (_EPS**2)
+    sk = np.zeros(arr.shape[1], dtype=np.float64)
+    sk[valid] = np.abs(m3[valid] / (m2[valid] ** 1.5))
+    mean_abs_skew = float(np.mean(sk))
+
+    return SiteQuantileStats(
+        site_id=str(site_id),
+        n_samples=n_s,
+        knots=knots,
+        mean_abs_skew=mean_abs_skew,
+    )
+
+
+def aggregate_quantile_stats(
+    q_stats: Sequence[SiteQuantileStats],
+    *,
+    n_quantiles: int = 101,
+    shrinkage_n0: float = 25.0,
+    reference_site: str | None = None,
+) -> tuple[QuantileBarycenterMap, float]:
+    """Assemble an exact `QuantileBarycenterMap` from per-site aggregate quantile knots.
+
+    Returns `(quantile_map, max_site_skew_excess)`.
+    """
+    ordered = sorted(q_stats, key=lambda st: st.site_id)
+    uniq_sites = [st.site_id for st in ordered]
+    if reference_site is not None and reference_site not in uniq_sites:
+        raise ValueError(f"reference_site={reference_site!r} was not found in sites {uniq_sites}.")
+
+    site_knots = {st.site_id: st.knots.copy() for st in ordered}
+    site_counts = {st.site_id: st.n_samples for st in ordered}
+    w_arr = np.array([float(st.n_samples) for st in ordered], dtype=np.float64)
+    w_arr /= np.sum(w_arr)
+    bary_knots = np.tensordot(w_arr, np.stack([site_knots[s] for s in uniq_sites], axis=0), axes=(0, 0))
+
+    shrink_weights: dict[str, float] = {}
+    if shrinkage_n0 > 0.0:
+        b_mu = np.mean(bary_knots, axis=0, keepdims=True)
+        b_sd = np.std(bary_knots, axis=0, keepdims=True)
+        b_sd = np.where(b_sd > _EPS, b_sd, 1.0)
+        b_shape = (bary_knots - b_mu) / b_sd
+        for s in uniq_sites:
+            n_s_f = float(site_counts[s])
+            w_s = n_s_f / (n_s_f + float(shrinkage_n0))
+            shrink_weights[s] = w_s
+            kn = site_knots[s]
+            k_mu = np.mean(kn, axis=0, keepdims=True)
+            k_sd = np.std(kn, axis=0, keepdims=True)
+            k_sd = np.where(k_sd > _EPS, k_sd, 1.0)
+            s_shape = (kn - k_mu) / k_sd
+            shrunk_shape = w_s * s_shape + (1.0 - w_s) * b_shape
+            site_knots[s] = _enforce_strictly_increasing(k_mu + k_sd * shrunk_shape)
+    else:
+        for s in uniq_sites:
+            shrink_weights[s] = 1.0
+
+    qm = QuantileBarycenterMap(
+        n_quantiles=n_quantiles,
+        shrinkage_n0=shrinkage_n0,
+        reference_site=reference_site,
+    )
+    qm.site_knots_ = site_knots
+    qm.site_counts_ = site_counts
+    qm.effective_shrinkage_weights_ = shrink_weights
+    qm.target_knots_ = (
+        site_knots[reference_site].copy() if reference_site is not None else bary_knots
+    )
+    qm.is_fitted_ = True
+
+    max_skew_excess = max(
+        (max(0.0, st.mean_abs_skew - float(np.sqrt(6.0 / float(max(st.n_samples, 4))))) for st in ordered),
+        default=0.0,
+    )
+    return (qm, max_skew_excess)
+
+
+def compute_site_round2_stats(
+    site_id: str,
+    z_site: np.ndarray,
+    *,
+    cov_shrinkage: CovShrinkageMode = "double",
+    min_site_n: int = 5,
+) -> SiteRound2Stats:
+    """Compute Round-2 local and global Ledoit-Wolf covariance sufficient stats at one site.
+
+    Parameters
+    ----------
+    site_id : str
+        Unique site identifier.
+    z_site : ndarray of shape (n_s, P)
+        Globally standardized local residuals `(resid - resid_mean) / resid_scale`.
+    cov_shrinkage : {"double", "lw", "none"}, default="double"
+        Covariance shrinkage mode determining whether local `LedoitWolf` or sample covariance
+        is attached.
+    min_site_n : int, default=5
+        Minimum sample-size privacy disclosure guardrail.
+
+    Returns
+    -------
+    SiteRound2Stats
+        Aggregate covariance sufficient statistics (zero subject rows).
+    """
+    z_arr = np.asarray(z_site, dtype=np.float64)
+    n_s = int(z_arr.shape[0])
+    _check_min_site_n(site_id, n_s, min_site_n)
+
+    mu_z = np.mean(z_arr, axis=0)
+    sum_z = np.sum(z_arr, axis=0)
+    ztz = z_arr.T @ z_arr
+    # Exact fourth-order scalar needed for pooled sklearn LedoitWolf shrinkage
+    sum_norm4 = float(np.sum(np.sum(z_arr**2, axis=1) ** 2))
+
+    cov_lw: np.ndarray | None = None
+    cov_emp: np.ndarray | None = None
+    if n_s >= 5:
+        if cov_shrinkage == "none":
+            cov_emp = np.atleast_2d(np.cov(z_arr, rowvar=False))
+        else:
+            cov_lw = np.asarray(LedoitWolf().fit(z_arr).covariance_, dtype=np.float64)
+
+    return SiteRound2Stats(
+        site_id=str(site_id),
+        n_samples=n_s,
+        mu_z=mu_z,
+        cov_lw=cov_lw,
+        cov_emp=cov_emp,
+        sum_z=sum_z,
+        ztz=ztz,
+        sum_norm4=sum_norm4,
+    )
+
+
+def aggregate_round2_stats(
+    round2_stats: Sequence[SiteRound2Stats],
+    *,
+    n_iter: int = 12,
+    cov_shrinkage: CovShrinkageMode = "double",
+    reference_site: str | None = None,
+    eig_floor: float = 1e-5,
+    tol: float = 1e-9,
+    min_site_n: int = 5,
+) -> BuresWassersteinMap:
+    """Assemble an exact `BuresWassersteinMap` from Round-2 site sufficient statistics.
+
+    Reconstructs the exact pooled global `LedoitWolf` covariance, applies double covariance
+    shrinkage, solves the Bures-Wasserstein Fréchet barycenter (or pins `reference_site`),
+    and computes exact Monge-Brenier maps `(A_s, A_s^{-1})` for every participating site.
+    """
+    if not round2_stats:
+        raise ValueError("round2_stats must contain at least one site.")
+    ordered = sorted(round2_stats, key=lambda st: st.site_id)
+    for st in ordered:
+        _check_min_site_n(st.site_id, st.n_samples, min_site_n)
+
+    uniq_sites = [st.site_id for st in ordered]
+    if reference_site is not None and reference_site not in uniq_sites:
+        raise ValueError(
+            f"reference_site={reference_site!r} was not found in training sites {uniq_sites}."
+        )
+
+    n_tot = sum(st.n_samples for st in ordered)
+    n_p = int(ordered[0].mu_z.shape[0])
+    ztz_sum = sum((st.ztz for st in ordered), np.zeros((n_p, n_p), dtype=np.float64))
+    sum_z_tot = sum((st.sum_z for st in ordered), np.zeros(n_p, dtype=np.float64))
+    sum_norm4_tot = sum(st.sum_norm4 for st in ordered)
+
+    cov_glob = _pooled_ledoit_wolf_cov(n_tot, ztz_sum, sum_norm4_tot, sum_z_tot) + 1e-4 * np.eye(n_p)
+
+    site_means: dict[str, np.ndarray] = {}
+    site_covs: dict[str, np.ndarray] = {}
+    site_counts: dict[str, int] = {}
+    site_alphas: dict[str, float] = {}
+    weights: dict[str, float] = {}
+
+    for st in ordered:
+        s = st.site_id
+        n_s = st.n_samples
+        site_counts[s] = n_s
+        weights[s] = float(n_s) / float(n_tot)
+        site_means[s] = st.mu_z.copy()
+        if n_s >= 5:
+            if cov_shrinkage == "none":
+                assert st.cov_emp is not None
+                site_covs[s] = st.cov_emp + 1e-4 * np.eye(n_p)
+                site_alphas[s] = 1.0
+            else:
+                assert st.cov_lw is not None
+                cov_s = st.cov_lw + 1e-4 * np.eye(n_p)
+                if cov_shrinkage == "lw":
+                    site_covs[s] = cov_s
+                    site_alphas[s] = 1.0
+                else:
+                    alpha = min(1.0, float(n_s) / float(max(2 * n_p, 12)))
+                    site_covs[s] = alpha * cov_s + (1.0 - alpha) * cov_glob
+                    site_alphas[s] = alpha
+        else:
+            site_covs[s] = cov_glob.copy()
+            site_alphas[s] = 0.0
+
+    if reference_site is not None:
+        target_mean = site_means[reference_site].copy()
+        target_cov = site_covs[reference_site].copy()
+        bary_delta = 0.0
+    else:
+        target_mean = np.zeros(n_p, dtype=np.float64)
+        for s in uniq_sites:
+            target_mean += weights[s] * site_means[s]
+        target_cov, bary_delta = compute_bures_wasserstein_barycenter(
+            site_covs,
+            weights,
+            n_iter=n_iter,
+            floor=eig_floor,
+            tol=tol,
+        )
+
+    site_maps: dict[str, np.ndarray] = {}
+    site_inv_maps: dict[str, np.ndarray] = {}
+    with _eigh_thread_context(n_p):
+        for s in uniq_sites:
+            if reference_site is not None and s == reference_site:
+                a_s = np.eye(n_p, dtype=np.float64)
+                a_inv = np.eye(n_p, dtype=np.float64)
+            else:
+                a_s, a_inv = _monge_brenier_pair(site_covs[s], target_cov, floor=eig_floor)
+            site_maps[s] = a_s
+            site_inv_maps[s] = a_inv
+
+    bw = BuresWassersteinMap(
+        n_iter=n_iter,
+        cov_shrinkage=cov_shrinkage,
+        reference_site=reference_site,
+        eig_floor=eig_floor,
+        tol=tol,
+    )
+    bw.target_mean_ = np.asarray(target_mean, dtype=np.float64)
+    bw.target_cov_ = np.asarray(target_cov, dtype=np.float64)
+    bw.global_cov_ = cov_glob
+    bw.site_means_ = site_means
+    bw.site_covs_ = site_covs
+    bw.site_maps_ = site_maps
+    bw.site_inv_maps_ = site_inv_maps
+    bw.site_counts_ = site_counts
+    bw.site_blend_alphas_ = site_alphas
+    bw.barycenter_delta_ = bary_delta
+    bw.is_fitted_ = True
+    return bw
+
+
+def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHarmonizer:
+    """Return a privacy-scoped copy of `harmonizer` containing only `site_id`'s transport parameters.
+
+    Prevents participating hospitals from inspecting other sites' means, covariances, quantile
+    knots, or Monge-Brenier maps while preserving exact `transform()`, `inverse_transform()`,
+    and `.toho` serialization for `site_id`.
+    """
+    harmonizer._check_is_fitted()
+    s_key = str(site_id)
+    if s_key not in harmonizer.bw_map_.site_maps_:
+        raise ValueError(f"Site {s_key!r} is not present in this TohoHarmonizer.")
+
+    scoped = copy.deepcopy(harmonizer)
+    scoped.site_counts_ = {s_key: scoped.site_counts_[s_key]}
+    bw = scoped.bw_map_
+    bw.site_means_ = {s_key: bw.site_means_[s_key]}
+    bw.site_covs_ = {s_key: bw.site_covs_[s_key]}
+    bw.site_maps_ = {s_key: bw.site_maps_[s_key]}
+    bw.site_inv_maps_ = {s_key: bw.site_inv_maps_[s_key]}
+    bw.site_counts_ = {s_key: bw.site_counts_[s_key]}
+    bw.site_blend_alphas_ = {s_key: bw.site_blend_alphas_[s_key]}
+    if bw.reference_site is not None and bw.reference_site != s_key:
+        bw.reference_site = None
+
+    if scoped.quantile_map_ is not None:
+        qm = scoped.quantile_map_
+        if s_key in qm.site_knots_:
+            qm.site_knots_ = {s_key: qm.site_knots_[s_key]}
+            qm.site_counts_ = {s_key: qm.site_counts_[s_key]}
+            qm.effective_shrinkage_weights_ = {s_key: qm.effective_shrinkage_weights_[s_key]}
+        if qm.reference_site is not None and qm.reference_site != s_key:
+            qm.reference_site = None
+
+    if scoped.scale_site_offsets_:
+        scoped.scale_site_offsets_ = (
+            {s_key: scoped.scale_site_offsets_[s_key]}
+            if s_key in scoped.scale_site_offsets_
+            else {}
+        )
+    return scoped
+
+
+def fit_federated(
+    site_tables: Mapping[str, pd.DataFrame | tuple[np.ndarray, np.ndarray | None]],
+    *,
+    feature_cols: Sequence[str] | None = None,
+    site_col: str = "site_id",
+    covar_cols: Sequence[str] | None = None,
+    spline_cols: Sequence[str] | None = None,
+    quantile_pre: bool | Literal["auto"] = False,
+    quantile_auto_min_n: int = 25,
+    quantile_auto_min_skew: float = 0.35,
+    n_quantiles: int = 101,
+    quantile_shrinkage_n0: float = 25.0,
+    cov_shrinkage: CovShrinkageMode = "double",
+    reference_site: str | None = None,
+    n_knots: int = 4,
+    ridge_alpha: float = 1e-2,
+    barycenter_iter: int = 12,
+    min_site_n: int = 5,
+    return_features_only: bool = False,
+) -> tuple[TohoHarmonizer, FederatedFitReport]:
+    """Fit an exact `TohoHarmonizer` across decentralized site tables with zero row pooling.
+
+    Executes the federated sufficient-statistics protocol in-memory across `{site_id: table}`
+    (DataFrames or `(X, covars)` NumPy tuples), serializing each site's aggregate payloads to
+    measure exact communication cost and enforcing `min_site_n` privacy guardrails.
+
+    Parameters
+    ----------
+    site_tables : Mapping[str, DataFrame or tuple[ndarray, ndarray | None]]
+        Site-keyed local datasets. Raw subject rows never leave each site's local closure.
+    feature_cols, site_col, covar_cols, spline_cols : optional
+        Column specifications matching `TohoHarmonizer`.
+    quantile_pre : bool or "auto", default=False
+        Controls optional aggregate quantile exchange (`False` uses strictly 2 rounds).
+    quantile_auto_min_n : int, default=25
+        Minimum per-site count for auto-enabling quantile pre-alignment.
+    quantile_auto_min_skew : float, default=0.35
+        Minimum excess between-site skewness for `quantile_pre="auto"`.
+    n_quantiles : int, default=101
+        Number of quantile knots per feature when quantiles are active.
+    quantile_shrinkage_n0 : float, default=25.0
+        Empirical-Bayes quantile shrinkage prior `n0`.
+    cov_shrinkage : {"double", "lw", "none"}, default="double"
+        Site covariance regularization mode.
+    reference_site : str, optional
+        Optional canonical reference site (`None` aligns to Bures-Wasserstein barycenter).
+    n_knots : int, default=4
+        Number of cubic B-spline knots for `spline_cols`.
+    ridge_alpha : float, default=1e-2
+        Ridge regularization penalty on biological covariate slopes.
+    barycenter_iter : int, default=12
+        Maximum fixed-point iterations for Bures-Wasserstein barycenter.
+    min_site_n : int, default=5
+        Minimum sample count per site enforced as a privacy disclosure guardrail.
+    return_features_only : bool, default=False
+        Passed through to the constructed `TohoHarmonizer`.
+
+    Returns
+    -------
+    tuple[TohoHarmonizer, FederatedFitReport]
+        Exact fitted `TohoHarmonizer` (numerically equivalent to pooled `.fit()` to `< 1e-10`)
+        and communication/privacy audit report.
+    """
+    from toho.estimator import TohoHarmonizer, TohoRegimeWarning
+
+    if not site_tables:
+        raise ValueError("site_tables must contain at least one site.")
+
+    ordered_sites = sorted(str(k) for k in site_tables)
+    per_site_bytes: dict[str, int] = {s: 0 for s in ordered_sites}
+    is_df_mode = isinstance(site_tables[ordered_sites[0]], pd.DataFrame)
+
+    # Pre-round schema alignment (for DataFrames) or NumPy array extraction
+    x_by_site: dict[str, np.ndarray] = {}
+    c_raw_by_site: dict[str, np.ndarray | None] = {}
+    fcols: list[str]
+    template_enc: CovariateDesignEncoder
+
+    if is_df_mode:
+        schema_list: list[SiteSchemaStats] = []
+        for s in ordered_sites:
+            tbl = site_tables[s]
+            if not isinstance(tbl, pd.DataFrame):
+                raise TypeError("All entries in site_tables must share the same type (DataFrame or tuple).")
+            st_schema = compute_site_schema_stats(
+                s,
+                tbl,
+                feature_cols=feature_cols,
+                site_col=site_col,
+                covar_cols=covar_cols,
+                spline_cols=spline_cols,
+                min_site_n=min_site_n,
+            )
+            per_site_bytes[s] += len(st_schema.to_bytes())
+            schema_list.append(st_schema)
+        fcols, template_enc = build_shared_covariate_template(
+            schema_list,
+            covar_cols=covar_cols,
+            spline_cols=spline_cols,
+            n_knots=n_knots,
+        )
+        for s in ordered_sites:
+            tbl_df = site_tables[s]
+            assert isinstance(tbl_df, pd.DataFrame)
+            x_by_site[s] = tbl_df[fcols].to_numpy(dtype=np.float64)
+            c_raw_by_site[s] = template_enc.transform(tbl_df)
+    else:
+        n_p_ref: int | None = None
+        n_c_ref: int | None = None
+        for s in ordered_sites:
+            entry = site_tables[s]
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise TypeError("NumPy site_tables entries must be `(X_site, covars_site | None)` tuples.")
+            xs, cs = entry
+            x_arr = np.asarray(xs, dtype=np.float64)
+            if n_p_ref is None:
+                n_p_ref = int(x_arr.shape[1])
+            elif x_arr.shape[1] != n_p_ref:
+                raise ValueError(f"Feature count mismatch at site {s!r}: {x_arr.shape[1]} != {n_p_ref}.")
+            x_by_site[s] = x_arr
+            if cs is not None:
+                c_arr = np.asarray(cs, dtype=np.float64)
+                if c_arr.ndim == 1:
+                    c_arr = c_arr[:, None]
+                if n_c_ref is None:
+                    n_c_ref = int(c_arr.shape[1])
+                elif c_arr.shape[1] != n_c_ref:
+                    raise ValueError(f"Covariate count mismatch at site {s!r}.")
+                c_raw_by_site[s] = c_arr
+            else:
+                c_raw_by_site[s] = None
+
+        assert n_p_ref is not None
+        fcols = list(feature_cols) if feature_cols is not None else [f"x{j}" for j in range(n_p_ref)]
+        template_enc = CovariateDesignEncoder()
+        template_enc.array_mode_ = n_c_ref is not None and n_c_ref > 0
+        template_enc.n_features_out_ = int(n_c_ref or 0)
+        template_enc.is_fitted_ = True
+
+    # Round 1: Local covariate & feature cross-product sufficient statistics
+    r1_stats: list[SiteRound1Stats] = []
+    for s in ordered_sites:
+        st1 = compute_site_round1_stats(s, x_by_site[s], c_raw_by_site[s], min_site_n=min_site_n)
+        per_site_bytes[s] += len(st1.to_bytes())
+        r1_stats.append(st1)
+
+    r1_agg = aggregate_round1_stats(r1_stats, ridge_alpha=ridge_alpha, min_site_n=min_site_n)
+    fitted_enc = _finalize_encoder_scaling(template_enc, r1_agg.cov_mean, r1_agg.cov_scale)
+
+    # Local covariate residualization at each site using broadcast beta
+    resid_by_site: dict[str, np.ndarray] = {}
+    for s in ordered_sites:
+        if r1_agg.beta is not None and c_raw_by_site[s] is not None:
+            assert r1_agg.cov_mean is not None and r1_agg.cov_scale is not None
+            c_std = (c_raw_by_site[s] - r1_agg.cov_mean) / r1_agg.cov_scale
+            resid_by_site[s] = x_by_site[s] - c_std @ r1_agg.beta
+        else:
+            resid_by_site[s] = x_by_site[s].copy()
+
+    # Resolve quantile regime guardrail
+    min_n_obs = min(r1_agg.site_counts.values())
+    fit_warnings: list[str] = []
+    check_auto_skew = False
+    if quantile_pre == "auto":
+        if min_n_obs >= int(quantile_auto_min_n):
+            want_quantile = True
+            check_auto_skew = float(quantile_auto_min_skew) > 0.0
+        else:
+            want_quantile = False
+            msg = (
+                f"quantile_pre='auto' disabled marginal quantile pre-alignment because "
+                f"min_site_n={min_n_obs} < {int(quantile_auto_min_n)}; using pure "
+                f"double-shrinkage BW-OT for small-N stability."
+            )
+            fit_warnings.append(msg)
+            warnings.warn(msg, TohoRegimeWarning, stacklevel=2)
+    elif isinstance(quantile_pre, bool):
+        want_quantile = quantile_pre
+        if want_quantile and min_n_obs < int(quantile_auto_min_n):
+            msg = (
+                f"quantile_pre=True requested with min_site_n={min_n_obs} < "
+                f"{int(quantile_auto_min_n)}. Consider quantile_pre='auto' or "
+                f"quantile_shrinkage_n0 >= 25.0 to avoid small-N quantile overfitting."
+            )
+            fit_warnings.append(msg)
+            warnings.warn(msg, TohoRegimeWarning, stacklevel=2)
+    else:
+        raise ValueError(f"quantile_pre must be True, False, or 'auto'; got {quantile_pre!r}.")
+
+    # Optional quantile exchange (only when quantile_pre is True or candidate for 'auto')
+    n_rounds = 2
+    quantile_active = False
+    quantile_skew_excess = 0.0
+    quantile_map: QuantileBarycenterMap | None = None
+    resid_mean = r1_agg.resid_mean
+    resid_scale = r1_agg.resid_scale
+
+    if want_quantile:
+        q_stats_list: list[SiteQuantileStats] = []
+        for s in ordered_sites:
+            qs = compute_site_quantile_stats(
+                s, resid_by_site[s], n_quantiles=n_quantiles, min_site_n=min_site_n
+            )
+            per_site_bytes[s] += len(qs.to_bytes())
+            q_stats_list.append(qs)
+        cand_qm, skew_exc = aggregate_quantile_stats(
+            q_stats_list,
+            n_quantiles=n_quantiles,
+            shrinkage_n0=quantile_shrinkage_n0,
+            reference_site=reference_site,
+        )
+        quantile_skew_excess = skew_exc
+        if not check_auto_skew or skew_exc >= float(quantile_auto_min_skew):
+            quantile_active = True
+            quantile_map = cand_qm
+            n_rounds = 3
+            # Apply local quantile alignment and aggregate exact post-quantile residual mean/SD
+            n_tot_f = float(sum(r1_agg.site_counts.values()))
+            p_dim = len(fcols)
+            sum_rq = np.zeros(p_dim, dtype=np.float64)
+            sum_rq2 = np.zeros(p_dim, dtype=np.float64)
+            for s in ordered_sites:
+                rq_s = quantile_map.transform(resid_by_site[s], np.full(len(resid_by_site[s]), s))
+                resid_by_site[s] = rq_s
+                sum_rq += np.sum(rq_s, axis=0)
+                sum_rq2 += np.sum(rq_s**2, axis=0)
+                per_site_bytes[s] += 2 * p_dim * 8
+            resid_mean = sum_rq / n_tot_f
+            r_sd = np.sqrt(np.maximum(sum_rq2 / n_tot_f - resid_mean**2, 0.0))
+            resid_scale = np.where(r_sd > _EPS, r_sd, 1.0)
+
+    # Round 2: Local standardized Ledoit-Wolf + exact pooled global Ledoit-Wolf sufficient stats
+    r2_stats: list[SiteRound2Stats] = []
+    for s in ordered_sites:
+        z_s = (resid_by_site[s] - resid_mean) / resid_scale
+        st2 = compute_site_round2_stats(
+            s, z_s, cov_shrinkage=cov_shrinkage, min_site_n=min_site_n
+        )
+        per_site_bytes[s] += len(st2.to_bytes())
+        r2_stats.append(st2)
+
+    bw_map = aggregate_round2_stats(
+        r2_stats,
+        n_iter=barycenter_iter,
+        cov_shrinkage=cov_shrinkage,
+        reference_site=reference_site,
+        min_site_n=min_site_n,
+    )
+
+    # Assemble standard TohoHarmonizer instance identical to pooled .fit()
+    harm = TohoHarmonizer(
+        feature_cols=feature_cols,
+        site_col=site_col,
+        covar_cols=covar_cols,
+        spline_cols=spline_cols,
+        quantile_pre=quantile_pre,
+        quantile_auto_min_n=quantile_auto_min_n,
+        quantile_auto_min_skew=quantile_auto_min_skew,
+        n_quantiles=n_quantiles,
+        quantile_shrinkage_n0=quantile_shrinkage_n0,
+        cov_shrinkage=cov_shrinkage,
+        reference_site=reference_site,
+        n_knots=n_knots,
+        ridge_alpha=ridge_alpha,
+        barycenter_iter=barycenter_iter,
+        return_features_only=return_features_only,
+    )
+    harm.feature_cols_ = fcols
+    harm.n_features_in_ = len(fcols)
+    harm.site_counts_ = dict(r1_agg.site_counts)
+    harm.fit_warnings_ = fit_warnings
+    harm.covariate_encoder_ = fitted_enc
+    harm.use_longitudinal_ = False
+    harm.lme_ = None
+    harm.long_mu_ = None
+    harm.long_sd_ = None
+    harm.beta_ = r1_agg.beta
+    harm.heteroscedastic_active_ = False
+    harm.scale_beta_ = None
+    harm.scale_target_intercept_ = None
+    harm.scale_site_offsets_ = {}
+    harm.quantile_skew_excess_ = quantile_skew_excess
+    harm.quantile_active_ = quantile_active
+    harm.quantile_map_ = quantile_map
+    harm.resid_mean_ = resid_mean
+    harm.resid_scale_ = resid_scale
+    harm.bw_map_ = bw_map
+    harm.is_fitted_ = True
+
+    report = FederatedFitReport(
+        n_sites=len(ordered_sites),
+        n_samples_total=sum(r1_agg.site_counts.values()),
+        n_features=len(fcols),
+        n_rounds=n_rounds,
+        quantile_active=quantile_active,
+        min_site_n_guardrail=int(min_site_n),
+        total_payload_bytes=sum(per_site_bytes.values()),
+        per_site_payload_bytes=per_site_bytes,
+    )
+    return (harm, report)
