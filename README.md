@@ -5,7 +5,7 @@
 
 **`toho`** (**T**ransport-**O**ptimal **H**armonization **O**perator) is a lightweight, leakage-free, multivariate multi-site / multi-batch harmonization library for tabular scientific data (neuroimaging IDPs/IQMs, clinical biomarkers, radiomics, omics, and longitudinal cohorts).
 
-It implements **Double-Shrinkage Bures-Wasserstein Optimal Transport (`BW-OT`)**, **Empirical-Bayes Shrink-Quantile + `BW-OT`**, and **Longitudinal `BW-OT`** with a native `scikit-learn` estimator API, functional table helper, diagnostics suite, and CLI—requiring only `numpy`, `scipy`, `scikit-learn`, and `pandas`.
+It implements **Double-Shrinkage Bures-Wasserstein Optimal Transport (`BW-OT`)**, **Empirical-Bayes Shrink-Quantile + `BW-OT`**, **Heteroscedastic `BW-OT-LS`**, **Longitudinal `BW-OT`** (`ridge_blup` / exact Profile `reml` + optional random slopes), **Unseen-Site Calibration (`adapt_unseen_site`)**, and **Exact 2-Round Federated `BW-OT`** with a native `scikit-learn` estimator API, functional table helper, diagnostics & optional plotting suite, and CLI—requiring only `numpy`, `scipy`, `scikit-learn`, and `pandas`.
 
 ---
 
@@ -23,8 +23,8 @@ It implements **Double-Shrinkage Bures-Wasserstein Optimal Transport (`BW-OT`)**
 
 ```bash
 uv pip install -e ".[dev]"
-# or
-pip install -e ".[dev]"
+# or with optional matplotlib visual diagnostics
+uv pip install -e ".[dev,plot]"
 ```
 
 ---
@@ -91,9 +91,32 @@ test_h = harm.transform(test_df)
 
 harm.save("cohort_model.toho")
 reloaded = TohoHarmonizer.load("cohort_model.toho")
+
+# Onboard a brand-new unseen hospital using a small local calibration batch (no training data needed)
+adapted = reloaded.adapt_unseen_site(new_site_cal_df, inplace=False)
+new_site_h = adapted.transform(new_site_test_df)
 ```
 
-### 4. Command-Line Interface
+### 4. Privacy-Preserving 2-Round Federated Harmonization
+
+```python
+from toho import TohoHarmonizer, extract_site_harmonizer
+
+# Each hospital keeps raw subject rows strictly local; only aggregate moments cross the wire
+fed_harm, report = TohoHarmonizer.fit_federated(
+    {"Hospital_A": df_a, "Hospital_B": df_b, "Hospital_C": df_c},
+    feature_cols=roi_cols,
+    site_col="site_id",
+    covar_cols=["age", "sex"],
+    spline_cols=["age"],
+    quantile_pre="auto",
+    min_site_n=5,  # disclosure guardrail
+)
+# Export a site-scoped model containing only Hospital_A's private map A_s
+harm_a = extract_site_harmonizer(fed_harm, "Hospital_A")
+```
+
+### 5. Command-Line Interface
 
 ```bash
 toho fit-transform \
@@ -105,10 +128,14 @@ toho fit-transform \
   --quantile-pre auto \
   --out cohort_harmonized.tsv \
   --audit-json cohort_audit.json \
+  --plot-out cohort_report.png \
   --save-model cohort_model.toho
 
 # Apply frozen model to a held-out split
 toho transform --model cohort_model.toho --input test.tsv --out test_harmonized.tsv
+
+# Calibrate an unseen site onto a frozen model
+toho adapt --model cohort_model.toho --calibration new_site_cal.tsv --out-model cohort_adapted.toho
 ```
 
 ---
@@ -122,6 +149,7 @@ toho transform --model cohort_model.toho --input test.tsv --out test_harmonized.
 | **Heteroscedastic biological variance** (lifespan/sex) | Add `heteroscedastic=True` (`BW-OT-LS`) |
 | **Longitudinal / repeated measures** | Add `subject_col="subject_id"` (+ `lme_solver="reml"`, `random_slope_col="time"`) |
 | **Onboard a brand-new unseen site** ($n_{\text{cal}} \ge 3$) | Call `harm.adapt_unseen_site(cal_df)` or `toho adapt` |
+| **Federated multi-hospital deployment** (no raw row sharing) | Call `TohoHarmonizer.fit_federated(...)` + `extract_site_harmonizer(...)` |
 | **Pin to a canonical scanner/site** | Set `reference_site="Site_Ref"` |
 
 ---
@@ -177,9 +205,56 @@ custom = simulate_cohort(
 
 ---
 
+## Visual Diagnostics (`toho.plotting`)
+
+Install the optional plotting extra (`pip install "toho[plot]"`) to inspect how harmonization impacts both real and simulated (`SimulatedCohort`) cohorts before and after correction. Every scatter/trajectory helper supports arbitrary `color_by`, `shape_by`, and `size_by` mappings—accepting either DataFrame column names or external 1D arrays (e.g., ground-truth outlier masks, Mahalanobis distances, or per-feature tags):
+
+```python
+from toho import (
+    TohoHarmonizer,
+    plot_covariate_trajectory,
+    plot_feature_impact,
+    plot_harmonization_report,
+    plot_pca_alignment,
+    plot_simulated_cohort_comparison,
+    simulate_cohort,
+)
+
+coh = simulate_cohort("pcn_shash", seed=7)
+harm = TohoHarmonizer(
+    feature_cols=coh.feature_cols,
+    site_col="site_id",
+    covar_cols=coh.covar_cols,
+    spline_cols=coh.spline_cols,
+    heteroscedastic=True,
+).fit(coh.train_df)
+harm_test = harm.transform(coh.test_df)
+
+# Raw vs. Harmonized vs. Ground Truth PC1-PC2 with arbitrary aesthetics
+fig = plot_pca_alignment(
+    coh.test_df,
+    harm_test,
+    coh.feature_cols,
+    x_true=coh.x_true_test,
+    color_by="site_id",
+    shape_by=coh.is_patient_test,         # external boolean array
+    size_by=coh.mahalanobis_true_test,    # external continuous array
+    shape_label="Patient status",
+    size_label="Mahalanobis D",
+    save_path="pca_before_after.png",
+)
+
+# One-line 2x2 diagnostic dashboard for any SimulatedCohort
+fig_dash = plot_simulated_cohort_comparison(coh, harm_test, split="test")
+```
+
+The CLI also supports `--plot-out report.png` on both `toho fit-transform` and `toho audit`.
+
+---
+
 ## Roadmap
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for the full architecture and Phase 2–3 development plan (`BW-OT-LS` heteroscedastic scale preservation, pure-SciPy REML longitudinal solver + random slopes, `adapt_unseen_site` calibration, exact 2-round federated `BW-OT`, continuous nuisance/IQM hybrid mode, and sequential multi-batch harmonization).
+Phase 1 (core `BW-OT`, `Shrink-Quantile`, diagnostics, CLI) and Phase 2 (`BW-OT-LS` heteroscedasticity, exact Profile REML + random slopes, `adapt_unseen_site`, and exact 2-round federated `BW-OT`) are complete. See [docs/ROADMAP.md](docs/ROADMAP.md) for the full architecture and Phase 3 development plan (continuous nuisance/IQM hybrid conditioning and sequential multi-batch harmonization).
 
 ---
 

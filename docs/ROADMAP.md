@@ -61,11 +61,11 @@ Input X (N × P), site s, optional covariates C, optional subject u
 
 ---
 
-### Phase 2 — High-Impact Algorithmic Extensions (`v0.2.0`)
+### Phase 2 — High-Impact Algorithmic Extensions (`v0.2.0`) — *Completed*
 
 **Goal:** Close every empirical gap exposed in official-tool benchmarks (`ComBatLS` heteroscedasticity, nested `longCombat` REML, unseen-site adaptation, and exact federated deployment) inside the same unified `TohoHarmonizer` framework.
 
-#### P2.1 — Heteroscedastic Scale-Preserving `BW-OT-LS` (Inspired by `ComBatLS`)
+#### P2.1 — Heteroscedastic Scale-Preserving `BW-OT-LS` (Inspired by `ComBatLS`) — *Completed*
 - **Gap addressed:** Base `BW-OT` residualizes covariates (`age`, `sex`) in the *mean* only; real biological features exhibit covariate-dependent *variance* (heteroscedasticity across lifespan and sex), where official `ComBatLS` slightly edged `Shrink-Quantile + BW-OT` on `IXI` `Sex log-var MAE` (`0.0955` vs. `0.1071`).
 - **Mathematical formulation:**
   1. Fit mean covariate model $\hat{m}_p(\mathbf{c}_i)$ jointly with site indicators on train (`Stage 1a`), forming mean residuals $r_{i,p} = x_{i,p} - \hat{m}_p(\mathbf{c}_i)$.
@@ -75,14 +75,14 @@ Input X (N × P), site s, optional covariates C, optional subject u
   5. Restore *both* biological scale and mean: $x_{i,p}^{\text{harm}} = \hat{m}_p(\mathbf{c}_i) + \hat{\sigma}_p(\mathbf{c}_i)\,\tilde{r}_{i,p}^{\text{harm}}$.
 - **Acceptance benchmark:** Match or beat official `ComBatLS` on `IXI SynthSeg n=204` (`Sex log-var MAE <= 0.095`, `Age-het MAE <= 0.047`) and `ABIDE-I FS6 n=1,034` while retaining `BW-OT`'s superior `RF Site AUC`, `CovFrob`, `+10%` statistical power, and `>30×` speedup.
 
-#### P2.2 — Exact Nested Longitudinal REML & Random Slopes (`Longitudinal BW-OT v2`)
+#### P2.2 — Exact Nested Longitudinal REML & Random Slopes (`Longitudinal BW-OT v2`) — *Completed*
 - **Gap addressed:** In strictly nested longitudinal designs (`subject ⊂ site`, `OASIS-2`), `Longitudinal Shrink-Quantile + BW-OT` achieved `2.05×` lower individual slope MAE (`0.00288` vs. `0.00591`) and higher slope $\rho$ (`0.736` vs. `0.726`), while official REML `longCombat` stayed slightly closer to raw group `AD vs CN d` (`-0.638` vs. `-0.589`).
 - **Technical specification:**
   - Add `lme_solver="ridge_blup" | "reml"` (exact sparse-Cholesky / `scipy.optimize` profile REML log-likelihood per feature in pure Python/SciPy — zero R dependency).
   - Support optional **random slopes** (`random_slope_col="time"`, i.e. `(1 + time | subject)`), preserving individual biological trajectories while preventing nested site-subject aliasing.
 - **Acceptance benchmark:** Match official `longCombat` on nested `OASIS-2` `AD vs CN d` (`<= -0.63`) while preserving `Longitudinal BW-OT`'s `~2×` lower slope MAE and crossed `ON-Harmony` Pareto dominance (`RF <= 0.74`, `1-NN >= 59%`).
 
-#### P2.3 — Unseen-Site Small-$N$ Calibration (`adapt_unseen_site`, Inspired by `PCNtoolkit` Mode B)
+#### P2.3 — Unseen-Site Small-$N$ Calibration (`adapt_unseen_site`, Inspired by `PCNtoolkit` Mode B) — *Completed*
 - **Gap addressed:** Pure categorical `BW-OT` passes scans from a brand-new site unchanged; clinical deployments routinely onboard new hospitals with $n_{\text{cal}} = 5\text{--}20$ local calibration scans.
 - **Mathematical formulation:**
   - Given a frozen `TohoHarmonizer` storing $(\hat{\boldsymbol{\beta}}, \hat{\sigma}_{\text{bio}}, \bar{\boldsymbol{\mu}}, \mathbf{B}, \hat{\Sigma}_{\text{glob}}^{\text{LW}}, \bar{\mathbf{q}})$ and a small calibration batch $\mathbf{X}_{\text{new}}$ ($n_{\text{cal}}$ scans) from unseen site $s^*$:
@@ -92,7 +92,7 @@ Input X (N × P), site s, optional covariates C, optional subject u
     4. Optionally register shrunk quantile knots for $s^*$ once $n_{\text{cal}} \ge 25$.
 - **Acceptance benchmark:** Sweep $n_{\text{cal}} \in \{3, 5, 8, 12, 20, 30\}$ on held-out `ABIDE-I` unseen sites (`LEUVEN`, `UCLA`, `USM`) & `ON-Harmony`; verify monotonic `Site η²` and `RF Site AUC` reduction without degrading biological `Age R²` or `Sex AUC`.
 
-#### P2.4 — Exact Privacy-Preserving Federated `BW-OT` (`fit_federated`)
+#### P2.4 — Exact Privacy-Preserving Federated `BW-OT` (`fit_federated`) — *Completed*
 - **Gap addressed:** Multi-center consortia (including `Nipoppy` + `FedBioMed`) cannot pool raw subject rows across hospital firewalls, yet need exact multi-site covariance harmonization.
 - **Mathematical formulation (2 communication rounds, zero subject rows shared):**
   - *Round 1 (Covariate sufficient statistics):* Each site $s$ computes and sends only aggregate cross-products $(n_s, \mathbf{C}_s^\top\mathbf{C}_s, \mathbf{C}_s^\top\mathbf{X}_s, \sum \mathbf{C}_s, \sum \mathbf{X}_s)$. Aggregator solves exact pooled Ridge $(\hat{\boldsymbol{\beta}}, \hat{\boldsymbol{\gamma}}_s)$ and broadcasts $\hat{\boldsymbol{\beta}}$ (plus pooled residual mean/SD for standardization).

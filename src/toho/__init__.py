@@ -18,6 +18,9 @@ Public Modules & Exports
 - Federated harmonization: `fit_federated`, `extract_site_harmonizer`, `FederatedFitReport`,
   `SiteSchemaStats`, `SiteRound1Stats`, `SiteQuantileStats`, `SiteRound2Stats`.
 - Diagnostics & auditing: `HarmonizationAudit`, `audit_harmonization`.
+- Visual diagnostics (optional `toho[plot]`): `plot_pca_alignment`, `plot_feature_impact`,
+  `plot_covariance_and_maps`, `plot_covariate_trajectory`, `plot_longitudinal_trajectories`,
+  `plot_harmonization_report`, `plot_simulated_cohort_comparison`.
 - Synthetic cohort simulator: `simulate_cohort`, `SimulationSpec`, `SimulatedCohort`,
   `list_simulation_presets`, `describe_simulation_presets`, `SIMULATION_PRESETS`.
 """
@@ -54,6 +57,15 @@ from toho.federated import (
     fit_federated,
 )
 from toho.longitudinal import LMESolverMode, LongitudinalLMEEffects
+from toho.plotting import (
+    plot_covariance_and_maps,
+    plot_covariate_trajectory,
+    plot_feature_impact,
+    plot_harmonization_report,
+    plot_longitudinal_trajectories,
+    plot_pca_alignment,
+    plot_simulated_cohort_comparison,
+)
 from toho.quantile import QuantileBarycenterMap
 from toho.simulation import (
     SIMULATION_PRESETS,
@@ -112,6 +124,13 @@ __all__ = [
     "harmonize_table",
     "list_simulation_presets",
     "monge_brenier_map",
+    "plot_covariance_and_maps",
+    "plot_covariate_trajectory",
+    "plot_feature_impact",
+    "plot_harmonization_report",
+    "plot_longitudinal_trajectories",
+    "plot_pca_alignment",
+    "plot_simulated_cohort_comparison",
     "simulate_cohort",
     "sym_psd_inv",
     "sym_psd_sqrt",

@@ -184,6 +184,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ft.add_argument("--audit-json", type=Path, default=None, help="Optional path to write JSON audit report.")
     p_ft.add_argument(
+        "--plot-out",
+        type=Path,
+        default=None,
+        help="Optional path (.png/.pdf/.svg) to write a 2x2 harmonization visual report (requires toho[plot]).",
+    )
+    p_ft.add_argument(
         "--no-classifiers",
         action="store_true",
         help="Skip OOS LR/RF site classifiers during audit for faster execution.",
@@ -235,6 +241,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated numeric covariates modeled with cubic B-splines for adjusted eta^2.",
     )
     p_au.add_argument("--out-json", type=Path, default=None, help="Optional JSON output path.")
+    p_au.add_argument(
+        "--plot-out",
+        type=Path,
+        default=None,
+        help="Optional path (.png/.pdf/.svg) to write a 2x2 harmonization visual report (requires toho[plot]).",
+    )
     p_au.add_argument("--no-classifiers", action="store_true", help="Skip OOS LR/RF site classifiers.")
 
     return parser
@@ -294,6 +306,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.audit_json.parent.mkdir(parents=True, exist_ok=True)
                 args.audit_json.write_text(json.dumps(audit.to_dict(), indent=2), encoding="utf-8")
             print(audit.summary())
+
+        if args.plot_out is not None:
+            from toho.plotting import _import_matplotlib, plot_harmonization_report
+
+            plt, _, _ = _import_matplotlib()
+            fig = plot_harmonization_report(
+                df,
+                harm_df,
+                harm.feature_cols_,
+                site_col=args.site_col,
+                covar_cols=covars,
+                spline_cols=splines,
+                subject_col=args.subject_col,
+                time_col=args.random_slope_col,
+                save_path=args.plot_out,
+            )
+            plt.close(fig)
         return 0
 
     if args.command == "transform":
@@ -338,6 +367,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.out_json is not None:
             args.out_json.parent.mkdir(parents=True, exist_ok=True)
             args.out_json.write_text(json.dumps(audit.to_dict(), indent=2), encoding="utf-8")
+        if args.plot_out is not None:
+            from toho.plotting import _import_matplotlib, plot_harmonization_report
+
+            plt, _, _ = _import_matplotlib()
+            fig = plot_harmonization_report(
+                raw_df,
+                harm_df,
+                fcols,
+                site_col=args.site_col,
+                covar_cols=covars,
+                spline_cols=splines,
+                save_path=args.plot_out,
+            )
+            plt.close(fig)
         return 0
 
     parser.error(f"Unknown command: {args.command}")
