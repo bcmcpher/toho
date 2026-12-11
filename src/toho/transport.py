@@ -16,9 +16,70 @@ from typing import Any, Literal
 
 import numpy as np
 from scipy import linalg
+from scipy.stats import chi2
 from sklearn.covariance import LedoitWolf
 
+from toho.covariates import _huber_location
+
 CovShrinkageMode = Literal["double", "lw", "none"]
+
+
+def _robust_location_and_lw_cov(
+    x: np.ndarray,
+    *,
+    coord_clip: float = 4.5,
+    max_iter: int = 4,
+    use_lw: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Two-tier Huber robust location and Ledoit-Wolf covariance estimator.
+
+    1. Coordinate-wise Huber mean + soft winsorization beyond `±coord_clip * MAD` guards against
+       cell-wise segmentation spikes (e.g., 100-MAD FreeSurfer ROI failures).
+    2. Row-wise Huber Mahalanobis M-estimator weights (`c_p = chi2.ppf(0.975, p)`) with exact
+       Gaussian consistency correction guard against whole-scan motion/QC outliers while keeping
+       clean multivariate Gaussian data >97% unweighted and unbiased.
+    """
+    arr = np.asarray(x, dtype=np.float64)
+    n, n_p = arr.shape
+    mu = _huber_location(arr, k=1.5)
+    if n < 5:
+        return (mu, np.eye(n_p, dtype=np.float64))
+
+    mad = np.median(np.abs(arr - mu[None, :]), axis=0)
+    sd_fb = np.std(arr, axis=0)
+    scale = np.where(mad > 1e-8, 1.4826 * mad, np.where(sd_fb > 1e-8, sd_fb, 1.0))
+    c_lim = max(float(coord_clip), 2.5)
+    x_c = mu[None, :] + np.clip(arr - mu[None, :], -c_lim * scale[None, :], c_lim * scale[None, :])
+
+    # Exact consistency factor sigma_c = E[min(chi2_p, c_p)] / p so clean Gaussian cov is unbiased
+    c_p = float(chi2.ppf(0.975, df=n_p))
+    sigma_c = float(chi2.cdf(c_p, df=n_p + 2) + (c_p / float(n_p)) * (1.0 - chi2.cdf(c_p, df=n_p)))
+    sigma_c = max(sigma_c, 0.5)
+
+    weights = np.ones(n, dtype=np.float64)
+    cov = np.eye(n_p, dtype=np.float64)
+    with _eigh_thread_context(n_p):
+        for _ in range(max(1, int(max_iter))):
+            w_sum = max(float(np.sum(weights)), 1e-12)
+            mu = np.sum(weights[:, None] * x_c, axis=0) / w_sum
+            centered = x_c - mu[None, :]
+            # Scale weighted rows so sample covariance matches weighted scatter / sigma_c
+            eff_scale = np.sqrt(weights * (float(n) / (w_sum * sigma_c)))
+            x_w = centered * eff_scale[:, None]
+            if use_lw:
+                cov = np.asarray(LedoitWolf(assume_centered=True).fit(x_w).covariance_, dtype=np.float64)
+            else:
+                cov = (x_w.T @ x_w) / float(max(n - 1, 1))
+            cov = 0.5 * (cov + cov.T) + 1e-4 * np.eye(n_p, dtype=np.float64)
+            cov_inv = sym_psd_inv(cov, floor=1e-6)
+            d2 = np.einsum("ij,jk,ik->i", centered, cov_inv, centered)
+            weights_new = np.minimum(1.0, c_p / np.maximum(d2, 1e-8))
+            if float(np.max(np.abs(weights_new - weights))) < 1e-4:
+                weights = weights_new
+                break
+            weights = weights_new
+
+    return (np.asarray(mu, dtype=np.float64), cov)
 
 
 def compute_batch_cov_relevance(
@@ -252,6 +313,8 @@ class BuresWassersteinMap:
         reference_site: str | None = None,
         eig_floor: float = 1e-5,
         tol: float = 1e-9,
+        robust: bool = False,
+        robust_coord_clip: float = 4.5,
     ) -> None:
         if cov_shrinkage not in ("double", "lw", "none"):
             raise ValueError(
@@ -262,6 +325,8 @@ class BuresWassersteinMap:
         self.reference_site = reference_site
         self.eig_floor = float(eig_floor)
         self.tol = max(0.0, float(tol))
+        self.robust = bool(robust)
+        self.robust_coord_clip = float(robust_coord_clip)
 
         self.target_mean_: np.ndarray | None = None
         self.target_cov_: np.ndarray | None = None
@@ -310,8 +375,13 @@ class BuresWassersteinMap:
             )
 
         n_tr, n_p = z_tr.shape
-        lw_glob = LedoitWolf().fit(z_tr)
-        cov_glob = np.asarray(lw_glob.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
+        if self.robust:
+            _, cov_glob = _robust_location_and_lw_cov(
+                z_tr, coord_clip=self.robust_coord_clip, use_lw=True
+            )
+        else:
+            lw_glob = LedoitWolf().fit(z_tr)
+            cov_glob = np.asarray(lw_glob.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
 
         # Build optional hierarchical Empirical-Bayes covariance ladder (coarsest -> finest)
         parent_means_list: list[dict[str, np.ndarray]] = []
@@ -326,15 +396,26 @@ class BuresWassersteinMap:
             for s in uniq_sites:
                 m_s = sites_tr == s
                 if int(np.sum(m_s)) >= 2:
-                    z_within[m_s] -= np.mean(z_within[m_s], axis=0, keepdims=True)
+                    loc_s = (
+                        _huber_location(z_within[m_s], k=1.5)
+                        if self.robust
+                        else np.mean(z_within[m_s], axis=0)
+                    )
+                    z_within[m_s] -= loc_s[None, :]
                     centered_sites.add(str(s))
                 else:
-                    z_within[m_s] -= np.mean(z_tr, axis=0, keepdims=True)
+                    loc_g = _huber_location(z_tr, k=1.5) if self.robust else np.mean(z_tr, axis=0)
+                    z_within[m_s] -= loc_g[None, :]
 
             eff_glob_df = max(n_tr - len(centered_sites), 1)
             glob_scale = min(np.sqrt(float(n_tr) / float(eff_glob_df)), 2.0)
-            lw_glob_w = LedoitWolf().fit(z_within * glob_scale)
-            cov_glob_within = np.asarray(lw_glob_w.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
+            if self.robust:
+                _, cov_glob_within = _robust_location_and_lw_cov(
+                    z_within * glob_scale, coord_clip=self.robust_coord_clip, use_lw=True
+                )
+            else:
+                lw_glob_w = LedoitWolf().fit(z_within * glob_scale)
+                cov_glob_within = np.asarray(lw_glob_w.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
 
             prev_level_arr: np.ndarray | None = None
             prev_level_covs: dict[str, np.ndarray] = {}
@@ -365,7 +446,7 @@ class BuresWassersteinMap:
                 for g in uniq_p:
                     mg = p_str == g
                     n_g = int(np.sum(mg))
-                    means_g[g] = np.mean(z_tr[mg], axis=0)
+                    means_g[g] = _huber_location(z_tr[mg], k=1.5) if self.robust else np.mean(z_tr[mg], axis=0)
                     prior_g = (
                         prev_level_covs[p_to_prev[g]]
                         if (prev_level_arr is not None and p_to_prev[g] in prev_level_covs)
@@ -376,8 +457,13 @@ class BuresWassersteinMap:
                     if n_g >= 5:
                         eff_df = max(n_g - dof_map[g], 1)
                         sc = min(np.sqrt(float(n_g) / float(eff_df)), 2.0)
-                        lw_g = LedoitWolf().fit(z_within[mg] * sc)
-                        cov_g_lw = np.asarray(lw_g.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
+                        if self.robust:
+                            _, cov_g_lw = _robust_location_and_lw_cov(
+                                z_within[mg] * sc, coord_clip=self.robust_coord_clip, use_lw=True
+                            )
+                        else:
+                            lw_g = LedoitWolf().fit(z_within[mg] * sc)
+                            cov_g_lw = np.asarray(lw_g.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
                         raw_covs_g[g] = cov_g_lw
                         alphas_g[g] = (
                             min(1.0, float(n_g) / float(max(2 * n_p, 12)))
@@ -461,30 +547,49 @@ class BuresWassersteinMap:
             n_s = int(xs.shape[0])
             site_counts[s] = n_s
             weights[s] = float(n_s) / float(n_tr)
-            site_means[s] = np.mean(xs, axis=0)
             prior_s = (
                 parent_covs_list[-1][site_to_finest_parent[s]]
                 if (parent_covs_list and s in site_to_finest_parent)
                 else cov_glob
             )
-            if n_s >= 5:
-                if self.cov_shrinkage == "none":
-                    cov_s = np.atleast_2d(np.cov(xs, rowvar=False)) + 1e-4 * np.eye(n_p)
-                    site_covs[s] = cov_s
-                    site_alphas[s] = 1.0
-                else:
-                    lw = LedoitWolf().fit(xs)
-                    cov_s = np.asarray(lw.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
-                    if self.cov_shrinkage == "lw":
-                        site_covs[s] = cov_s
+            if self.robust:
+                mu_s, cov_rob = _robust_location_and_lw_cov(
+                    xs,
+                    coord_clip=self.robust_coord_clip,
+                    use_lw=(self.cov_shrinkage != "none"),
+                )
+                site_means[s] = mu_s
+                if n_s >= 5:
+                    if self.cov_shrinkage in ("none", "lw"):
+                        site_covs[s] = cov_rob
                         site_alphas[s] = 1.0
                     else:
                         alpha = min(1.0, float(n_s) / float(max(2 * n_p, 12)))
-                        site_covs[s] = alpha * cov_s + (1.0 - alpha) * prior_s
+                        site_covs[s] = alpha * cov_rob + (1.0 - alpha) * prior_s
                         site_alphas[s] = alpha
+                else:
+                    site_covs[s] = prior_s.copy()
+                    site_alphas[s] = 0.0
             else:
-                site_covs[s] = prior_s.copy()
-                site_alphas[s] = 0.0
+                site_means[s] = np.mean(xs, axis=0)
+                if n_s >= 5:
+                    if self.cov_shrinkage == "none":
+                        cov_s = np.atleast_2d(np.cov(xs, rowvar=False)) + 1e-4 * np.eye(n_p)
+                        site_covs[s] = cov_s
+                        site_alphas[s] = 1.0
+                    else:
+                        lw = LedoitWolf().fit(xs)
+                        cov_s = np.asarray(lw.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
+                        if self.cov_shrinkage == "lw":
+                            site_covs[s] = cov_s
+                            site_alphas[s] = 1.0
+                        else:
+                            alpha = min(1.0, float(n_s) / float(max(2 * n_p, 12)))
+                            site_covs[s] = alpha * cov_s + (1.0 - alpha) * prior_s
+                            site_alphas[s] = alpha
+                else:
+                    site_covs[s] = prior_s.copy()
+                    site_alphas[s] = 0.0
 
         if self.reference_site is not None:
             target_mean = site_means[self.reference_site].copy()
@@ -586,23 +691,40 @@ class BuresWassersteinMap:
                     prior_cov = self.parent_covs_[ell][str(pkey)]
                     break
 
-        mu_s = np.mean(z_arr, axis=0)
-        if n_s >= 5:
-            if self.cov_shrinkage == "none":
-                cov_s = np.atleast_2d(np.cov(z_arr, rowvar=False)) + 1e-4 * np.eye(n_p)
-                alpha = 1.0
-            else:
-                lw = LedoitWolf().fit(z_arr)
-                cov_lw = np.asarray(lw.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
-                if self.cov_shrinkage == "lw":
-                    cov_s = cov_lw
+        if self.robust:
+            mu_s, cov_rob = _robust_location_and_lw_cov(
+                z_arr,
+                coord_clip=self.robust_coord_clip,
+                use_lw=(self.cov_shrinkage != "none"),
+            )
+            if n_s >= 5:
+                if self.cov_shrinkage in ("none", "lw"):
+                    cov_s = cov_rob
                     alpha = 1.0
                 else:
                     alpha = min(1.0, float(n_s) / float(max(2 * n_p, 12)))
-                    cov_s = alpha * cov_lw + (1.0 - alpha) * prior_cov
+                    cov_s = alpha * cov_rob + (1.0 - alpha) * prior_cov
+            else:
+                cov_s = prior_cov.copy()
+                alpha = 0.0
         else:
-            cov_s = prior_cov.copy()
-            alpha = 0.0
+            mu_s = np.mean(z_arr, axis=0)
+            if n_s >= 5:
+                if self.cov_shrinkage == "none":
+                    cov_s = np.atleast_2d(np.cov(z_arr, rowvar=False)) + 1e-4 * np.eye(n_p)
+                    alpha = 1.0
+                else:
+                    lw = LedoitWolf().fit(z_arr)
+                    cov_lw = np.asarray(lw.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
+                    if self.cov_shrinkage == "lw":
+                        cov_s = cov_lw
+                        alpha = 1.0
+                    else:
+                        alpha = min(1.0, float(n_s) / float(max(2 * n_p, 12)))
+                        cov_s = alpha * cov_lw + (1.0 - alpha) * prior_cov
+            else:
+                cov_s = prior_cov.copy()
+                alpha = 0.0
 
         with _eigh_thread_context(n_p):
             a_s, a_inv = _monge_brenier_pair(cov_s, self.target_cov_, floor=self.eig_floor)
@@ -695,6 +817,8 @@ class BuresWassersteinMap:
             "reference_site": self.reference_site,
             "eig_floor": self.eig_floor,
             "tol": self.tol,
+            "robust": self.robust,
+            "robust_coord_clip": self.robust_coord_clip,
             "barycenter_delta": self.barycenter_delta_,
             "site_names": site_names,
             "site_counts": {s: self.site_counts_[s] for s in site_names},
@@ -736,6 +860,8 @@ class BuresWassersteinMap:
             reference_site=meta["reference_site"],
             eig_floor=float(meta["eig_floor"]),
             tol=float(meta.get("tol", 1e-9)),
+            robust=bool(meta.get("robust", False)),
+            robust_coord_clip=float(meta.get("robust_coord_clip", 4.5)),
         )
         site_names = list(meta["site_names"])
         obj.target_mean_ = np.asarray(arrays["bw_target_mean"], dtype=np.float64)

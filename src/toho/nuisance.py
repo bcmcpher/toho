@@ -21,7 +21,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
-from toho.covariates import CovariateDesignEncoder
+from toho.covariates import CovariateDesignEncoder, _is_categorical_series
 
 _EPS = 1e-10
 _GCV_GRID = np.logspace(-2.0, 5.0, 29, dtype=np.float64)
@@ -193,6 +193,7 @@ class ContinuousNuisanceModel:
         n_knots: int = 4,
         ridge_alpha: NuisanceAlphaMode = "gcv",
         orthogonalize_bio: bool = True,
+        clip_quantiles: tuple[float, float] | None = (0.005, 0.995),
     ) -> None:
         self.nuisance_cols = list(nuisance_cols) if nuisance_cols is not None else []
         self.nuisance_spline_cols = (
@@ -201,14 +202,103 @@ class ContinuousNuisanceModel:
         self.n_knots = max(3, int(n_knots))
         self.ridge_alpha: NuisanceAlphaMode = ridge_alpha
         self.orthogonalize_bio = bool(orthogonalize_bio)
+        if clip_quantiles is not None:
+            q_lo, q_hi = float(clip_quantiles[0]), float(clip_quantiles[1])
+            if not (0.0 <= q_lo < q_hi <= 1.0):
+                raise ValueError(
+                    f"clip_quantiles must satisfy 0.0 <= q_lo < q_hi <= 1.0; got {clip_quantiles!r}."
+                )
+            self.clip_quantiles: tuple[float, float] | None = (q_lo, q_hi)
+        else:
+            self.clip_quantiles = None
 
         self.encoder_: CovariateDesignEncoder | None = None
+        self.clip_cols_: list[str] = []
+        self.clip_lo_: np.ndarray | None = None
+        self.clip_hi_: np.ndarray | None = None
         self.w_orth_: np.ndarray | None = None
         self.m_mean_: np.ndarray | None = None
         self.theta_: np.ndarray | None = None
         self.alphas_: np.ndarray | None = None
         self.n_nuisance_features_: int = 0
         self.is_fitted_: bool = False
+
+    def _fit_and_clip(
+        self,
+        nuis_data: pd.DataFrame | np.ndarray | None,
+    ) -> pd.DataFrame | np.ndarray | None:
+        """Learn train-only winsorization bounds on numeric nuisance inputs and return clipped copy."""
+        self.clip_cols_ = []
+        self.clip_lo_ = None
+        self.clip_hi_ = None
+        if nuis_data is None or self.clip_quantiles is None:
+            return nuis_data
+        q_lo, q_hi = self.clip_quantiles
+        if isinstance(nuis_data, np.ndarray):
+            arr = np.asarray(nuis_data, dtype=np.float64)
+            if arr.ndim == 1:
+                arr = arr[:, None]
+            if arr.ndim != 2 or arr.shape[0] < 5 or arr.shape[1] == 0:
+                return nuis_data
+            if not np.all(np.isfinite(arr)):
+                return nuis_data
+            lo = np.quantile(arr, q_lo, axis=0)
+            hi = np.quantile(arr, q_hi, axis=0)
+            self.clip_lo_ = np.asarray(lo, dtype=np.float64)
+            self.clip_hi_ = np.asarray(hi, dtype=np.float64)
+            return np.asarray(
+                np.clip(arr, self.clip_lo_[None, :], self.clip_hi_[None, :]),
+                dtype=np.float64,
+            )
+        if isinstance(nuis_data, pd.DataFrame):
+            cand_cols = list(dict.fromkeys([*self.nuisance_cols, *self.nuisance_spline_cols]))
+            num_cols = [
+                c
+                for c in cand_cols
+                if c in nuis_data.columns and not _is_categorical_series(nuis_data[c])
+            ]
+            if not num_cols or len(nuis_data) < 5:
+                return nuis_data
+            vals = nuis_data[num_cols].to_numpy(dtype=np.float64)
+            if not np.all(np.isfinite(vals)):
+                return nuis_data
+            lo = np.quantile(vals, q_lo, axis=0)
+            hi = np.quantile(vals, q_hi, axis=0)
+            self.clip_cols_ = num_cols
+            self.clip_lo_ = np.asarray(lo, dtype=np.float64)
+            self.clip_hi_ = np.asarray(hi, dtype=np.float64)
+            clipped: pd.DataFrame = nuis_data.copy()
+            for j, c in enumerate(num_cols):
+                clipped[c] = np.clip(vals[:, j], float(lo[j]), float(hi[j]))
+            return clipped
+        return nuis_data
+
+    def _apply_clip(
+        self,
+        nuis_data: pd.DataFrame | np.ndarray | None,
+    ) -> pd.DataFrame | np.ndarray | None:
+        """Apply frozen training winsorization bounds to numeric nuisance inputs."""
+        if nuis_data is None or self.clip_lo_ is None or self.clip_hi_ is None:
+            return nuis_data
+        if isinstance(nuis_data, np.ndarray):
+            arr = np.asarray(nuis_data, dtype=np.float64)
+            if arr.ndim == 1:
+                arr = arr[:, None]
+            if arr.ndim == 2 and arr.shape[0] > 0 and arr.shape[1] == self.clip_lo_.shape[0]:
+                return np.asarray(
+                    np.clip(arr, self.clip_lo_[None, :], self.clip_hi_[None, :]),
+                    dtype=np.float64,
+                )
+            return nuis_data
+        if isinstance(nuis_data, pd.DataFrame) and self.clip_cols_:
+            if len(nuis_data) == 0 or not all(c in nuis_data.columns for c in self.clip_cols_):
+                return nuis_data
+            clipped: pd.DataFrame = nuis_data.copy()
+            vals = nuis_data[self.clip_cols_].to_numpy(dtype=np.float64)
+            for j, c in enumerate(self.clip_cols_):
+                clipped[c] = np.clip(vals[:, j], float(self.clip_lo_[j]), float(self.clip_hi_[j]))
+            return clipped
+        return nuis_data
 
     def fit(
         self,
@@ -217,12 +307,13 @@ class ContinuousNuisanceModel:
         c_tr: np.ndarray | None = None,
     ) -> ContinuousNuisanceModel:
         """Fit nuisance encoder, biological projection, and per-feature SVD-GCV slopes on train."""
+        nuis_clipped = self._fit_and_clip(nuis_data)
         self.encoder_ = CovariateDesignEncoder(
             covar_cols=self.nuisance_cols,
             spline_cols=self.nuisance_spline_cols,
             n_knots=self.n_knots,
         )
-        m_tr = self.encoder_.fit_transform(nuis_data)
+        m_tr = self.encoder_.fit_transform(nuis_clipped)
         if m_tr is None or m_tr.shape[1] == 0:
             self.n_nuisance_features_ = 0
             self.w_orth_ = None
@@ -264,7 +355,8 @@ class ContinuousNuisanceModel:
         if n_rows == 0:
             return np.empty((0, n_features), dtype=np.float64)
 
-        m_arr = self.encoder_.transform(nuis_data)
+        nuis_clipped = self._apply_clip(nuis_data)
+        m_arr = self.encoder_.transform(nuis_clipped)
         if m_arr is None or m_arr.shape[1] == 0:
             return np.zeros((n_rows, n_features), dtype=np.float64)
 
@@ -290,12 +382,17 @@ class ContinuousNuisanceModel:
             arrays[f"{prefix}theta"] = self.theta_
         if self.alphas_ is not None:
             arrays[f"{prefix}alphas"] = self.alphas_
+        if self.clip_lo_ is not None and self.clip_hi_ is not None:
+            arrays[f"{prefix}clip_lo"] = self.clip_lo_
+            arrays[f"{prefix}clip_hi"] = self.clip_hi_
         meta: dict[str, Any] = {
             "nuisance_cols": self.nuisance_cols,
             "nuisance_spline_cols": self.nuisance_spline_cols,
             "n_knots": self.n_knots,
             "ridge_alpha": self.ridge_alpha,
             "orthogonalize_bio": self.orthogonalize_bio,
+            "clip_quantiles": list(self.clip_quantiles) if self.clip_quantiles is not None else None,
+            "clip_cols": list(self.clip_cols_),
             "n_nuisance_features": self.n_nuisance_features_,
             "encoder": enc_meta,
             "prefix": prefix,
@@ -312,17 +409,24 @@ class ContinuousNuisanceModel:
         prefix = str(meta.get("prefix", "nuis_"))
         raw_alpha = meta["ridge_alpha"]
         alpha_val: NuisanceAlphaMode = "gcv" if raw_alpha == "gcv" else float(raw_alpha)
+        raw_clip = meta.get("clip_quantiles")
+        clip_q = (float(raw_clip[0]), float(raw_clip[1])) if raw_clip is not None else None
         model = cls(
             nuisance_cols=meta["nuisance_cols"],
             nuisance_spline_cols=meta["nuisance_spline_cols"],
             n_knots=int(meta["n_knots"]),
             ridge_alpha=alpha_val,
             orthogonalize_bio=bool(meta["orthogonalize_bio"]),
+            clip_quantiles=clip_q,
         )
         enc_arrays = {
             k[len(prefix) :]: v for k, v in arrays.items() if k.startswith(prefix)
         }
         model.encoder_ = CovariateDesignEncoder.from_state(meta["encoder"], enc_arrays)
+        model.clip_cols_ = [str(c) for c in meta.get("clip_cols", [])]
+        if f"{prefix}clip_lo" in arrays and f"{prefix}clip_hi" in arrays:
+            model.clip_lo_ = np.asarray(arrays[f"{prefix}clip_lo"], dtype=np.float64)
+            model.clip_hi_ = np.asarray(arrays[f"{prefix}clip_hi"], dtype=np.float64)
         model.n_nuisance_features_ = int(meta["n_nuisance_features"])
         if f"{prefix}w_orth" in arrays:
             model.w_orth_ = np.asarray(arrays[f"{prefix}w_orth"], dtype=np.float64)

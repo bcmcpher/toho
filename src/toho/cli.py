@@ -248,6 +248,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=1.0,
         help="Ridge regularization for BW-OT-LS biological log-scale slopes.",
     )
+    p_ft.add_argument(
+        "--robust",
+        type=str,
+        default="auto",
+        help="Outlier-robust Stage 1/3 estimation: auto (default), true, or false.",
+    )
+    p_ft.add_argument(
+        "--domain-mode",
+        type=str,
+        choices=["none", "auto", "positive", "bounded", "nonnegative"],
+        default="none",
+        help="Domain-preserving link warp: none (default), auto, positive, bounded, or nonnegative.",
+    )
     p_ft.add_argument("--save-model", type=Path, default=None, help="Optional path to save fitted .toho model.")
     p_ft.add_argument(
         "--audit",
@@ -385,6 +398,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             barycenter_iter=int(args.barycenter_iter),
             heteroscedastic=bool(args.heteroscedastic),
             scale_ridge_alpha=float(args.scale_ridge_alpha),
+            robust=_parse_quantile_pre(args.robust),
+            domain_mode=args.domain_mode,
         )
         harm_df = harm.fit_transform(df)
         assert isinstance(harm_df, pd.DataFrame)

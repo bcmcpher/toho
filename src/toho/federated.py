@@ -821,7 +821,8 @@ def aggregate_quantile_stats(
             k_sd = np.where(k_sd > _EPS, k_sd, 1.0)
             s_shape = (kn - k_mu) / k_sd
             shrunk_shape = w_s * s_shape + (1.0 - w_s) * b_shape
-            site_knots[s] = _enforce_strictly_increasing(k_mu + k_sd * shrunk_shape)
+            eff_sd = np.exp(w_s * np.log(k_sd) + (1.0 - w_s) * np.log(b_sd))
+            site_knots[s] = _enforce_strictly_increasing(k_mu + eff_sd * shrunk_shape)
     else:
         for s in uniq_sites:
             shrink_weights[s] = 1.0
@@ -1126,6 +1127,7 @@ def fit_federated(
         Exact fitted `TohoHarmonizer` (numerically equivalent to pooled `.fit()` to `< 1e-10`)
         and communication/privacy audit report.
     """
+    from toho.domains import DomainLinkTransform
     from toho.estimator import TohoHarmonizer, TohoRegimeWarning
 
     if not site_tables:
@@ -1328,10 +1330,20 @@ def fit_federated(
         n_knots=n_knots,
         ridge_alpha=ridge_alpha,
         barycenter_iter=barycenter_iter,
+        robust=False,
+        domain_mode="none",
         return_features_only=return_features_only,
     )
     harm.feature_cols_ = fcols
     harm.n_features_in_ = len(fcols)
+    harm.domain_link_ = DomainLinkTransform(domain_mode="none").fit(
+        np.zeros((1, len(fcols)), dtype=np.float64), feature_names=fcols
+    )
+    harm.domain_active_ = False
+    harm.feature_domains_ = list(harm.domain_link_.feature_domains_)
+    harm.robust_active_ = False
+    harm.robust_outlier_frac_ = 0.0
+    harm.robust_max_z_ = 0.0
     harm.site_counts_ = dict(r1_agg.site_counts)
     harm.fit_warnings_ = fit_warnings
     harm.covariate_encoder_ = fitted_enc

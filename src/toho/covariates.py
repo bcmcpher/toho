@@ -410,11 +410,63 @@ class CovariateDesignEncoder:
         return enc
 
 
+def _huber_location(x: np.ndarray, *, k: float = 1.5, max_iter: int = 8) -> np.ndarray:
+    """Compute vectorized per-column Huber M-estimate of location initialized at the median."""
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.shape[0] == 0:
+        return np.zeros(arr.shape[1], dtype=np.float64)
+    if arr.shape[0] <= 2:
+        return np.asarray(np.mean(arr, axis=0), dtype=np.float64)
+    mu = np.median(arr, axis=0)
+    mad = np.median(np.abs(arr - mu[None, :]), axis=0)
+    sd_fb = np.std(arr, axis=0)
+    scale = np.where(mad > _EPS, 1.4826 * mad, np.where(sd_fb > _EPS, sd_fb, 1.0))
+    for _ in range(max(1, int(max_iter))):
+        r = (arr - mu[None, :]) / scale[None, :]
+        w = np.where(np.abs(r) <= k, 1.0, k / np.maximum(np.abs(r), _EPS))
+        w_sum = np.maximum(np.sum(w, axis=0), _EPS)
+        mu_new = np.sum(w * arr, axis=0) / w_sum
+        if float(np.max(np.abs(mu_new - mu))) < 1e-7:
+            mu = mu_new
+            break
+        mu = mu_new
+    return np.asarray(mu, dtype=np.float64)
+
+
+def compute_robust_outlier_stats(
+    x: np.ndarray,
+    sites: np.ndarray | None = None,
+) -> tuple[float, float]:
+    """Return `(frac_gt_6mad, max_mad_z)` of site-median-centered robust z-scores on training data."""
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.shape[0] < 5 or arr.shape[1] == 0:
+        return (0.0, 0.0)
+    e = np.array(arr, dtype=np.float64, copy=True)
+    if sites is not None:
+        for s in np.unique(sites):
+            m = sites == s
+            if int(np.sum(m)) >= 3:
+                e[m] -= np.median(e[m], axis=0, keepdims=True)
+            else:
+                e[m] -= np.median(e, axis=0, keepdims=True)
+    else:
+        e -= np.median(e, axis=0, keepdims=True)
+    med = np.median(e, axis=0, keepdims=True)
+    mad = np.median(np.abs(e - med), axis=0)
+    sd_fb = np.std(e, axis=0)
+    scale = np.where(mad > _EPS, 1.4826 * mad, np.where(sd_fb > _EPS, sd_fb, 1.0))
+    rz = np.abs((e - med) / scale[None, :])
+    return (float(np.mean(rz > 6.0)), float(np.max(rz)))
+
+
 def fit_covariate_effects(
     x_tr: np.ndarray,
     sites_tr: np.ndarray,
     c_tr: np.ndarray | None,
     ridge_alpha: float = 1e-2,
+    *,
+    robust: bool = False,
+    huber_k: float = 1.5,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Estimate biological covariate slopes `beta` jointly with site fixed effects on train data.
 
@@ -423,7 +475,7 @@ def fit_covariate_effects(
     `(x_tr - c_tr @ beta, beta)`.
     """
     resid_tr, beta, _ = fit_covariate_and_site_effects(
-        x_tr, sites_tr, c_tr, ridge_alpha=ridge_alpha
+        x_tr, sites_tr, c_tr, ridge_alpha=ridge_alpha, robust=robust, huber_k=huber_k
     )
     return (resid_tr, beta)
 
@@ -433,31 +485,26 @@ def fit_covariate_and_site_effects(
     sites_tr: np.ndarray,
     c_tr: np.ndarray | None,
     ridge_alpha: float = 1e-2,
+    *,
+    robust: bool = False,
+    huber_k: float = 1.5,
+    robust_max_iter: int = 12,
 ) -> tuple[np.ndarray, np.ndarray | None, dict[str, np.ndarray]]:
     """Jointly estimate unpenalized site fixed intercepts `gamma_s` and regularized slopes `beta`.
 
     Solves `[Site_OH | C] theta = X` with `ridge_alpha * I` applied only to the `C` block so
     site fixed effects are unpenalized while biological covariates remain well-conditioned.
-
-    Parameters
-    ----------
-    x_tr : ndarray of shape (n_samples, n_features)
-        Training feature matrix.
-    sites_tr : ndarray of shape (n_samples,)
-        Training site identifiers.
-    c_tr : ndarray of shape (n_samples, n_covars) or None
-        Standardized training biological covariate design matrix.
-    ridge_alpha : float, default=1e-2
-        Ridge regularization penalty on biological covariate slopes `beta`.
-
-    Returns
-    -------
-    tuple[ndarray, ndarray | None, dict[str, ndarray]]
-        `(resid_tr, beta, site_intercepts)` where `resid_tr = x_tr - c_tr @ beta`.
+    When `robust=True`, solves the penalized Huber M-estimation objective across all features
+    simultaneously via Dutter's majorization-minimization algorithm using a single Cholesky factor.
     """
     uniq_sites = sorted(np.unique(sites_tr).tolist())
     if c_tr is None or c_tr.shape[1] == 0:
-        site_means = {s: np.mean(x_tr[sites_tr == s], axis=0) for s in uniq_sites}
+        if robust:
+            site_means = {
+                s: _huber_location(x_tr[sites_tr == s], k=huber_k) for s in uniq_sites
+            }
+        else:
+            site_means = {s: np.mean(x_tr[sites_tr == s], axis=0) for s in uniq_sites}
         return (x_tr.copy(), None, site_means)
 
     s_oh = np.column_stack([(sites_tr == s).astype(np.float64) for s in uniq_sites])
@@ -470,7 +517,34 @@ def fit_covariate_and_site_effects(
     # Tiny numerical ridge on site block only if rank-deficient (e.g., degenerate dummy)
     gram = design.T @ design + reg
     gram[:n_s, :n_s] += 1e-10 * np.eye(n_s, dtype=np.float64)
-    theta = np.linalg.solve(gram, design.T @ x_tr)
+
+    if not robust:
+        theta = np.linalg.solve(gram, design.T @ x_tr)
+    else:
+        n_p = x_tr.shape[1]
+        theta = np.zeros((n_s + n_c, n_p), dtype=np.float64)
+        for i, s in enumerate(uniq_sites):
+            m = sites_tr == s
+            if np.any(m):
+                theta[i] = np.median(x_tr[m], axis=0)
+        chol = np.linalg.cholesky(gram)
+        k_f = max(float(huber_k), 0.5)
+        for _ in range(max(1, int(robust_max_iter))):
+            resid = x_tr - design @ theta
+            med = np.median(resid, axis=0, keepdims=True)
+            mad = np.median(np.abs(resid - med), axis=0, keepdims=True)
+            sd_fb = np.std(resid, axis=0, keepdims=True)
+            scale = np.where(mad > _EPS, 1.4826 * mad, np.where(sd_fb > _EPS, sd_fb, 1.0))
+            psi = np.clip(resid / scale, -k_f, k_f)
+            y_pseudo = design @ theta + scale * psi
+            rhs = design.T @ y_pseudo
+            y_tmp = np.linalg.solve(chol, rhs)
+            theta_new = np.linalg.solve(chol.T, y_tmp)
+            step = float(np.max(np.abs(theta_new - theta)))
+            theta = theta_new
+            if step < 1e-6:
+                break
+
     gamma = np.asarray(theta[:n_s, :], dtype=np.float64)
     beta = np.asarray(theta[n_s:, :], dtype=np.float64)
     site_intercepts = {s: gamma[i].copy() for i, s in enumerate(uniq_sites)}

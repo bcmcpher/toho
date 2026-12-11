@@ -32,10 +32,12 @@ from toho.covariates import (
     fit_log_scale_effects,
 )
 from toho.diagnostics import HarmonizationAudit, audit_harmonization
+from toho.domains import DomainLinkTransform, DomainMode, FeatureDomain
 from toho.estimator import (
     BatchOrderMode,
     BWOTHarmonizer,
     MultibatchStrategy,
+    RobustMode,
     TohoHarmonizer,
     TohoRegimeWarning,
     harmonize_table,
@@ -95,9 +97,13 @@ __all__ = [
     "BuresWassersteinMap",
     "ContinuousNuisanceModel",
     "CovariateDesignEncoder",
+    "DomainLinkTransform",
+    "DomainMode",
+    "FeatureDomain",
     "FederatedFitReport",
     "HarmonizationAudit",
     "LMESolverMode",
+    "RobustMode",
     "LongitudinalLMEEffects",
     "MultibatchStrategy",
     "NuisanceAlphaMode",

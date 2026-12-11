@@ -51,15 +51,18 @@ class QuantileBarycenterMap:
         n_quantiles: int = 101,
         shrinkage_n0: float = 0.0,
         reference_site: str | None = None,
+        min_site_n: int = 0,
     ) -> None:
         self.n_quantiles = max(5, int(n_quantiles))
         self.shrinkage_n0 = float(shrinkage_n0)
         self.reference_site = reference_site
+        self.min_site_n = max(0, int(min_site_n))
 
         self.target_knots_: np.ndarray | None = None
         self.site_knots_: dict[str, np.ndarray] = {}
         self.site_counts_: dict[str, int] = {}
         self.effective_shrinkage_weights_: dict[str, float] = {}
+        self.skipped_sites_: list[str] = []
         self.is_fitted_: bool = False
 
     def fit(self, resid_tr: np.ndarray, sites_tr: np.ndarray) -> QuantileBarycenterMap:
@@ -73,6 +76,7 @@ class QuantileBarycenterMap:
 
         site_knots: dict[str, np.ndarray] = {}
         site_counts: dict[str, int] = {}
+        skipped_sites: list[str] = []
         weights: list[float] = []
         knot_stack: list[np.ndarray] = []
 
@@ -80,6 +84,9 @@ class QuantileBarycenterMap:
             xs = resid_tr[sites_tr == s]
             n_s = int(xs.shape[0])
             site_counts[s] = n_s
+            if self.min_site_n > 0 and n_s < self.min_site_n and s != self.reference_site:
+                skipped_sites.append(s)
+                continue
             if n_s < 3:
                 mu_s = np.mean(xs, axis=0) if n_s >= 1 else np.mean(resid_tr, axis=0)
                 kn = np.quantile(resid_tr, q_grid, axis=0) - np.mean(resid_tr, axis=0)[None, :] + mu_s[None, :]
@@ -90,10 +97,13 @@ class QuantileBarycenterMap:
             knot_stack.append(kn)
             weights.append(float(n_s))
 
-        w_arr = np.asarray(weights, dtype=np.float64)
-        w_arr /= np.sum(w_arr)
-        # Convex combination of strictly-increasing site_knots is strictly increasing
-        bary_knots = np.tensordot(w_arr, np.stack(knot_stack, axis=0), axes=(0, 0))
+        if knot_stack:
+            w_arr = np.asarray(weights, dtype=np.float64)
+            w_arr /= np.sum(w_arr)
+            # Convex combination of strictly-increasing site_knots is strictly increasing
+            bary_knots = np.tensordot(w_arr, np.stack(knot_stack, axis=0), axes=(0, 0))
+        else:
+            bary_knots = _enforce_strictly_increasing(np.quantile(resid_tr, q_grid, axis=0))
 
         shrink_weights: dict[str, float] = {}
         if self.shrinkage_n0 > 0.0:
@@ -101,7 +111,7 @@ class QuantileBarycenterMap:
             b_sd = np.std(bary_knots, axis=0, keepdims=True)
             b_sd = np.where(b_sd > _EPS, b_sd, 1.0)
             b_shape = (bary_knots - b_mu) / b_sd
-            for s in uniq_sites:
+            for s in list(site_knots.keys()):
                 n_s_f = float(site_counts[s])
                 w_s = n_s_f / (n_s_f + self.shrinkage_n0)
                 shrink_weights[s] = w_s
@@ -111,18 +121,21 @@ class QuantileBarycenterMap:
                 k_sd = np.where(k_sd > _EPS, k_sd, 1.0)
                 s_shape = (kn - k_mu) / k_sd
                 shrunk_shape = w_s * s_shape + (1.0 - w_s) * b_shape
-                kn_new = k_mu + k_sd * shrunk_shape
+                # Also shrink noisy small-N knot spread on log-scale so tiny sites cannot explode tail_slope
+                eff_sd = np.exp(w_s * np.log(k_sd) + (1.0 - w_s) * np.log(b_sd))
+                kn_new = k_mu + eff_sd * shrunk_shape
                 site_knots[s] = _enforce_strictly_increasing(kn_new)
         else:
-            for s in uniq_sites:
+            for s in site_knots:
                 shrink_weights[s] = 1.0
 
         self.site_knots_ = site_knots
         self.site_counts_ = site_counts
         self.effective_shrinkage_weights_ = shrink_weights
+        self.skipped_sites_ = skipped_sites
         self.target_knots_ = (
             site_knots[self.reference_site].copy()
-            if self.reference_site is not None
+            if (self.reference_site is not None and self.reference_site in site_knots)
             else bary_knots
         )
         self.is_fitted_ = True
@@ -260,15 +273,21 @@ class QuantileBarycenterMap:
             "n_quantiles": self.n_quantiles,
             "shrinkage_n0": self.shrinkage_n0,
             "reference_site": self.reference_site,
+            "min_site_n": self.min_site_n,
             "site_names": site_names,
             "site_counts": {s: self.site_counts_[s] for s in site_names},
             "effective_shrinkage_weights": {
                 s: self.effective_shrinkage_weights_[s] for s in site_names
             },
+            "skipped_sites": list(self.skipped_sites_),
         }
         arrays: dict[str, np.ndarray] = {
             "q_target_knots": self.target_knots_,
-            "q_site_knots": np.stack([self.site_knots_[s] for s in site_names], axis=0),
+            "q_site_knots": (
+                np.stack([self.site_knots_[s] for s in site_names], axis=0)
+                if site_names
+                else np.empty((0, self.target_knots_.shape[0], self.target_knots_.shape[1]), dtype=np.float64)
+            ),
         }
         return (meta, arrays)
 
@@ -283,6 +302,7 @@ class QuantileBarycenterMap:
             n_quantiles=int(meta["n_quantiles"]),
             shrinkage_n0=float(meta["shrinkage_n0"]),
             reference_site=meta["reference_site"],
+            min_site_n=int(meta.get("min_site_n", 0)),
         )
         site_names = list(meta["site_names"])
         obj.target_knots_ = np.asarray(arrays["q_target_knots"], dtype=np.float64)
@@ -292,5 +312,6 @@ class QuantileBarycenterMap:
         obj.effective_shrinkage_weights_ = {
             str(k): float(v) for k, v in meta["effective_shrinkage_weights"].items()
         }
+        obj.skipped_sites_ = [str(s) for s in meta.get("skipped_sites", [])]
         obj.is_fitted_ = True
         return obj
