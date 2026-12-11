@@ -5,7 +5,7 @@
 
 **`toho`** (**T**ransport-**O**ptimal **H**armonization **O**perator) is a lightweight, leakage-free, multivariate multi-site / multi-batch harmonization library for tabular scientific data (neuroimaging IDPs/IQMs, clinical biomarkers, radiomics, omics, and longitudinal cohorts).
 
-It implements **Double-Shrinkage Bures-Wasserstein Optimal Transport (`BW-OT`)**, **Empirical-Bayes Shrink-Quantile + `BW-OT`**, **Heteroscedastic `BW-OT-LS`**, **Longitudinal `BW-OT`** (`ridge_blup` / exact Profile `reml` + optional random slopes), **Unseen-Site Calibration (`adapt_unseen_site`)**, and **Exact 2-Round Federated `BW-OT`** with a native `scikit-learn` estimator API, functional table helper, diagnostics & optional plotting suite, and CLI—requiring only `numpy`, `scipy`, `scikit-learn`, and `pandas`.
+It implements **Double-Shrinkage Bures-Wasserstein Optimal Transport (`BW-OT`)**, **Empirical-Bayes Shrink-Quantile + `BW-OT`**, **Heteroscedastic `BW-OT-LS`**, **Longitudinal `BW-OT`** (`ridge_blup` / exact Profile `reml` + optional random slopes), **Unseen-Site Calibration (`adapt_unseen_site`)**, **Exact 2-Round Federated `BW-OT`**, **Continuous Nuisance / IQM Conditioning (`nuisance_cols` / `nuisance_spline_cols`)**, and **Sequential Multi-Batch Harmonization (`site_col=[...]`)** with a native `scikit-learn` estimator API, functional table helper, diagnostics & optional plotting suite, and CLI—requiring only `numpy`, `scipy`, `scikit-learn`, and `pandas`.
 
 ---
 
@@ -116,7 +116,38 @@ fed_harm, report = TohoHarmonizer.fit_federated(
 harm_a = extract_site_harmonizer(fed_harm, "Hospital_A")
 ```
 
-### 5. Command-Line Interface
+### 5. Continuous Nuisance / IQM Conditioning & Multi-Batch Harmonization
+
+```python
+from toho import TohoHarmonizer
+
+# Site-ID-free or hybrid continuous IQM conditioning (SVD-GCV ridge + biological orthogonalization)
+iqm_harm = TohoHarmonizer(
+    feature_cols=roi_cols,
+    site_col="site_id",                      # or None for zero-shot site-ID-free mode
+    covar_cols=["age", "sex"],
+    spline_cols=["age"],
+    nuisance_cols=["cnr", "motion_fd"],
+    nuisance_spline_cols=["snr"],            # nonlinear B-spline nuisance basis
+    nuisance_ridge_alpha="gcv",              # closed-form per-feature SVD-GCV (auto null shrinkage)
+    orthogonalize_nuisance=True,             # guarantees zero attenuation of protected biology
+).fit(train_df)
+
+# Topology-aware multi-batch harmonization:
+# - Strictly nested (e.g., ["vendor", "site_id"]) -> single-pass Hierarchical BW-OT
+#   with Empirical-Bayes parent covariance shrinkage + zero-shot parent fallback for unseen sites
+# - Crossed (e.g., ["vendor", "coil", "site_id"]) -> Joint Additive Mean + Wishart Covariance-Gated BW-OT
+mb_harm = TohoHarmonizer(
+    feature_cols=roi_cols,
+    site_col=["vendor", "coil", "site_id"],
+    covar_cols=["age", "sex"],
+    multibatch_strategy="auto",              # "auto" (topology-aware), "hierarchical", or "sequential"
+    batch_min_cov_relevance=0.15,            # skips pure mean-only crossed factors after joint mean removal
+).fit(train_df)
+print(mb_harm.multibatch_topology_, mb_harm.batch_order_, mb_harm.batch_skipped_)
+```
+
+### 6. Command-Line Interface
 
 ```bash
 toho fit-transform \
@@ -150,7 +181,9 @@ toho adapt --model cohort_model.toho --calibration new_site_cal.tsv --out-model 
 | **Longitudinal / repeated measures** | Add `subject_col="subject_id"` (+ `lme_solver="reml"`, `random_slope_col="time"`) |
 | **Onboard a brand-new unseen site** ($n_{\text{cal}} \ge 3$) | Call `harm.adapt_unseen_site(cal_df)` or `toho adapt` |
 | **Federated multi-hospital deployment** (no raw row sharing) | Call `TohoHarmonizer.fit_federated(...)` + `extract_site_harmonizer(...)` |
-| **Pin to a canonical scanner/site** | Set `reference_site="Site_Ref"` |
+| **Continuous acquisition drift / unseen scanners (IQMs)** | Set `nuisance_cols=[...]` / `nuisance_spline_cols=[...]` (with `site_col=None` or hybrid `site_col="site_id"`) |
+| **Multiple nested or crossed batch factors** | Pass `site_col=["vendor", "coil", "site_id"]` (`batch_order="auto"`, `batch_min_eta2=0.005`) |
+| **Pin to a canonical scanner/site** | Set `reference_site="Site_Ref"` (or `{batch_col: ref}` in multi-batch mode) |
 
 ---
 
@@ -202,6 +235,9 @@ custom = simulate_cohort(
 | `sparse_artifacts` | Localized site effects on 40% of features (60% strictly site-free), multi-order feature scales (`10^4` span), and near-collinear pairs. |
 | `dirty_qc` | Messy registry with 4% `±6 SD` gross QC spikes, 4% mislabeled site IDs, 5-year binned ages, and an unobserved biological confounder. |
 | `multimodal_subtypes` | Three unobserved biological subpopulations (multimodality) with biological heteroscedasticity and 5% limit-of-detection left-censoring. |
+| `hierarchical_small_n` | Hub-and-spoke consortium (`n=100, 80, 6`) nested under 3 scanner vendors sharing strong covariance rotations, plus 3 unseen sites from known vendors (`unseen_df`) for testing Hierarchical `BW-OT` and zero-shot parent fallback. |
+| `crossed_multibatch` | Crossed `vendor × coil × site_id` cohort with covariance rotations on `vendor`/`coil` and mean-only shifts on `site_id` for testing joint additive mean + Wishart covariance-gated `BW-OT`. |
+| `unseen_iqm_sparse` | Nonlinear acquisition-physics (IQM) drift on 50% of features (50% strictly clean), age–motion coupling, and 3 held-out unseen sites (`unseen_df`) for testing `P3.1` zero-shot IQM removal, FWL biological protection, and SVD-GCV null-feature immunity. |
 
 ---
 
@@ -254,7 +290,7 @@ The CLI also supports `--plot-out report.png` on both `toho fit-transform` and `
 
 ## Roadmap
 
-Phase 1 (core `BW-OT`, `Shrink-Quantile`, diagnostics, CLI) and Phase 2 (`BW-OT-LS` heteroscedasticity, exact Profile REML + random slopes, `adapt_unseen_site`, and exact 2-round federated `BW-OT`) are complete. See [docs/ROADMAP.md](docs/ROADMAP.md) for the full architecture and Phase 3 development plan (continuous nuisance/IQM hybrid conditioning and sequential multi-batch harmonization).
+Phase 1 (core `BW-OT`, `Shrink-Quantile`, diagnostics, CLI), Phase 2 (`BW-OT-LS` heteroscedasticity, exact Profile REML + random slopes, `adapt_unseen_site`, and exact 2-round federated `BW-OT`), and Phase 3 (continuous nuisance/IQM conditioning with SVD-GCV & biological orthogonalization, plus variance-gated sequential multi-batch harmonization) are all complete. See [docs/ROADMAP.md](docs/ROADMAP.md) for the full architecture and planned `ghibli` integration notes.
 
 ---
 

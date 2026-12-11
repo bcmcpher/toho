@@ -1026,12 +1026,15 @@ def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHar
     and `.toho` serialization for `site_id`.
     """
     harmonizer._check_is_fitted()
+    if harmonizer.bw_map_ is None:
+        raise ValueError("extract_site_harmonizer requires a single-site fitted TohoHarmonizer.")
     s_key = str(site_id)
     if s_key not in harmonizer.bw_map_.site_maps_:
         raise ValueError(f"Site {s_key!r} is not present in this TohoHarmonizer.")
 
     scoped = copy.deepcopy(harmonizer)
     scoped.site_counts_ = {s_key: scoped.site_counts_[s_key]}
+    assert scoped.bw_map_ is not None
     bw = scoped.bw_map_
     bw.site_means_ = {s_key: bw.site_means_[s_key]}
     bw.site_covs_ = {s_key: bw.site_covs_[s_key]}
@@ -1347,6 +1350,25 @@ def fit_federated(
     harm.resid_mean_ = resid_mean
     harm.resid_scale_ = resid_scale
     harm.bw_map_ = bw_map
+    harm.nuisance_active_ = False
+    harm.nuisance_model_ = None
+    harm.nuisance_alphas_ = None
+    harm.has_site_ = True
+    harm.is_multibatch_ = False
+    harm.multibatch_topology_ = "single"
+    harm.parent_cols_ = []
+    harm.leaf_site_col_ = site_col
+    harm.parent_cov_weights_ = {}
+    harm.batch_cov_relevances_ = {}
+    harm.joint_batch_mean_model_ = None
+    harm.joint_batch_mean_cols_ = []
+    harm.batch_cols_ = [site_col]
+    harm.batch_order_ = [site_col]
+    harm.batch_skipped_ = []
+    harm.batch_stages_ = []
+    harm.batch_stage_cols_ = []
+    harm.batch_stage_parent_cols_ = []
+    harm.batch_variance_history_ = []
     harm.is_fitted_ = True
 
     report = FederatedFitReport(

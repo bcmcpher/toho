@@ -335,7 +335,7 @@ def test_schema_version_validation_on_load(tmp_path: Path) -> None:
     assert reloaded_v010.feature_cols_ == fcols
 
     # Unsupported future version must fail fast
-    for bad_ver in ("0.3.0", "1.0.0", "not-a-semver"):
+    for bad_ver in ("0.4.0", "1.0.0", "not-a-semver"):
         meta_bad = dict(meta, schema_version=bad_ver)
         arrays_bad = dict(arrays)
         arrays_bad["__toho_meta_json__"] = np.frombuffer(

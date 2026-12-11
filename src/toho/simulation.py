@@ -284,6 +284,15 @@ class SimulationSpec:
     # Site / batch distortion mechanisms
     n_vendors: int = 0
     vendor_shift_sd: float = 0.8
+    vendor_log_scale_sd: float = 0.12
+    vendor_cov_rot: float = 0.0
+    vendor_crossed: bool = False
+    n_coils: int = 0
+    coil_shift_sd: float = 0.7
+    coil_log_scale_sd: float = 0.0
+    coil_cov_rot: float = 0.0
+    n_unseen_sites: int = 0
+    n_unseen_per_site: int = 40
     site_affected_feature_frac: float = 1.0
     site_shift_sd: float = 1.4
     site_log_scale_sd: float = 0.25
@@ -324,6 +333,9 @@ class SimulatedCohort:
     spline_cols: list[str] = field(default_factory=list)
     subject_col: str | None = None
     random_slope_col: str | None = None
+    nuisance_cols: list[str] = field(default_factory=list)
+    unseen_df: pd.DataFrame | None = None
+    x_true_unseen: np.ndarray | None = None
     z_latent_train: np.ndarray | None = None
     z_latent_test: np.ndarray | None = None
     bio_corr: np.ndarray | None = None
@@ -364,7 +376,13 @@ class SimulatedCohort:
         if self.spec.informative_dropout:
             flags.append("informative_dropout")
         if self.spec.n_vendors > 0:
-            flags.append(f"vendors={self.spec.n_vendors}")
+            flags.append(
+                f"vendors={self.spec.n_vendors}({'crossed' if self.spec.vendor_crossed else 'nested'})"
+            )
+        if self.spec.n_coils > 0:
+            flags.append(f"coils={self.spec.n_coils}")
+        if self.spec.n_unseen_sites > 0:
+            flags.append(f"unseen_sites={self.spec.n_unseen_sites}")
         if self.spec.site_affected_feature_frac < 1.0:
             flags.append(f"sparse_site={self.spec.site_affected_feature_frac:.0%}")
         if self.spec.qc_outlier_frac > 0:
@@ -632,6 +650,65 @@ SIMULATION_PRESETS: dict[str, SimulationSpec] = {
         lod_quantile=0.05,
         site_shash_eps_sd=0.30,
     ),
+    "hierarchical_small_n": SimulationSpec(
+        name="hierarchical_small_n",
+        description="Hub-and-spoke consortium (n=100, 80, and tiny n=6 sites) nested under 3 scanner vendors sharing strong covariance rotations, plus 3 held-out unseen sites from known vendors for testing Hierarchical BW-OT and zero-shot parent fallback.",
+        n_sites=9,
+        n_features=16,
+        n_train_per_site=(100, 100, 100, 80, 80, 80, 6, 6, 6),
+        n_test_per_site=50,
+        n_unseen_sites=3,
+        n_unseen_per_site=50,
+        n_vendors=3,
+        vendor_shift_sd=1.4,
+        vendor_log_scale_sd=0.38,
+        vendor_cov_rot=0.95,
+        site_shift_sd=0.45,
+        site_log_scale_sd=0.08,
+        site_cov_rot=0.10,
+        age_overlap="partial",
+        nonlinear_age=True,
+    ),
+    "crossed_multibatch": SimulationSpec(
+        name="crossed_multibatch",
+        description="Crossed multi-batch cohort (3 vendors x 2 head coils x 4 hospitals) with covariance rotations on vendor and coil and mean-only shifts on site_id for testing joint additive mean + covariance-gated BW-OT.",
+        n_sites=4,
+        n_features=12,
+        n_train_per_site=120,
+        n_test_per_site=60,
+        n_vendors=3,
+        vendor_shift_sd=1.1,
+        vendor_log_scale_sd=0.35,
+        vendor_cov_rot=0.80,
+        vendor_crossed=True,
+        n_coils=2,
+        coil_shift_sd=0.75,
+        coil_log_scale_sd=0.25,
+        coil_cov_rot=0.50,
+        site_shift_sd=0.65,
+        site_log_scale_sd=0.0,
+        site_cov_rot=0.0,
+        age_overlap="partial",
+        nonlinear_age=True,
+    ),
+    "unseen_iqm_sparse": SimulationSpec(
+        name="unseen_iqm_sparse",
+        description="Nonlinear acquisition-physics (IQM) drift affecting 50% of features (50% strictly clean), age-motion coupling, and 3 held-out unseen sites for testing P3.1 zero-shot IQM removal, FWL biological protection, and SVD-GCV null-feature immunity.",
+        n_sites=6,
+        n_features=16,
+        n_train_per_site=70,
+        n_test_per_site=40,
+        n_unseen_sites=3,
+        n_unseen_per_site=50,
+        bart_iqm_drift=True,
+        bart_leaf_scale=1.8,
+        site_affected_feature_frac=0.50,
+        site_shift_sd=0.20,
+        site_log_scale_sd=0.08,
+        site_cov_rot=0.15,
+        age_overlap="partial",
+        nonlinear_age=True,
+    ),
 }
 
 
@@ -717,33 +794,62 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
     eps_bio_age = rng.normal(0.0, 0.10, size=p) if spec.bio_shash_eps > 0.0 else np.zeros(p)
     delta_bio_base = np.full(p, spec.bio_shash_delta, dtype=np.float64)
 
-    # Hierarchical vendor effects (optional) + site parameters (masked to affected features)
+    # Hierarchical or crossed vendor effects (optional) + crossed coil effects (optional)
     site_names = [f"Site_{s}" for s in range(spec.n_sites)]
+    unseen_site_names = [f"Unseen_{u}" for u in range(max(0, int(spec.n_unseen_sites)))]
+    all_site_names = site_names + unseen_site_names
+
     vendor_mu: list[np.ndarray] = []
     vendor_log_sd: list[np.ndarray] = []
+    vendor_rots: list[np.ndarray] = []
     if spec.n_vendors > 0:
         for _ in range(spec.n_vendors):
             v_m = rng.normal(0.0, spec.vendor_shift_sd, size=p)
-            v_s = rng.normal(0.0, 0.12, size=p)
+            v_s = rng.normal(0.0, spec.vendor_log_scale_sd, size=p)
             v_m[n_aff:] = 0.0
             v_s[n_aff:] = 0.0
             vendor_mu.append(v_m)
             vendor_log_sd.append(v_s)
+            v_rot = np.eye(p, dtype=np.float64)
+            if spec.vendor_cov_rot > 0.0:
+                v_rot[:n_aff, :n_aff] = _unit_row_spd_rotation(rng, n_aff, spec.vendor_cov_rot)
+            vendor_rots.append(v_rot)
+
+    coil_mu: list[np.ndarray] = []
+    coil_log_sd: list[np.ndarray] = []
+    coil_rots: list[np.ndarray] = []
+    if spec.n_coils > 0:
+        for _ in range(spec.n_coils):
+            c_m = rng.normal(0.0, spec.coil_shift_sd, size=p)
+            c_s = rng.normal(0.0, spec.coil_log_scale_sd, size=p)
+            c_m[n_aff:] = 0.0
+            c_s[n_aff:] = 0.0
+            coil_mu.append(c_m)
+            coil_log_sd.append(c_s)
+            c_rot = np.eye(p, dtype=np.float64)
+            if spec.coil_cov_rot > 0.0:
+                c_rot[:n_aff, :n_aff] = _unit_row_spd_rotation(rng, n_aff, spec.coil_cov_rot)
+            coil_rots.append(c_rot)
 
     site_params: dict[str, dict[str, np.ndarray]] = {}
     site_to_vendor: dict[str, str] = {}
-    for s_idx, s_name in enumerate(site_names):
+    for s_idx, s_name in enumerate(all_site_names):
         mu_s = rng.normal(0.0, spec.site_shift_sd, size=p)
         log_sig_s = rng.normal(0.0, spec.site_log_scale_sd, size=p)
         beta_slp_s = rng.normal(0.0, spec.site_age_slope_sd, size=p)
         eps_s = rng.normal(0.0, spec.site_shash_eps_sd, size=p)
         log_del_s = rng.normal(0.0, spec.site_shash_log_delta_sd, size=p)
 
-        if spec.n_vendors > 0:
+        rot_s = np.eye(p, dtype=np.float64)
+        rot_s[:n_aff, :n_aff] = _unit_row_spd_rotation(rng, n_aff, spec.site_cov_rot)
+
+        if spec.n_vendors > 0 and not spec.vendor_crossed:
             v_idx = s_idx % spec.n_vendors
             site_to_vendor[s_name] = f"Vendor_{v_idx}"
             mu_s = mu_s + vendor_mu[v_idx]
             log_sig_s = log_sig_s + vendor_log_sd[v_idx]
+            if spec.vendor_cov_rot > 0.0:
+                rot_s = rot_s @ vendor_rots[v_idx]
 
         # Enforce exact site-free clean features when site_affected_feature_frac < 1.0
         mu_s[n_aff:] = 0.0
@@ -751,9 +857,6 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
         beta_slp_s[n_aff:] = 0.0
         eps_s[n_aff:] = 0.0
         log_del_s[n_aff:] = 0.0
-
-        rot_s = np.eye(p, dtype=np.float64)
-        rot_s[:n_aff, :n_aff] = _unit_row_spd_rotation(rng, n_aff, spec.site_cov_rot)
 
         site_params[s_name] = {
             "mu": mu_s,
@@ -769,7 +872,8 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
     dx_parts: list[np.ndarray] = []
     site_parts: list[np.ndarray] = []
     vendor_parts: list[np.ndarray] = []
-    is_tr_parts: list[np.ndarray] = []
+    coil_parts: list[np.ndarray] = []
+    split_parts: list[np.ndarray] = []  # 0=train, 1=test, 2=unseen
     z_parts: list[np.ndarray] = []
     x_true_parts: list[np.ndarray] = []
     x_obs_parts: list[np.ndarray] = []
@@ -780,39 +884,60 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
     out_mask_te_parts: list[np.ndarray] = []
 
     iqm_cols = ["snr", "cnr", "motion_fd", "field_t", "sw_drift"]
-    site_snr_mu = np.linspace(18.0, 34.0, spec.n_sites)
-    site_cnr_mu = np.linspace(2.2, 4.4, spec.n_sites)
-    site_field = np.array([1.5 if s % 2 == 0 else 3.0 for s in range(spec.n_sites)])
+    seen_snr_mu = np.linspace(18.0, 34.0, spec.n_sites)
+    seen_cnr_mu = np.linspace(2.2, 4.4, spec.n_sites)
+    seen_field = np.array([1.5 if s % 2 == 0 else 3.0 for s in range(spec.n_sites)])
+    if unseen_site_names:
+        # Held-out unseen scanners span the same physical acquisition range as seen scanners
+        n_un = len(unseen_site_names)
+        un_snr_mu = np.linspace(19.0, 33.0, n_un)
+        un_cnr_mu = np.linspace(2.3, 4.3, n_un)
+        un_field = np.array([1.5 if u % 2 == 0 else 3.0 for u in range(n_un)])
+        site_snr_mu = np.concatenate([seen_snr_mu, un_snr_mu])
+        site_cnr_mu = np.concatenate([seen_cnr_mu, un_cnr_mu])
+        site_field = np.concatenate([seen_field, un_field])
+    else:
+        site_snr_mu = seen_snr_mu
+        site_cnr_mu = seen_cnr_mu
+        site_field = seen_field
 
-    for s_idx, s_name in enumerate(site_names):
-        n_tr = train_counts[s_idx]
-        n_te = test_counts[s_idx]
-        n_tot = n_tr + n_te
+    for s_idx, s_name in enumerate(all_site_names):
+        is_unseen_site = s_idx >= spec.n_sites
+        if is_unseen_site:
+            n_tr = 0
+            n_te = int(spec.n_unseen_per_site)
+            n_tot = n_te
+            age_idx = s_idx % max(1, spec.n_sites)
+        else:
+            n_tr = train_counts[s_idx]
+            n_te = test_counts[s_idx]
+            n_tot = n_tr + n_te
+            age_idx = s_idx
 
-        age_lo, age_hi = _site_age_range(s_idx, spec.n_sites, spec.age_overlap)
+        age_lo, age_hi = _site_age_range(age_idx, spec.n_sites, spec.age_overlap)
         age = rng.uniform(age_lo, age_hi, size=n_tot)
         age_z = (age - 47.0) / 19.0
         age_norm = np.clip((age - 12.0) / 70.0, 0.0, 1.0)
 
-        p_female = 0.5 if spec.age_overlap == "full" else float(np.clip(0.68 - 0.12 * s_idx, 0.28, 0.72))
+        p_female = 0.5 if spec.age_overlap == "full" else float(np.clip(0.68 - 0.12 * age_idx, 0.28, 0.72))
         sex = rng.choice(["F", "M"], size=n_tot, p=[p_female, 1.0 - p_female])
         sex_num = (sex == "M").astype(np.float64)
 
         dx_eff = np.zeros((n_tot, p), dtype=np.float64)
         dx_arr: np.ndarray = np.zeros(n_tot, dtype=np.int64)
         if spec.include_dx == "binary":
-            p_dx = 0.45 if spec.age_overlap == "full" else float(np.clip(0.25 + 0.12 * s_idx, 0.2, 0.7))
+            p_dx = 0.45 if spec.age_overlap == "full" else float(np.clip(0.25 + 0.12 * age_idx, 0.2, 0.7))
             dx_arr = rng.binomial(1, p_dx, size=n_tot)
             dx_eff = dx_arr[:, None] * w_dx_bin
         elif spec.include_dx == "multiclass":
-            frac_s = s_idx / max(spec.n_sites - 1, 1)
+            frac_s = age_idx / max(spec.n_sites - 1, 1)
             probs = np.array([0.65 - 0.50 * frac_s, 0.25 + 0.10 * frac_s, 0.10 + 0.40 * frac_s])
             probs /= probs.sum()
             dx_arr = rng.choice(["CN", "MCI", "AD"], size=n_tot, p=probs)
             dx_eff = np.vstack([dx_mc_map[str(d)] for d in dx_arr])
 
         # Optional unobserved biological confounder (differs across sites, omitted from covar_cols)
-        u_site_shift = 0.45 * (s_idx - 0.5 * (spec.n_sites - 1)) if spec.n_sites > 1 else 0.0
+        u_site_shift = 0.45 * (age_idx - 0.5 * (spec.n_sites - 1)) if spec.n_sites > 1 else 0.0
         u_unobs = rng.normal(u_site_shift, 1.0, size=n_tot) if spec.unobserved_confounder_sd > 0.0 else np.zeros(n_tot)
         unobs_eff = u_unobs[:, None] * w_unobs
 
@@ -836,10 +961,10 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
         else:
             z_lat = z_raw @ bio_chol.T
 
-        # Inject sparse clinical extreme-tail anomalies strictly into test patients
+        # Inject sparse clinical extreme-tail anomalies strictly into test patients (seen sites)
         is_pat_te = np.zeros(n_te, dtype=bool)
         out_mask_te = np.zeros((n_te, p), dtype=bool)
-        if spec.patient_frac > 0.0:
+        if (not is_unseen_site) and spec.patient_frac > 0.0:
             n_pat = max(1, int(round(n_te * spec.patient_frac)))
             is_pat_te[:n_pat] = True
             rng.shuffle(is_pat_te)
@@ -874,9 +999,38 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
             w_true = z_lat
         x_true = mu_bio + sigma_bio * w_true
 
-        # Site-distorted observation
+        # Site-distorted observation (+ optional crossed vendor / coil distortions)
         sp = site_params[s_name]
         z_site = z_lat @ sp["rot"].T
+        extra_mu = np.zeros((n_tot, p), dtype=np.float64)
+        extra_sigma = np.ones((n_tot, p), dtype=np.float64)
+
+        if spec.n_vendors > 0 and spec.vendor_crossed:
+            v_ids = rng.integers(0, spec.n_vendors, size=n_tot)
+            vendor_arr_s = np.array([f"Vendor_{v}" for v in v_ids])
+            for v_i in range(spec.n_vendors):
+                mv = v_ids == v_i
+                if np.any(mv):
+                    if spec.vendor_cov_rot > 0.0:
+                        z_site[mv] = z_site[mv] @ vendor_rots[v_i].T
+                    extra_sigma[mv] *= np.exp(vendor_log_sd[v_i])[None, :]
+                    extra_mu[mv] += vendor_mu[v_i][None, :]
+            vendor_parts.append(vendor_arr_s)
+        elif spec.n_vendors > 0:
+            vendor_parts.append(np.full(n_tot, site_to_vendor[s_name]))
+
+        if spec.n_coils > 0:
+            c_ids = rng.integers(0, spec.n_coils, size=n_tot)
+            coil_arr_s = np.array([f"Coil_{c}" for c in c_ids])
+            for c_i in range(spec.n_coils):
+                mc = c_ids == c_i
+                if np.any(mc):
+                    if spec.coil_cov_rot > 0.0:
+                        z_site[mc] = z_site[mc] @ coil_rots[c_i].T
+                    extra_sigma[mc] *= np.exp(coil_log_sd[c_i])[None, :]
+                    extra_mu[mc] += coil_mu[c_i][None, :]
+            coil_parts.append(coil_arr_s)
+
         has_obs_shash = (
             spec.bio_shash_eps > 0.0
             or abs(spec.bio_shash_delta - 1.0) > 1e-8
@@ -893,8 +1047,9 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
         x_obs = (
             mu_bio
             + sp["mu"][None, :]
+            + extra_mu
             + age_z[:, None] * sp["beta_slope"][None, :]
-            + (sigma_bio * sp["sigma"][None, :]) * w_obs
+            + (sigma_bio * sp["sigma"][None, :] * extra_sigma) * w_obs
         )
 
         if spec.bart_iqm_drift:
@@ -905,28 +1060,33 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
             sw_drift = rng.normal(0.0, 1.0, size=n_tot) + 0.6 * (rng.random(n_tot) > 0.5).astype(np.float64)
             iqm_parts.append(np.column_stack([snr, cnr, motion_fd, field_t, sw_drift]))
 
-        is_tr = np.zeros(n_tot, dtype=bool)
-        is_tr[:n_tr] = True
+        if is_unseen_site:
+            split_code = np.full(n_tot, 2, dtype=np.int64)
+        else:
+            split_code = np.ones(n_tot, dtype=np.int64)
+            split_code[:n_tr] = 0
         age_parts.append(age)
         sex_parts.append(sex)
         dx_parts.append(dx_arr)
         site_parts.append(np.full(n_tot, s_name))
-        if spec.n_vendors > 0:
-            vendor_parts.append(np.full(n_tot, site_to_vendor[s_name]))
-        is_tr_parts.append(is_tr)
+        split_parts.append(split_code)
         z_parts.append(z_lat)
         x_true_parts.append(x_true)
         x_obs_parts.append(x_obs)
         unobs_parts.append(u_unobs)
         subtype_parts.append(sub_ids)
-        is_pat_te_parts.append(is_pat_te)
-        out_mask_te_parts.append(out_mask_te)
+        if not is_unseen_site:
+            is_pat_te_parts.append(is_pat_te)
+            out_mask_te_parts.append(out_mask_te)
 
     age_all = np.concatenate(age_parts)
     age_z_all = (age_all - 47.0) / 19.0
     sex_all = np.concatenate(sex_parts)
     site_true_all = np.concatenate(site_parts)
-    is_tr_all = np.concatenate(is_tr_parts)
+    split_all = np.concatenate(split_parts)
+    is_tr_all = split_all == 0
+    is_te_all = split_all == 1
+    is_unseen_all = split_all == 2
     z_all = np.vstack(z_parts)
     x_true_all = np.vstack(x_true_parts)
     x_obs_all = np.vstack(x_obs_parts)
@@ -935,19 +1095,23 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
         "site_train_counts": dict(zip(site_names, train_counts, strict=True)),
         "site_test_counts": dict(zip(site_names, test_counts, strict=True)),
     }
+    if unseen_site_names:
+        meta["unseen_site_names"] = unseen_site_names
     if n_aff < p:
         meta["affected_feature_cols"] = fcols[:n_aff]
         meta["clean_feature_cols"] = fcols[n_aff:]
     if spec.n_vendors > 0:
         meta["vendor_col"] = "vendor"
+    if spec.n_coils > 0:
+        meta["coil_col"] = "coil"
     if spec.unobserved_confounder_sd > 0.0:
         unobs_all = np.concatenate(unobs_parts)
         meta["unobserved_confounder_train"] = unobs_all[is_tr_all]
-        meta["unobserved_confounder_test"] = unobs_all[~is_tr_all]
+        meta["unobserved_confounder_test"] = unobs_all[is_te_all]
     if spec.n_subtypes > 1:
         sub_all = np.concatenate(subtype_parts)
         meta["subtype_train"] = sub_all[is_tr_all]
-        meta["subtype_test"] = sub_all[~is_tr_all]
+        meta["subtype_test"] = sub_all[is_te_all]
 
     if spec.bart_iqm_drift:
         iqm_all = np.vstack(iqm_parts)
@@ -984,7 +1148,6 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
     # Optional gross QC / technical outliers injected strictly into x_obs (x_true remains clean)
     if spec.qc_outlier_frac > 0.0:
         n_all = len(x_obs_all)
-        # Higher QC failure probability on odd-indexed sites to mimic site-concentrated QC issues
         site_odd = np.array([int(s.split("_")[1]) % 2 == 1 for s in site_true_all], dtype=bool)
         row_probs = np.where(site_odd, 1.5 * spec.qc_outlier_frac, 0.5 * spec.qc_outlier_frac)
         row_probs = np.clip(row_probs, 0.0, 0.5)
@@ -996,7 +1159,7 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
             mags = rng.uniform(0.75 * spec.qc_outlier_sd, 1.25 * spec.qc_outlier_sd, size=(n_qc, p))
             x_obs_all[qc_mask] = x_obs_all[qc_mask] + signs * mags * feat_sd[None, :]
         meta["qc_outlier_mask_train"] = qc_mask[is_tr_all]
-        meta["qc_outlier_mask_test"] = qc_mask[~is_tr_all]
+        meta["qc_outlier_mask_test"] = qc_mask[is_te_all]
 
     # Optional limit-of-detection (LOD) left-censoring on observed features
     if spec.lod_quantile > 0.0:
@@ -1012,17 +1175,19 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
     )
     site_obs = site_true_all.copy()
     if spec.site_mislabel_frac > 0.0 and spec.n_sites > 1:
-        flip_mask = rng.random(len(site_obs)) < spec.site_mislabel_frac
+        flip_mask = (rng.random(len(site_obs)) < spec.site_mislabel_frac) & (~is_unseen_all)
         for idx in np.where(flip_mask)[0]:
             others = [s for s in site_names if s != site_obs[idx]]
             site_obs[idx] = str(rng.choice(others))
         meta["true_site_train"] = site_true_all[is_tr_all]
-        meta["true_site_test"] = site_true_all[~is_tr_all]
+        meta["true_site_test"] = site_true_all[is_te_all]
 
     df_all = pd.DataFrame(x_obs_all, columns=fcols)
     df_all["site_id"] = site_obs
     if spec.n_vendors > 0:
         df_all["vendor"] = np.concatenate(vendor_parts)
+    if spec.n_coils > 0:
+        df_all["coil"] = np.concatenate(coil_parts)
     df_all["age"] = age_obs
     df_all["sex"] = sex_all
     covar_cols = ["age", "sex"]
@@ -1033,23 +1198,31 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
         df_all[dx_col] = np.concatenate(dx_parts)
         covar_cols.append(dx_col)
 
+    nuisance_cols_out: list[str] = []
     if iqm_all is not None:
         for k, col in enumerate(iqm_cols):
             df_all[col] = iqm_all[:, k]
+        nuisance_cols_out = list(iqm_cols)
 
-    z_te = z_all[~is_tr_all]
+    z_te = z_all[is_te_all]
     maha_te = np.sqrt(np.einsum("ij,jk,ik->i", z_te, bio_prec, z_te))
+
+    unseen_df_out = df_all.loc[is_unseen_all].reset_index(drop=True) if np.any(is_unseen_all) else None
+    x_true_unseen_out = x_true_all[is_unseen_all] if np.any(is_unseen_all) else None
 
     return SimulatedCohort(
         name=spec.name or f"sim_{spec.design}",
         spec=spec,
         train_df=df_all.loc[is_tr_all].reset_index(drop=True),
-        test_df=df_all.loc[~is_tr_all].reset_index(drop=True),
+        test_df=df_all.loc[is_te_all].reset_index(drop=True),
         x_true_train=x_true_all[is_tr_all],
-        x_true_test=x_true_all[~is_tr_all],
+        x_true_test=x_true_all[is_te_all],
         feature_cols=fcols,
         covar_cols=covar_cols,
         spline_cols=spline_cols,
+        nuisance_cols=nuisance_cols_out,
+        unseen_df=unseen_df_out,
+        x_true_unseen=x_true_unseen_out,
         z_latent_train=z_all[is_tr_all],
         z_latent_test=z_te,
         bio_corr=bio_corr,

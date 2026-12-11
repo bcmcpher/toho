@@ -865,6 +865,10 @@ def plot_covariance_and_maps(
 
     if show_map:
         assert harmonizer is not None
+        if harmonizer.bw_map_ is None:
+            raise ValueError(
+                "Monge-Brenier map visualization requires a single-site fitted TohoHarmonizer with bw_map_."
+            )
         site_maps = harmonizer.bw_map_.site_maps_
         n_p = harmonizer.n_features_in_
         eye_p = np.eye(n_p, dtype=np.float64)

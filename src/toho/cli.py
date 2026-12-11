@@ -21,8 +21,9 @@ import pandas as pd
 
 from toho import __version__
 from toho.diagnostics import audit_harmonization
-from toho.estimator import TohoHarmonizer
+from toho.estimator import BatchOrderMode, MultibatchStrategy, TohoHarmonizer
 from toho.longitudinal import LMESolverMode
+from toho.nuisance import NuisanceAlphaMode
 from toho.transport import CovShrinkageMode
 
 
@@ -68,6 +69,23 @@ def _resolve_feature_cols(
     return None
 
 
+def _parse_site_col(val: str) -> str | list[str] | None:
+    low = val.strip().lower()
+    if low in ("none", "null", ""):
+        return None
+    parts = [x.strip() for x in val.split(",") if x.strip()]
+    if len(parts) == 1:
+        return parts[0]
+    return parts
+
+
+def _parse_nuisance_alpha(val: str) -> NuisanceAlphaMode:
+    low = val.strip().lower()
+    if low == "gcv":
+        return "gcv"
+    return float(val)
+
+
 def _parse_quantile_pre(val: str) -> bool | Literal["auto"]:
     low = val.strip().lower()
     if low == "auto":
@@ -99,13 +117,67 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Select all columns starting with this prefix as features.",
     )
-    p_ft.add_argument("--site-col", type=str, default="site_id", help="Site/batch column name.")
+    p_ft.add_argument(
+        "--site-col",
+        type=str,
+        default="site_id",
+        help="Site/batch column name, comma-separated multi-batch columns (e.g. 'vendor,coil,site_id'), or 'none' for site-ID-free mode.",
+    )
     p_ft.add_argument("--covar-cols", type=str, default=None, help="Comma-separated covariate columns.")
     p_ft.add_argument(
         "--spline-cols",
         type=str,
         default=None,
         help="Comma-separated numeric columns modeled with cubic B-splines.",
+    )
+    p_ft.add_argument(
+        "--nuisance-cols",
+        type=str,
+        default=None,
+        help="Comma-separated continuous/categorical nuisance (e.g., IQM) columns to remove.",
+    )
+    p_ft.add_argument(
+        "--nuisance-spline-cols",
+        type=str,
+        default=None,
+        help="Comma-separated numeric nuisance columns modeled with cubic B-splines.",
+    )
+    p_ft.add_argument(
+        "--nuisance-ridge-alpha",
+        type=str,
+        default="gcv",
+        help="Per-feature nuisance ridge penalty: 'gcv' (default, SVD-GCV) or float >= 0.",
+    )
+    p_ft.add_argument(
+        "--no-orthogonalize-nuisance",
+        action="store_true",
+        help="Disable biological orthogonalization of nuisance features (use joint FWL deconfounding).",
+    )
+    p_ft.add_argument(
+        "--batch-order",
+        type=str,
+        choices=["auto", "given"],
+        default="auto",
+        help="Multi-batch execution order when --site-col has multiple columns.",
+    )
+    p_ft.add_argument(
+        "--batch-min-eta2",
+        type=float,
+        default=0.005,
+        help="Minimum residual covariate-adjusted eta^2 to execute a sequential multi-batch stage.",
+    )
+    p_ft.add_argument(
+        "--multibatch-strategy",
+        type=str,
+        choices=["auto", "hierarchical", "sequential"],
+        default="auto",
+        help="Multi-batch strategy when --site-col has multiple columns: auto (default), hierarchical, or sequential.",
+    )
+    p_ft.add_argument(
+        "--batch-min-cov-relevance",
+        type=float,
+        default=0.15,
+        help="Minimum Empirical-Bayes Wishart covariance relevance gamma for crossed covariance passes.",
     )
     p_ft.add_argument("--subject-col", type=str, default=None, help="Optional subject ID column (longitudinal).")
     p_ft.add_argument(
@@ -216,6 +288,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional single site name overriding site_col in the calibration table.",
     )
     p_ad.add_argument(
+        "--batch-col",
+        type=str,
+        default=None,
+        help="For multi-batch models, specifies which executed batch column to calibrate.",
+    )
+    p_ad.add_argument(
         "--no-quantile",
         action="store_true",
         help="Disable quantile knot registration for adapted sites (use affine double-shrinkage BW-OT only).",
@@ -232,13 +310,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--harmonized", type=Path, required=True, help="Harmonized table.")
     p_au.add_argument("--features", type=str, default=None, help="Comma-separated feature column names.")
     p_au.add_argument("--features-prefix", type=str, default=None, help="Feature column prefix.")
-    p_au.add_argument("--site-col", type=str, default="site_id", help="Site/batch column name.")
+    p_au.add_argument(
+        "--site-col",
+        type=str,
+        default="site_id",
+        help="Site/batch column name, comma-separated multi-batch columns, or 'none'.",
+    )
     p_au.add_argument("--covar-cols", type=str, default=None, help="Comma-separated biological covariates.")
     p_au.add_argument(
         "--spline-cols",
         type=str,
         default=None,
         help="Comma-separated numeric covariates modeled with cubic B-splines for adjusted eta^2.",
+    )
+    p_au.add_argument(
+        "--nuisance-cols",
+        type=str,
+        default=None,
+        help="Comma-separated nuisance/IQM columns to audit for attenuation.",
     )
     p_au.add_argument("--out-json", type=Path, default=None, help="Optional JSON output path.")
     p_au.add_argument(
@@ -260,16 +349,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "fit-transform":
         df = _read_table(args.input)
         fcols = _resolve_feature_cols(df, args.features, args.features_prefix)
+        site_col_parsed = _parse_site_col(args.site_col)
         covars = _parse_csv_arg(args.covar_cols)
         splines = _parse_csv_arg(args.spline_cols)
+        nuisance_cols = _parse_csv_arg(args.nuisance_cols)
+        nuisance_splines = _parse_csv_arg(args.nuisance_spline_cols)
         cov_shrink: CovShrinkageMode = args.cov_shrinkage
         lme_solver: LMESolverMode = args.lme_solver
+        batch_order: BatchOrderMode = args.batch_order
+        mb_strategy: MultibatchStrategy = args.multibatch_strategy
 
         harm = TohoHarmonizer(
             feature_cols=fcols,
-            site_col=args.site_col,
+            site_col=site_col_parsed,
             covar_cols=covars,
             spline_cols=splines,
+            nuisance_cols=nuisance_cols,
+            nuisance_spline_cols=nuisance_splines,
+            nuisance_ridge_alpha=_parse_nuisance_alpha(args.nuisance_ridge_alpha),
+            orthogonalize_nuisance=not bool(args.no_orthogonalize_nuisance),
+            batch_order=batch_order,
+            batch_min_eta2=float(args.batch_min_eta2),
+            multibatch_strategy=mb_strategy,
+            batch_min_cov_relevance=float(args.batch_min_cov_relevance),
             subject_col=args.subject_col,
             random_slope_col=args.random_slope_col,
             lme_solver=lme_solver,
@@ -291,14 +393,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.save_model is not None:
             harm.save(args.save_model)
 
+        all_nuis = list(dict.fromkeys(list(nuisance_cols or []) + list(nuisance_splines or []))) or None
         if args.audit or args.audit_json is not None:
             audit = audit_harmonization(
                 df,
                 harm_df,
                 feature_cols=harm.feature_cols_,
-                site_col=args.site_col,
+                site_col=site_col_parsed,
                 covar_cols=covars,
                 spline_cols=splines,
+                nuisance_cols=all_nuis,
                 run_classifiers=not args.no_classifiers,
                 extra_warnings=harm.fit_warnings_,
             )
@@ -308,6 +412,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(audit.summary())
 
         if args.plot_out is not None:
+            plot_site_col = (
+                site_col_parsed[-1] if isinstance(site_col_parsed, list) else site_col_parsed
+            )
+            if plot_site_col is None:
+                raise ValueError("--plot-out requires a categorical --site-col for site-grouped plots.")
             from toho.plotting import _import_matplotlib, plot_harmonization_report
 
             plt, _, _ = _import_matplotlib()
@@ -315,7 +424,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 df,
                 harm_df,
                 harm.feature_cols_,
-                site_col=args.site_col,
+                site_col=plot_site_col,
                 covar_cols=covars,
                 spline_cols=splines,
                 subject_col=args.subject_col,
@@ -339,6 +448,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         adapted = harm.adapt_unseen_site(
             cal_df,
             site_name=args.site_name,
+            batch_col=args.batch_col,
             allow_quantile=not args.no_quantile,
             overwrite=bool(args.overwrite),
             inplace=False,
@@ -352,15 +462,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         fcols = _resolve_feature_cols(raw_df, args.features, args.features_prefix)
         if fcols is None:
             raise ValueError("Provide --features or --features-prefix for `toho audit`.")
+        site_col_parsed = _parse_site_col(args.site_col)
         covars = _parse_csv_arg(args.covar_cols)
         splines = _parse_csv_arg(args.spline_cols)
+        nuisance_cols = _parse_csv_arg(args.nuisance_cols)
         audit = audit_harmonization(
             raw_df,
             harm_df,
             feature_cols=fcols,
-            site_col=args.site_col,
+            site_col=site_col_parsed,
             covar_cols=covars,
             spline_cols=splines,
+            nuisance_cols=nuisance_cols,
             run_classifiers=not args.no_classifiers,
         )
         print(audit.summary())
@@ -368,6 +481,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.out_json.parent.mkdir(parents=True, exist_ok=True)
             args.out_json.write_text(json.dumps(audit.to_dict(), indent=2), encoding="utf-8")
         if args.plot_out is not None:
+            plot_site_col = (
+                site_col_parsed[-1] if isinstance(site_col_parsed, list) else site_col_parsed
+            )
+            if plot_site_col is None:
+                raise ValueError("--plot-out requires a categorical --site-col for site-grouped plots.")
             from toho.plotting import _import_matplotlib, plot_harmonization_report
 
             plt, _, _ = _import_matplotlib()
@@ -375,7 +493,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raw_df,
                 harm_df,
                 fcols,
-                site_col=args.site_col,
+                site_col=plot_site_col,
                 covar_cols=covars,
                 spline_cols=splines,
                 save_path=args.plot_out,

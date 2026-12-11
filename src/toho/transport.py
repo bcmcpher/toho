@@ -10,6 +10,7 @@ pickle-free serialization.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Literal
 
@@ -18,6 +19,60 @@ from scipy import linalg
 from sklearn.covariance import LedoitWolf
 
 CovShrinkageMode = Literal["double", "lw", "none"]
+
+
+def compute_batch_cov_relevance(
+    z_centered: np.ndarray,
+    groups: np.ndarray,
+    *,
+    prior_cov: np.ndarray | None = None,
+    dof_per_group: dict[str, int] | None = None,
+) -> float:
+    """Estimate Empirical-Bayes covariance relevance `gamma in [0, 1]` for a categorical batch factor.
+
+    Uses the exact finite-sample Wishart expectation of sample covariance Frobenius dispersion
+    `E[sum_g w_g ||S_g - S_pool||_F^2] = sum_g w_g (1 - w_g) ((tr S)^2 + ||S||_F^2) / df_g`
+    to separate genuine batch covariance heterogeneity from random sampling noise, shrinking
+    pure noise factors smoothly to `0.0`.
+    """
+    n_tot, n_p = z_centered.shape
+    if n_tot < 10 or n_p == 0:
+        return 0.0
+    uniq = sorted(np.unique(groups).tolist())
+    if len(uniq) < 2:
+        return 0.0
+
+    if prior_cov is None:
+        ref_cov = np.atleast_2d(np.cov(z_centered, rowvar=False))
+    else:
+        ref_cov = np.asarray(prior_cov, dtype=np.float64)
+
+    tr_ref = float(np.trace(ref_cov))
+    frob2_ref = float(np.sum(ref_cov * ref_cov))
+    wishart_num = tr_ref * tr_ref + frob2_ref
+
+    d_obs = 0.0
+    e_noise = 0.0
+    w_sum = 0.0
+    for g in uniq:
+        mask = groups == g
+        xg = z_centered[mask]
+        n_g = int(xg.shape[0])
+        if n_g < 5:
+            continue
+        k_sub = int(dof_per_group.get(str(g), 1)) if dof_per_group is not None else 1
+        eff_df = max(n_g - k_sub, 1)
+        scale = min(np.sqrt(float(n_g - 1) / float(eff_df)), 2.0)
+        s_g = np.atleast_2d(np.cov(xg * scale, rowvar=False))
+        w_g = float(n_g) / float(n_tot)
+        diff = s_g - ref_cov
+        d_obs += w_g * float(np.sum(diff * diff))
+        e_noise += w_g * max(1.0 - w_g, 0.1) * wishart_num / float(eff_df)
+        w_sum += w_g
+
+    if w_sum <= 0.0 or d_obs <= 1e-12:
+        return 0.0
+    return float(np.clip((d_obs - e_noise) / (d_obs + 1e-12), 0.0, 1.0))
 
 
 def _eigh_thread_context(dim: int) -> AbstractContextManager[Any]:
@@ -218,10 +273,36 @@ class BuresWassersteinMap:
         self.site_counts_: dict[str, int] = {}
         self.site_blend_alphas_: dict[str, float] = {}
         self.barycenter_delta_: float = 0.0
+        # Optional hierarchical parent levels (coarsest -> finest, strictly coarser than leaf sites)
+        self.parent_means_: list[dict[str, np.ndarray]] = []
+        self.parent_covs_: list[dict[str, np.ndarray]] = []
+        self.parent_maps_: list[dict[str, np.ndarray]] = []
+        self.parent_inv_maps_: list[dict[str, np.ndarray]] = []
+        self.parent_gammas_: list[float] = []
         self.is_fitted_: bool = False
 
-    def fit(self, z_tr: np.ndarray, sites_tr: np.ndarray) -> BuresWassersteinMap:
-        """Fit regularized site covariances, target barycenter/reference, and Monge-Brenier maps."""
+    def fit(
+        self,
+        z_tr: np.ndarray,
+        sites_tr: np.ndarray,
+        *,
+        parent_levels: Sequence[np.ndarray] | None = None,
+    ) -> BuresWassersteinMap:
+        """Fit regularized site covariances, optional hierarchical parent priors, barycenter, and OT maps.
+
+        Parameters
+        ----------
+        z_tr : ndarray of shape (n_samples, n_features)
+            Standardized training residual matrix.
+        sites_tr : ndarray of shape (n_samples,)
+            Leaf site/batch identifiers.
+        parent_levels : Sequence[ndarray], optional
+            Optional strictly nested parent batch arrays ordered coarsest -> finest (e.g.,
+            `[vendors_tr]` or `[vendors_tr, scanners_tr]`). When provided under
+            `cov_shrinkage="double"`, small-N leaf sites borrow covariance strength from their
+            parent level (gated by Empirical-Bayes Wishart relevance `gamma in [0, 1]`), and
+            unseen leaf sites from a known parent receive automatic zero-shot parent maps.
+        """
         uniq_sites = sorted(np.unique(sites_tr).tolist())
         if self.reference_site is not None and self.reference_site not in uniq_sites:
             raise ValueError(
@@ -231,6 +312,143 @@ class BuresWassersteinMap:
         n_tr, n_p = z_tr.shape
         lw_glob = LedoitWolf().fit(z_tr)
         cov_glob = np.asarray(lw_glob.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
+
+        # Build optional hierarchical Empirical-Bayes covariance ladder (coarsest -> finest)
+        parent_means_list: list[dict[str, np.ndarray]] = []
+        parent_covs_list: list[dict[str, np.ndarray]] = []
+        parent_gammas_list: list[float] = []
+        site_to_finest_parent: dict[str, str] = {}
+
+        if parent_levels:
+            # Center within leaf sites so between-site mean shifts don't contaminate parent covariances
+            z_within = np.array(z_tr, dtype=np.float64, copy=True)
+            centered_sites: set[str] = set()
+            for s in uniq_sites:
+                m_s = sites_tr == s
+                if int(np.sum(m_s)) >= 2:
+                    z_within[m_s] -= np.mean(z_within[m_s], axis=0, keepdims=True)
+                    centered_sites.add(str(s))
+                else:
+                    z_within[m_s] -= np.mean(z_tr, axis=0, keepdims=True)
+
+            eff_glob_df = max(n_tr - len(centered_sites), 1)
+            glob_scale = min(np.sqrt(float(n_tr) / float(eff_glob_df)), 2.0)
+            lw_glob_w = LedoitWolf().fit(z_within * glob_scale)
+            cov_glob_within = np.asarray(lw_glob_w.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
+
+            prev_level_arr: np.ndarray | None = None
+            prev_level_covs: dict[str, np.ndarray] = {}
+
+            for p_arr in parent_levels:
+                p_str = np.asarray(p_arr, dtype=str)
+                uniq_p = sorted(np.unique(p_str).tolist())
+
+                # Count centered leaf sites per parent for exact Wishart degrees of freedom
+                dof_map: dict[str, int] = {}
+                p_to_prev: dict[str, str] = {}
+                for g in uniq_p:
+                    mg = p_str == g
+                    leaf_in_g = {str(s) for s in np.unique(sites_tr[mg])}
+                    dof_map[g] = max(1, len(leaf_in_g & centered_sites))
+                    if prev_level_arr is not None:
+                        p_to_prev[g] = str(prev_level_arr[mg][0])
+
+                # Measure Empirical-Bayes covariance relevance gamma against prior level
+                d_obs = 0.0
+                e_noise = 0.0
+                w_sum = 0.0
+                raw_covs_g: dict[str, np.ndarray] = {}
+                alphas_g: dict[str, float] = {}
+                means_g: dict[str, np.ndarray] = {}
+                priors_g: dict[str, np.ndarray] = {}
+
+                for g in uniq_p:
+                    mg = p_str == g
+                    n_g = int(np.sum(mg))
+                    means_g[g] = np.mean(z_tr[mg], axis=0)
+                    prior_g = (
+                        prev_level_covs[p_to_prev[g]]
+                        if (prev_level_arr is not None and p_to_prev[g] in prev_level_covs)
+                        else cov_glob_within
+                    )
+                    priors_g[g] = prior_g
+
+                    if n_g >= 5:
+                        eff_df = max(n_g - dof_map[g], 1)
+                        sc = min(np.sqrt(float(n_g) / float(eff_df)), 2.0)
+                        lw_g = LedoitWolf().fit(z_within[mg] * sc)
+                        cov_g_lw = np.asarray(lw_g.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
+                        raw_covs_g[g] = cov_g_lw
+                        alphas_g[g] = (
+                            min(1.0, float(n_g) / float(max(2 * n_p, 12)))
+                            if self.cov_shrinkage == "double"
+                            else 1.0
+                        )
+                        tr_p = float(np.trace(prior_g))
+                        frob2_p = float(np.sum(prior_g * prior_g))
+                        s_g_emp = np.atleast_2d(
+                            np.cov(z_within[mg] * min(np.sqrt(float(n_g - 1) / float(eff_df)), 2.0), rowvar=False)
+                        )
+                        diff = s_g_emp - prior_g
+                        w_g = float(n_g) / float(n_tr)
+                        d_obs += w_g * float(np.sum(diff * diff))
+                        e_noise += (
+                            w_g
+                            * max(1.0 - w_g, 0.1)
+                            * (tr_p * tr_p + frob2_p)
+                            / float(eff_df)
+                        )
+                        w_sum += w_g
+                    else:
+                        raw_covs_g[g] = prior_g.copy()
+                        alphas_g[g] = 0.0
+
+                # Also compute within-parent child-site dispersion (nested ANOVA floor):
+                # prevents random groupings of heterogeneous sites from looking like shared vendor structure
+                e_site_var = 0.0
+                for g in uniq_p:
+                    mg = p_str == g
+                    sub_sites = [
+                        str(s)
+                        for s in np.unique(sites_tr[mg])
+                        if int(np.sum(sites_tr == s)) >= 5
+                    ]
+                    if len(sub_sites) >= 2:
+                        n_sub_tot = sum(int(np.sum(sites_tr == s)) for s in sub_sites)
+                        d_in_g = 0.0
+                        for s in sub_sites:
+                            xs_sub = z_within[sites_tr == s]
+                            lw_sub = LedoitWolf().fit(xs_sub)
+                            cov_sub = np.asarray(lw_sub.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
+                            diff_sub = cov_sub - raw_covs_g[g]
+                            d_in_g += (float(xs_sub.shape[0]) / float(n_sub_tot)) * float(
+                                np.sum(diff_sub * diff_sub)
+                            )
+                        w_g = float(np.sum(mg)) / float(n_tr)
+                        # Expected squared distance of average of K_g independent sites around grand mean
+                        e_site_var += w_g * (d_in_g / float(len(sub_sites) - 1))
+
+                e_floor = max(e_noise, e_site_var)
+                gamma_lvl = (
+                    float(np.clip((d_obs - e_floor) / (d_obs + 1e-12), 0.0, 1.0))
+                    if (w_sum > 0.0 and d_obs > 1e-12)
+                    else 0.0
+                )
+                covs_g: dict[str, np.ndarray] = {}
+                for g in uniq_p:
+                    eff_w = gamma_lvl * alphas_g[g]
+                    covs_g[g] = eff_w * raw_covs_g[g] + (1.0 - eff_w) * priors_g[g]
+
+                parent_means_list.append(means_g)
+                parent_covs_list.append(covs_g)
+                parent_gammas_list.append(gamma_lvl)
+                prev_level_arr = p_str
+                prev_level_covs = covs_g
+
+            assert prev_level_arr is not None
+            for s in uniq_sites:
+                ms = sites_tr == s
+                site_to_finest_parent[s] = str(prev_level_arr[ms][0])
 
         site_means: dict[str, np.ndarray] = {}
         site_covs: dict[str, np.ndarray] = {}
@@ -244,6 +462,11 @@ class BuresWassersteinMap:
             site_counts[s] = n_s
             weights[s] = float(n_s) / float(n_tr)
             site_means[s] = np.mean(xs, axis=0)
+            prior_s = (
+                parent_covs_list[-1][site_to_finest_parent[s]]
+                if (parent_covs_list and s in site_to_finest_parent)
+                else cov_glob
+            )
             if n_s >= 5:
                 if self.cov_shrinkage == "none":
                     cov_s = np.atleast_2d(np.cov(xs, rowvar=False)) + 1e-4 * np.eye(n_p)
@@ -257,10 +480,10 @@ class BuresWassersteinMap:
                         site_alphas[s] = 1.0
                     else:
                         alpha = min(1.0, float(n_s) / float(max(2 * n_p, 12)))
-                        site_covs[s] = alpha * cov_s + (1.0 - alpha) * cov_glob
+                        site_covs[s] = alpha * cov_s + (1.0 - alpha) * prior_s
                         site_alphas[s] = alpha
             else:
-                site_covs[s] = cov_glob.copy()
+                site_covs[s] = prior_s.copy()
                 site_alphas[s] = 0.0
 
         if self.reference_site is not None:
@@ -281,6 +504,8 @@ class BuresWassersteinMap:
 
         site_maps: dict[str, np.ndarray] = {}
         site_inv_maps: dict[str, np.ndarray] = {}
+        parent_maps_list: list[dict[str, np.ndarray]] = []
+        parent_inv_maps_list: list[dict[str, np.ndarray]] = []
         with _eigh_thread_context(n_p):
             for s in uniq_sites:
                 if self.reference_site is not None and s == self.reference_site:
@@ -290,6 +515,16 @@ class BuresWassersteinMap:
                     a_s, a_inv = _monge_brenier_pair(site_covs[s], target_cov, floor=self.eig_floor)
                 site_maps[s] = a_s
                 site_inv_maps[s] = a_inv
+
+            for covs_g in parent_covs_list:
+                pmaps: dict[str, np.ndarray] = {}
+                pinvs: dict[str, np.ndarray] = {}
+                for g, cov_g in covs_g.items():
+                    a_g, a_g_inv = _monge_brenier_pair(cov_g, target_cov, floor=self.eig_floor)
+                    pmaps[g] = a_g
+                    pinvs[g] = a_g_inv
+                parent_maps_list.append(pmaps)
+                parent_inv_maps_list.append(pinvs)
 
         self.target_mean_ = np.asarray(target_mean, dtype=np.float64)
         self.target_cov_ = np.asarray(target_cov, dtype=np.float64)
@@ -301,6 +536,11 @@ class BuresWassersteinMap:
         self.site_counts_ = site_counts
         self.site_blend_alphas_ = site_alphas
         self.barycenter_delta_ = bary_delta
+        self.parent_means_ = parent_means_list
+        self.parent_covs_ = parent_covs_list
+        self.parent_maps_ = parent_maps_list
+        self.parent_inv_maps_ = parent_inv_maps_list
+        self.parent_gammas_ = parent_gammas_list
         self.is_fitted_ = True
         return self
 
@@ -309,12 +549,13 @@ class BuresWassersteinMap:
         z_cal: np.ndarray,
         site_name: str,
         *,
+        parent_keys: Sequence[str | None] | None = None,
         overwrite: bool = False,
     ) -> BuresWassersteinMap:
-        """Register a closed-form Monge-Brenier map for an unseen site using frozen target & global_cov.
+        """Register a closed-form Monge-Brenier map for an unseen site using frozen target & prior cov.
 
-        Requires zero access to original training site rows and leaves all previously fitted
-        site maps and the target barycenter/reference completely unchanged.
+        When `parent_keys` (ordered coarsest -> finest) matches a known hierarchical parent,
+        blends the calibration covariance toward the parent covariance prior instead of global.
         """
         if (
             not self.is_fitted_
@@ -336,6 +577,15 @@ class BuresWassersteinMap:
         if n_s == 0:
             raise ValueError(f"Calibration batch for site {s_key!r} must contain at least one sample.")
 
+        # Resolve hierarchical parent prior covariance if available (finest matching parent -> global)
+        prior_cov = self.global_cov_
+        if parent_keys is not None and self.parent_covs_:
+            for ell in range(min(len(parent_keys), len(self.parent_covs_)) - 1, -1, -1):
+                pkey = parent_keys[ell]
+                if pkey is not None and str(pkey) in self.parent_covs_[ell]:
+                    prior_cov = self.parent_covs_[ell][str(pkey)]
+                    break
+
         mu_s = np.mean(z_arr, axis=0)
         if n_s >= 5:
             if self.cov_shrinkage == "none":
@@ -349,9 +599,9 @@ class BuresWassersteinMap:
                     alpha = 1.0
                 else:
                     alpha = min(1.0, float(n_s) / float(max(2 * n_p, 12)))
-                    cov_s = alpha * cov_lw + (1.0 - alpha) * self.global_cov_
+                    cov_s = alpha * cov_lw + (1.0 - alpha) * prior_cov
         else:
-            cov_s = self.global_cov_.copy()
+            cov_s = prior_cov.copy()
             alpha = 0.0
 
         with _eigh_thread_context(n_p):
@@ -365,30 +615,72 @@ class BuresWassersteinMap:
         self.site_blend_alphas_[s_key] = alpha
         return self
 
-    def transform(self, z: np.ndarray, sites: np.ndarray) -> np.ndarray:
-        """Apply Monge-Brenier affine transport to seen sites (unseen sites pass through unchanged)."""
+    def transform(
+        self,
+        z: np.ndarray,
+        sites: np.ndarray,
+        *,
+        parent_levels: Sequence[np.ndarray] | None = None,
+    ) -> np.ndarray:
+        """Apply Monge-Brenier affine transport to seen sites, with optional zero-shot parent fallback."""
         if not self.is_fitted_ or self.target_mean_ is None:
             raise RuntimeError("BuresWassersteinMap must be fitted before transform().")
         out = np.array(z, dtype=np.float64, copy=True)
+        mapped = np.zeros(len(sites), dtype=bool)
         for s, a_s in self.site_maps_.items():
             mask = sites == s
             if np.any(mask):
                 out[mask] = self.target_mean_ + (z[mask] - self.site_means_[s]) @ a_s.T
+                mapped[mask] = True
+
+        if parent_levels and self.parent_maps_ and not np.all(mapped):
+            for ell in range(min(len(parent_levels), len(self.parent_maps_)) - 1, -1, -1):
+                p_arr = np.asarray(parent_levels[ell], dtype=str)
+                pmaps = self.parent_maps_[ell]
+                pmeans = self.parent_means_[ell]
+                for g, a_g in pmaps.items():
+                    mask = (~mapped) & (p_arr == g)
+                    if np.any(mask):
+                        out[mask] = self.target_mean_ + (z[mask] - pmeans[g]) @ a_g.T
+                        mapped[mask] = True
+                if np.all(mapped):
+                    break
         return out
 
-    def inverse_transform(self, z_harm: np.ndarray, sites: np.ndarray) -> np.ndarray:
-        """Exact analytical inverse of `transform()` for seen sites."""
+    def inverse_transform(
+        self,
+        z_harm: np.ndarray,
+        sites: np.ndarray,
+        *,
+        parent_levels: Sequence[np.ndarray] | None = None,
+    ) -> np.ndarray:
+        """Exact analytical inverse of `transform()` for seen sites and parent-fallback rows."""
         if not self.is_fitted_ or self.target_mean_ is None:
             raise RuntimeError("BuresWassersteinMap must be fitted before inverse_transform().")
         out = np.array(z_harm, dtype=np.float64, copy=True)
+        mapped = np.zeros(len(sites), dtype=bool)
         for s, a_inv in self.site_inv_maps_.items():
             mask = sites == s
             if np.any(mask):
                 out[mask] = self.site_means_[s] + (z_harm[mask] - self.target_mean_) @ a_inv.T
+                mapped[mask] = True
+
+        if parent_levels and self.parent_inv_maps_ and not np.all(mapped):
+            for ell in range(min(len(parent_levels), len(self.parent_inv_maps_)) - 1, -1, -1):
+                p_arr = np.asarray(parent_levels[ell], dtype=str)
+                pinvs = self.parent_inv_maps_[ell]
+                pmeans = self.parent_means_[ell]
+                for g, a_inv in pinvs.items():
+                    mask = (~mapped) & (p_arr == g)
+                    if np.any(mask):
+                        out[mask] = pmeans[g] + (z_harm[mask] - self.target_mean_) @ a_inv.T
+                        mapped[mask] = True
+                if np.all(mapped):
+                    break
         return out
 
     def to_state(self) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
-        """Serialize fitted BW-OT map into JSON metadata + float64 arrays."""
+        """Serialize fitted BW-OT map (including optional hierarchical parent levels) into JSON + arrays."""
         if (
             not self.is_fitted_
             or self.target_mean_ is None
@@ -407,6 +699,9 @@ class BuresWassersteinMap:
             "site_names": site_names,
             "site_counts": {s: self.site_counts_[s] for s in site_names},
             "site_blend_alphas": {s: self.site_blend_alphas_[s] for s in site_names},
+            "n_parent_levels": len(self.parent_maps_),
+            "parent_gammas": [float(g) for g in self.parent_gammas_],
+            "parent_names": [sorted(pm.keys()) for pm in self.parent_maps_],
         }
         arrays: dict[str, np.ndarray] = {
             "bw_target_mean": self.target_mean_,
@@ -417,6 +712,15 @@ class BuresWassersteinMap:
             "bw_site_maps": np.stack([self.site_maps_[s] for s in site_names], axis=0),
             "bw_site_inv_maps": np.stack([self.site_inv_maps_[s] for s in site_names], axis=0),
         }
+        for ell in range(len(self.parent_maps_)):
+            pnames = meta["parent_names"][ell]
+            if pnames:
+                arrays[f"bw_p{ell}_means"] = np.stack([self.parent_means_[ell][g] for g in pnames], axis=0)
+                arrays[f"bw_p{ell}_covs"] = np.stack([self.parent_covs_[ell][g] for g in pnames], axis=0)
+                arrays[f"bw_p{ell}_maps"] = np.stack([self.parent_maps_[ell][g] for g in pnames], axis=0)
+                arrays[f"bw_p{ell}_inv_maps"] = np.stack(
+                    [self.parent_inv_maps_[ell][g] for g in pnames], axis=0
+                )
         return (meta, arrays)
 
     @classmethod
@@ -448,5 +752,29 @@ class BuresWassersteinMap:
         obj.site_counts_ = {str(k): int(v) for k, v in meta["site_counts"].items()}
         obj.site_blend_alphas_ = {str(k): float(v) for k, v in meta["site_blend_alphas"].items()}
         obj.barycenter_delta_ = float(meta["barycenter_delta"])
+
+        n_pl = int(meta.get("n_parent_levels", 0))
+        obj.parent_gammas_ = [float(g) for g in meta.get("parent_gammas", [])]
+        p_names_all = meta.get("parent_names", [])
+        obj.parent_means_ = []
+        obj.parent_covs_ = []
+        obj.parent_maps_ = []
+        obj.parent_inv_maps_ = []
+        for ell in range(n_pl):
+            pnames = list(p_names_all[ell])
+            if pnames:
+                pm = np.asarray(arrays[f"bw_p{ell}_means"], dtype=np.float64)
+                pc = np.asarray(arrays[f"bw_p{ell}_covs"], dtype=np.float64)
+                pa = np.asarray(arrays[f"bw_p{ell}_maps"], dtype=np.float64)
+                pi = np.asarray(arrays[f"bw_p{ell}_inv_maps"], dtype=np.float64)
+                obj.parent_means_.append({g: pm[i] for i, g in enumerate(pnames)})
+                obj.parent_covs_.append({g: pc[i] for i, g in enumerate(pnames)})
+                obj.parent_maps_.append({g: pa[i] for i, g in enumerate(pnames)})
+                obj.parent_inv_maps_.append({g: pi[i] for i, g in enumerate(pnames)})
+            else:
+                obj.parent_means_.append({})
+                obj.parent_covs_.append({})
+                obj.parent_maps_.append({})
+                obj.parent_inv_maps_.append({})
         obj.is_fitted_ = True
         return obj

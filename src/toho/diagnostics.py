@@ -227,6 +227,8 @@ class HarmonizationAudit:
     warnings: list[str] = field(default_factory=list)
     mean_site_eta2_adjusted_raw: float | None = None
     mean_site_eta2_adjusted_harmonized: float | None = None
+    batch_audits: dict[str, dict[str, Any]] = field(default_factory=dict)
+    nuisance_attenuation: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary of all audit metrics."""
@@ -248,6 +250,8 @@ class HarmonizationAudit:
             "oos_site_rf_auc_raw": self.oos_site_rf_auc_raw,
             "oos_site_rf_auc_harmonized": self.oos_site_rf_auc_harmonized,
             "covar_preservation": self.covar_preservation,
+            "batch_audits": self.batch_audits,
+            "nuisance_attenuation": self.nuisance_attenuation,
             "warnings": self.warnings,
         }
 
@@ -256,27 +260,48 @@ class HarmonizationAudit:
         lines = [
             f"toho Harmonization Audit (N={self.n_samples}, P={self.n_features}, sites={self.n_sites}, "
             f"min_n={self.min_site_n}, median_n={self.median_site_n:.1f})",
-            f"  Mean Site eta^2 : {self.mean_site_eta2_raw:.4f} -> {self.mean_site_eta2_harmonized:.4f}",
         ]
-        if (
-            self.mean_site_eta2_adjusted_raw is not None
-            and self.mean_site_eta2_adjusted_harmonized is not None
-        ):
+        if self.n_sites > 0:
             lines.append(
-                f"  Adj Site eta^2  : {self.mean_site_eta2_adjusted_raw:.4f} -> "
-                f"{self.mean_site_eta2_adjusted_harmonized:.4f}"
+                f"  Mean Site eta^2 : {self.mean_site_eta2_raw:.4f} -> {self.mean_site_eta2_harmonized:.4f}"
             )
-        lines.append(
-            f"  Cov Frobenius   : {self.cov_frob_raw:.4f} -> {self.cov_frob_harmonized:.4f}"
-        )
-        if self.oos_site_lr_auc_raw is not None and self.oos_site_lr_auc_harmonized is not None:
+            if (
+                self.mean_site_eta2_adjusted_raw is not None
+                and self.mean_site_eta2_adjusted_harmonized is not None
+            ):
+                lines.append(
+                    f"  Adj Site eta^2  : {self.mean_site_eta2_adjusted_raw:.4f} -> "
+                    f"{self.mean_site_eta2_adjusted_harmonized:.4f}"
+                )
             lines.append(
-                f"  OOS Site LR AUC : {self.oos_site_lr_auc_raw:.4f} -> {self.oos_site_lr_auc_harmonized:.4f}"
+                f"  Cov Frobenius   : {self.cov_frob_raw:.4f} -> {self.cov_frob_harmonized:.4f}"
             )
-        if self.oos_site_rf_auc_raw is not None and self.oos_site_rf_auc_harmonized is not None:
+            if self.oos_site_lr_auc_raw is not None and self.oos_site_lr_auc_harmonized is not None:
+                lines.append(
+                    f"  OOS Site LR AUC : {self.oos_site_lr_auc_raw:.4f} -> {self.oos_site_lr_auc_harmonized:.4f}"
+                )
+            if self.oos_site_rf_auc_raw is not None and self.oos_site_rf_auc_harmonized is not None:
+                lines.append(
+                    f"  OOS Site RF AUC : {self.oos_site_rf_auc_raw:.4f} -> {self.oos_site_rf_auc_harmonized:.4f}"
+                )
+        for bcol, binfo in self.batch_audits.items():
+            adj_str = ""
+            if binfo.get("eta2_adjusted_raw") is not None and binfo.get("eta2_adjusted_harmonized") is not None:
+                adj_str = (
+                    f", adj_eta2={binfo['eta2_adjusted_raw']:.4f}->{binfo['eta2_adjusted_harmonized']:.4f}"
+                )
             lines.append(
-                f"  OOS Site RF AUC : {self.oos_site_rf_auc_raw:.4f} -> {self.oos_site_rf_auc_harmonized:.4f}"
+                f"  Batch {bcol} (k={binfo['n_levels']}) : "
+                f"eta2={binfo['eta2_raw']:.4f}->{binfo['eta2_harmonized']:.4f}"
+                f"{adj_str}, covFrob={binfo['cov_frob_raw']:.4f}->{binfo['cov_frob_harmonized']:.4f}"
             )
+        for col, info in self.nuisance_attenuation.items():
+            raw_v = info.get("raw")
+            harm_v = info.get("harmonized")
+            if raw_v is not None and harm_v is not None:
+                lines.append(
+                    f"  Nuisance {col} ({info['metric']}) : {raw_v:.4f} -> {harm_v:.4f}"
+                )
         for col, info in self.covar_preservation.items():
             raw_v = info.get("raw")
             harm_v = info.get("harmonized")
@@ -291,63 +316,65 @@ class HarmonizationAudit:
         return "\n".join(lines)
 
 
+def _audit_single_batch_level(
+    x_raw: np.ndarray,
+    x_harm: np.ndarray,
+    sites: np.ndarray,
+    c_mat: np.ndarray | None,
+    complete_mask: np.ndarray | None,
+) -> dict[str, Any]:
+    uniq_sites, counts_arr = np.unique(sites, return_counts=True)
+    eta2_raw = _mean_site_eta2(x_raw, sites)
+    eta2_harm = _mean_site_eta2(x_harm, sites)
+    cov_raw = _mean_pairwise_cov_frob(x_raw, sites)
+    cov_harm = _mean_pairwise_cov_frob(x_harm, sites)
+
+    eta2_adj_raw: float | None = None
+    eta2_adj_harm: float | None = None
+    if c_mat is not None and c_mat.shape[1] > 0 and complete_mask is not None:
+        r_raw, _ = fit_covariate_effects(x_raw[complete_mask], sites[complete_mask], c_mat)
+        r_harm, _ = fit_covariate_effects(x_harm[complete_mask], sites[complete_mask], c_mat)
+        eta2_adj_raw = _mean_site_eta2(r_raw, sites[complete_mask])
+        eta2_adj_harm = _mean_site_eta2(r_harm, sites[complete_mask])
+
+    return {
+        "n_levels": int(len(uniq_sites)),
+        "min_n": int(np.min(counts_arr)) if len(counts_arr) > 0 else 0,
+        "median_n": float(np.median(counts_arr)) if len(counts_arr) > 0 else 0.0,
+        "counts": {str(s): int(c) for s, c in zip(uniq_sites, counts_arr, strict=True)},
+        "eta2_raw": eta2_raw,
+        "eta2_harmonized": eta2_harm,
+        "eta2_adjusted_raw": eta2_adj_raw,
+        "eta2_adjusted_harmonized": eta2_adj_harm,
+        "cov_frob_raw": cov_raw,
+        "cov_frob_harmonized": cov_harm,
+    }
+
+
 def audit_harmonization(
     raw_df: pd.DataFrame,
     harmonized_df: pd.DataFrame,
     feature_cols: Sequence[str],
-    site_col: str = "site_id",
+    site_col: str | Sequence[str] | None = "site_id",
     covar_cols: Sequence[str] | None = None,
     *,
     spline_cols: Sequence[str] | None = None,
+    nuisance_cols: Sequence[str] | None = None,
     n_splits: int = 5,
     random_state: int = 42,
     run_classifiers: bool = True,
     extra_warnings: Sequence[str] | None = None,
 ) -> HarmonizationAudit:
-    """Audit site-effect removal, covariance alignment, and biological covariate preservation.
+    """Audit site-effect removal, covariance alignment, nuisance attenuation, and biological preservation.
 
-    Computes unadjusted mean site `eta^2`, covariate-adjusted residual site `eta^2` (via joint
-    `[Site | C]` biological residualization when covariates are supplied), pooled within-site
-    pairwise covariance Frobenius distance, optional stratified K-fold OOS LogisticRegression
-    and RandomForest macro-OVR site AUC, and OOS biological preservation metrics for each
-    covariate in `covar_cols`.
-
-    Parameters
-    ----------
-    raw_df : DataFrame
-        Un-harmonized input table containing `feature_cols`, `site_col`, and optional covariates.
-    harmonized_df : DataFrame
-        Harmonized table aligned row-for-row with `raw_df`.
-    feature_cols : Sequence[str]
-        Feature columns to evaluate.
-    site_col : str, default="site_id"
-        Column identifying site / batch membership in `raw_df`.
-    covar_cols : Sequence[str], optional
-        Biological covariates audited for OOS preservation and used for adjusted site `eta^2`.
-    spline_cols : Sequence[str], optional
-        Numeric covariates expanded with cubic B-splines when computing adjusted site `eta^2`.
-    n_splits : int, default=5
-        Number of stratified CV folds for OOS classifiers and biological scoring.
-    random_state : int, default=42
-        Random seed for deterministic fold splits and classifiers.
-    run_classifiers : bool, default=True
-        If False, skips OOS LR/RF site classifiers for faster auditing.
-    extra_warnings : Sequence[str], optional
-        Additional warning strings (e.g., `TohoHarmonizer.fit_warnings_`) appended to the report.
-
-    Returns
-    -------
-    HarmonizationAudit
-        Structured diagnostic report with `.summary()` and `.to_dict()`.
+    Supports single-site (`str`), sequential multi-batch (`Sequence[str]`, populating per-level
+    `batch_audits`), and site-ID-free continuous nuisance (`site_col=None`, `nuisance_cols=[...]`)
+    tables.
     """
     if len(raw_df) != len(harmonized_df):
         raise ValueError(
             f"raw_df ({len(raw_df)} rows) and harmonized_df ({len(harmonized_df)} rows) must have the same length."
         )
-    if site_col not in raw_df.columns:
-        raise ValueError(f"site_col={site_col!r} not found in raw_df.")
-    if bool(raw_df[site_col].isna().any()):
-        raise ValueError(f"site_col={site_col!r} in raw_df contains missing (NaN/None) values.")
 
     fcols = list(feature_cols)
     x_raw = raw_df[fcols].to_numpy(dtype=np.float64)
@@ -356,24 +383,28 @@ def audit_harmonization(
         raise ValueError("raw_df feature columns contain NaN or Inf values.")
     if not np.all(np.isfinite(x_harm)):
         raise ValueError("harmonized_df feature columns contain NaN or Inf values.")
-    sites = raw_df[site_col].astype(str).to_numpy()
 
-    uniq_sites, counts_arr = np.unique(sites, return_counts=True)
-    site_counts = {str(s): int(c) for s, c in zip(uniq_sites, counts_arr, strict=True)}
-    min_site_n = int(np.min(counts_arr)) if len(counts_arr) > 0 else 0
-    median_site_n = float(np.median(counts_arr)) if len(counts_arr) > 0 else 0.0
+    # Resolve site_col into ordered batch column list
+    batch_cols: list[str]
+    if site_col is None:
+        batch_cols = []
+    elif isinstance(site_col, str):
+        batch_cols = [site_col]
+    else:
+        batch_cols = list(dict.fromkeys(str(c) for c in site_col))
 
-    eta2_raw = _mean_site_eta2(x_raw, sites)
-    eta2_harm = _mean_site_eta2(x_harm, sites)
-    cov_raw = _mean_pairwise_cov_frob(x_raw, sites)
-    cov_harm = _mean_pairwise_cov_frob(x_harm, sites)
+    for bcol in batch_cols:
+        if bcol not in raw_df.columns:
+            raise ValueError(f"site_col={bcol!r} not found in raw_df.")
+        if bool(raw_df[bcol].isna().any()):
+            raise ValueError(f"site_col={bcol!r} in raw_df contains missing (NaN/None) values.")
 
-    # Covariate-adjusted (residual) site eta^2 via joint [Site | C] biological residualization
-    eta2_adj_raw: float | None = None
-    eta2_adj_harm: float | None = None
+    # Encode biological covariates once for adjusted eta^2
     present_covs = [c for c in (covar_cols or []) if c in raw_df.columns]
     present_splines = [c for c in (spline_cols or []) if c in raw_df.columns]
     adj_cols = list(dict.fromkeys(present_covs + present_splines))
+    c_mat: np.ndarray | None = None
+    complete_mask: np.ndarray | None = None
     if adj_cols:
         complete_mask = raw_df[adj_cols].notna().all(axis=1).to_numpy()
         if int(np.sum(complete_mask)) >= 3:
@@ -382,19 +413,73 @@ def audit_harmonization(
                 covar_cols=present_covs,
                 spline_cols=present_splines,
             ).fit_transform(sub_df)
-            if c_mat is not None and c_mat.shape[1] > 0:
-                r_raw, _ = fit_covariate_effects(x_raw[complete_mask], sites[complete_mask], c_mat)
-                r_harm, _ = fit_covariate_effects(x_harm[complete_mask], sites[complete_mask], c_mat)
-                eta2_adj_raw = _mean_site_eta2(r_raw, sites[complete_mask])
-                eta2_adj_harm = _mean_site_eta2(r_harm, sites[complete_mask])
 
-    lr_raw: float | None = None
-    lr_harm: float | None = None
-    rf_raw: float | None = None
-    rf_harm: float | None = None
-    if run_classifiers:
-        lr_raw, rf_raw = _oos_site_auc(x_raw, sites, n_splits=n_splits, random_state=random_state)
-        lr_harm, rf_harm = _oos_site_auc(x_harm, sites, n_splits=n_splits, random_state=random_state)
+    batch_audits: dict[str, dict[str, Any]] = {}
+    audit_warnings = list(extra_warnings or [])
+
+    if not batch_cols:
+        n_sites = 0
+        min_site_n = 0
+        median_site_n = 0.0
+        site_counts: dict[str, int] = {}
+        eta2_raw = 0.0
+        eta2_harm = 0.0
+        eta2_adj_raw: float | None = None
+        eta2_adj_harm: float | None = None
+        cov_raw = 0.0
+        cov_harm = 0.0
+        lr_raw: float | None = None
+        lr_harm: float | None = None
+        rf_raw: float | None = None
+        rf_harm: float | None = None
+    else:
+        per_col_info: dict[str, dict[str, Any]] = {}
+        for bcol in batch_cols:
+            s_arr = raw_df[bcol].astype(str).to_numpy()
+            per_col_info[bcol] = _audit_single_batch_level(
+                x_raw, x_harm, s_arr, c_mat, complete_mask
+            )
+        if len(batch_cols) > 1:
+            batch_audits = {
+                bcol: {k: v for k, v in info.items() if k != "counts"}
+                for bcol, info in per_col_info.items()
+            }
+            # Pick finest-grained batch level (most unique levels) as primary summary column
+            primary_col = max(batch_cols, key=lambda c: int(per_col_info[c]["n_levels"]))
+        else:
+            primary_col = batch_cols[0]
+
+        pinfo = per_col_info[primary_col]
+        sites = raw_df[primary_col].astype(str).to_numpy()
+        n_sites = int(pinfo["n_levels"])
+        min_site_n = int(pinfo["min_n"])
+        median_site_n = float(pinfo["median_n"])
+        site_counts = dict(pinfo["counts"])
+        eta2_raw = float(pinfo["eta2_raw"])
+        eta2_harm = float(pinfo["eta2_harmonized"])
+        eta2_adj_raw = pinfo["eta2_adjusted_raw"]
+        eta2_adj_harm = pinfo["eta2_adjusted_harmonized"]
+        cov_raw = float(pinfo["cov_frob_raw"])
+        cov_harm = float(pinfo["cov_frob_harmonized"])
+
+        lr_raw = None
+        lr_harm = None
+        rf_raw = None
+        rf_harm = None
+        if run_classifiers:
+            lr_raw, rf_raw = _oos_site_auc(x_raw, sites, n_splits=n_splits, random_state=random_state)
+            lr_harm, rf_harm = _oos_site_auc(x_harm, sites, n_splits=n_splits, random_state=random_state)
+
+        if min_site_n < 25:
+            audit_warnings.append(
+                f"Small-N site detected (min_site_n={min_site_n} < 25): pure double-shrinkage BW-OT "
+                "(quantile_pre=False or 'auto') is recommended over unshrunk quantile pre-alignment."
+            )
+        if min_site_n < 5:
+            audit_warnings.append(
+                f"Ultra-small site detected (min_site_n={min_site_n} < 5): site covariance falls back "
+                "completely to pooled global Ledoit-Wolf covariance (location-only alignment)."
+            )
 
     covar_pres: dict[str, dict[str, Any]] = {}
     for col in covar_cols or []:
@@ -409,22 +494,23 @@ def audit_harmonization(
         if metric_r != "skipped":
             covar_pres[col] = {"metric": metric_r, "raw": score_r, "harmonized": score_h}
 
-    audit_warnings = list(extra_warnings or [])
-    if min_site_n < 25:
-        audit_warnings.append(
-            f"Small-N site detected (min_site_n={min_site_n} < 25): pure double-shrinkage BW-OT "
-            "(quantile_pre=False or 'auto') is recommended over unshrunk quantile pre-alignment."
+    nuis_atten: dict[str, dict[str, Any]] = {}
+    for col in nuisance_cols or []:
+        if col not in raw_df.columns:
+            continue
+        metric_r, score_r = _oos_covariate_score(
+            x_raw, raw_df[col], n_splits=n_splits, random_state=random_state
         )
-    if min_site_n < 5:
-        audit_warnings.append(
-            f"Ultra-small site detected (min_site_n={min_site_n} < 5): site covariance falls back "
-            "completely to pooled global Ledoit-Wolf covariance (location-only alignment)."
+        _, score_h = _oos_covariate_score(
+            x_harm, raw_df[col], n_splits=n_splits, random_state=random_state
         )
+        if metric_r != "skipped":
+            nuis_atten[col] = {"metric": metric_r, "raw": score_r, "harmonized": score_h}
 
     return HarmonizationAudit(
         n_samples=int(x_raw.shape[0]),
         n_features=int(x_raw.shape[1]),
-        n_sites=int(len(uniq_sites)),
+        n_sites=n_sites,
         min_site_n=min_site_n,
         median_site_n=median_site_n,
         site_counts=site_counts,
@@ -440,4 +526,6 @@ def audit_harmonization(
         warnings=audit_warnings,
         mean_site_eta2_adjusted_raw=eta2_adj_raw,
         mean_site_eta2_adjusted_harmonized=eta2_adj_harm,
+        batch_audits=batch_audits,
+        nuisance_attenuation=nuis_atten,
     )

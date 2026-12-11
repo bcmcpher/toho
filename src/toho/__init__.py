@@ -33,7 +33,9 @@ from toho.covariates import (
 )
 from toho.diagnostics import HarmonizationAudit, audit_harmonization
 from toho.estimator import (
+    BatchOrderMode,
     BWOTHarmonizer,
+    MultibatchStrategy,
     TohoHarmonizer,
     TohoRegimeWarning,
     harmonize_table,
@@ -57,6 +59,7 @@ from toho.federated import (
     fit_federated,
 )
 from toho.longitudinal import LMESolverMode, LongitudinalLMEEffects
+from toho.nuisance import ContinuousNuisanceModel, NuisanceAlphaMode
 from toho.plotting import (
     plot_covariance_and_maps,
     plot_covariate_trajectory,
@@ -77,6 +80,7 @@ from toho.simulation import (
 )
 from toho.transport import (
     BuresWassersteinMap,
+    compute_batch_cov_relevance,
     compute_bures_wasserstein_barycenter,
     monge_brenier_map,
     sym_psd_inv,
@@ -87,12 +91,16 @@ __version__ = "0.1.0"
 
 __all__ = [
     "BWOTHarmonizer",
+    "BatchOrderMode",
     "BuresWassersteinMap",
+    "ContinuousNuisanceModel",
     "CovariateDesignEncoder",
     "FederatedFitReport",
     "HarmonizationAudit",
     "LMESolverMode",
     "LongitudinalLMEEffects",
+    "MultibatchStrategy",
+    "NuisanceAlphaMode",
     "QuantileBarycenterMap",
     "Round1Aggregate",
     "SIMULATION_PRESETS",
@@ -110,6 +118,7 @@ __all__ = [
     "aggregate_round2_stats",
     "audit_harmonization",
     "build_shared_covariate_template",
+    "compute_batch_cov_relevance",
     "compute_bures_wasserstein_barycenter",
     "compute_site_quantile_stats",
     "compute_site_round1_stats",

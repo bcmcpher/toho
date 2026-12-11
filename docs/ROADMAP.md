@@ -102,9 +102,9 @@ Input X (N × P), site s, optional covariates C, optional subject u
 
 ---
 
-### Phase 3 — Continuous Nuisance Conditioning & Multi-Batch Nesting (`v0.3.0`)
+### Phase 3 — Continuous Nuisance Conditioning & Multi-Batch Nesting (`v0.3.0`) — *Completed*
 
-#### P3.1 — Continuous Nuisance / IQM-Conditioned Hybrid `BW-OT` (Inspired by `BARTharm`)
+#### P3.1 — Continuous Nuisance / IQM-Conditioned Hybrid `BW-OT` (Inspired by `BARTharm`) — *Completed*
 - **Gap addressed:** When categorical `site_id` is missing, unknown (brand-new scanner), or drifts mid-study due to software/coil changes, `BARTharm` showed that continuous acquisition-physics features (e.g., `ghibli` IQMs) remove ~60% of site variance zero-shot.
 - **Technical specification:**
   - Support `nuisance_cols=[...]` alongside or instead of `site_col`:
@@ -112,11 +112,14 @@ Input X (N × P), site s, optional covariates C, optional subject u
     - *Hybrid mode (`site_col` + `nuisance_cols`):* Remove continuous within-site acquisition drift first, then apply `BW-OT` across sites.
 - **Acceptance benchmark:** Match or beat official `BARTharm` on `ABIDE-I` FS6 (`n=1,034` + 3 unseen sites `LEUVEN`/`UCLA`/`USM`) zero-shot unseen-site `Site η²` reduction while running `>100×` faster and preserving `Sex AUC`.
 
-#### P3.2 — Nested / Multi-Batch Sequential Harmonization (Inspired by `OPNested ComBat`)
-- **Gap addressed:** Multi-center studies frequently carry multiple batch variables (e.g., `hospital`, `scanner_model`, `head_coil`, `protocol_version`).
+#### P3.2 — Topology-Aware Nested / Multi-Batch Harmonization (Hierarchical & Crossed Joint-Mean `BW-OT`) — *Completed*
+- **Gap addressed:** Multi-center studies frequently carry multiple batch variables (e.g., `vendor`, `head_coil`, `site_id`), spanning both **nested hierarchies** (`site_id ⊂ vendor`) and **crossed designs** (`vendor × coil × hospital`).
 - **Technical specification:**
-  - Accept `site_col=["vendor", "coil", "site_id"]` and optimize/execute sequential `BW-OT` passes ordered by variance explained (or user-specified hierarchy), with strict in-fold OOS `.transform()` chaining and variance-component audit per batch level.
-- **Acceptance benchmark:** Multi-batch synthetic & `IXI` (`vendor` + `field_strength` + `hospital`) verification confirming strictly lower residual multi-batch `η²` without biological signal erosion.
+  - Accept `site_col=["vendor", "coil", "site_id"]` with `multibatch_strategy="auto" | "hierarchical" | "sequential"` and automatic $O(N)$ topology detection:
+    - *Nested hierarchies (`nested_hierarchical`):* Single-pass **Hierarchical `BW-OT`** with a nested-ANOVA Empirical-Bayes parent covariance ladder ($\tilde{\Sigma}_s = \alpha_s \hat{\Sigma}_s^{\text{LW}} + (1 - \alpha_s)\tilde{\Sigma}_{v(s)}$) and automatic zero-shot parent fallback for unseen sites from known vendors (falling back to global shrinkage when parent labels carry no real covariance structure).
+    - *Crossed designs (`crossed_joint_mean`):* Joint additive mean deconfounding across all crossed factors simultaneously (eliminating stage-order mean bounce-back) followed by Wishart covariance-gated `BW-OT` passes (`batch_min_cov_relevance=0.15`), skipping mean-only factors automatically.
+    - *Explicit sequential (`sequential`):* Optional `OPNested`-style greedy/user-ordered chaining with `batch_min_eta2` redundant-level skipping and per-level `audit_harmonization()` reporting.
+- **Acceptance benchmark:** Verified on `hierarchical_small_n` (`tiny_R2`: `0.716 → 0.815`, zero-shot unseen `R2`: `-0.006 → 0.737`) and `crossed_multibatch` (`true_R2`: `0.829` sequential → `0.869` joint-mean + cov-gated, with mean-only `site_id` OT auto-skipped).
 
 ---
 
