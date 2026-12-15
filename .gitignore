@@ -28,3 +28,15 @@ scratch/
 benchmark_output/
 *.toho
 *.joblib
+
+# Binary docs, slides, and generated figures
+*.docx
+*.pptx
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.gif
+.~lock.*#
+docs/slides/figs/
+docs/slides/rendered/
