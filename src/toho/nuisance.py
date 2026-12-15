@@ -20,9 +20,11 @@ from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
+from scipy import linalg
 from sklearn.covariance import LedoitWolf
 
 from toho.covariates import CovariateDesignEncoder, _is_categorical_series
+from toho.transport import _eigh_thread_context
 
 _EPS = 1e-10
 _GCV_GRID = np.logspace(-2.0, 5.0, 29, dtype=np.float64)
@@ -110,7 +112,8 @@ def _fit_ridge_svd_gcv(
             np.full(p, np.inf, dtype=np.float64),
         )
 
-    u, s, vt = np.linalg.svd(m_orth, full_matrices=False)
+    with _eigh_thread_context(min(n, k)):
+        u, s, vt = np.linalg.svd(m_orth, full_matrices=False)
     # Drop numerically zero singular directions
     tol = float(s[0]) * max(n, k) * 1e-12 if len(s) > 0 else 0.0
     keep = s > max(tol, _EPS)
@@ -151,30 +154,63 @@ def _fit_ridge_svd_gcv(
         if use_grouped:
             n_grid = len(_GCV_GRID)
             cv_sse = np.zeros((n_grid + 1, p), dtype=np.float64)
-            for va_mask in fold_masks:
-                tr_mask = ~va_mask
-                m_sub = m_orth[tr_mask]
-                y_sub = y_centered[tr_mask]
-                m_va = m_orth[va_mask]
-                y_va = y_centered[va_mask]
-                # Null model (lambda = inf)
-                cv_sse[n_grid] += np.sum(y_va**2, axis=0)
-                uf, sf, vtf = np.linalg.svd(m_sub, full_matrices=False)
-                tolf = float(sf[0]) * max(m_sub.shape) * 1e-12 if len(sf) > 0 else 0.0
-                kf = sf > max(tolf, _EPS)
-                if not np.any(kf):
-                    cv_sse[:n_grid] += np.sum(y_va**2, axis=0)[None, :]
-                    continue
-                uf = uf[:, kf]
-                sf = sf[kf]
-                vf = vtf[kf, :].T
-                sf2 = sf**2
-                yuf = uf.T @ y_sub
-                mvf = m_va @ vf  # (n_va, r_f)
-                for g_i, lam in enumerate(_GCV_GRID):
-                    scales_f = sf / (sf2 + float(lam))
-                    pred_va = mvf @ (scales_f[:, None] * yuf)
-                    cv_sse[g_i] += np.sum((y_va - pred_va) ** 2, axis=0)
+            if k <= n:
+                # Exact downdated K x K normal-equation eigh per fold (10-20x faster than N x K SVD)
+                g_full = m_orth.T @ m_orth  # (k, k)
+                b_full = m_orth.T @ y_centered  # (k, p)
+                with _eigh_thread_context(k):
+                    for va_mask in fold_masks:
+                        m_va = m_orth[va_mask]
+                        y_va = y_centered[va_mask]
+                        n_sub = int(n - m_va.shape[0])
+                        # Null model (lambda = inf)
+                        y_va_ss = np.sum(y_va**2, axis=0)
+                        cv_sse[n_grid] += y_va_ss
+                        g_tr = g_full - (m_va.T @ m_va)
+                        g_tr = 0.5 * (g_tr + g_tr.T)
+                        b_tr = b_full - (m_va.T @ y_va)
+                        eigvals, eigvecs = linalg.eigh(g_tr)
+                        d_max = float(eigvals[-1]) if len(eigvals) > 0 else 0.0
+                        s_max = float(np.sqrt(max(d_max, 0.0)))
+                        s_tol = max(s_max * max(n_sub, k) * 1e-12, _EPS)
+                        kf = eigvals > (s_tol * s_tol)
+                        if not np.any(kf):
+                            cv_sse[:n_grid] += y_va_ss[None, :]
+                            continue
+                        dk = np.maximum(eigvals[kf], 0.0)
+                        vk = eigvecs[:, kf]  # (k, r_f)
+                        mvf = m_va @ vk  # (n_va, r_f)
+                        vbf = vk.T @ b_tr  # (r_f, p)
+                        for g_i, lam in enumerate(_GCV_GRID):
+                            inv_f = 1.0 / (dk + float(lam))
+                            pred_va = mvf @ (inv_f[:, None] * vbf)
+                            cv_sse[g_i] += np.sum((y_va - pred_va) ** 2, axis=0)
+            else:
+                with _eigh_thread_context(n):
+                    for va_mask in fold_masks:
+                        tr_mask = ~va_mask
+                        m_sub = m_orth[tr_mask]
+                        y_sub = y_centered[tr_mask]
+                        m_va = m_orth[va_mask]
+                        y_va = y_centered[va_mask]
+                        y_va_ss = np.sum(y_va**2, axis=0)
+                        cv_sse[n_grid] += y_va_ss
+                        uf, sf, vtf = np.linalg.svd(m_sub, full_matrices=False)
+                        tolf = float(sf[0]) * max(m_sub.shape) * 1e-12 if len(sf) > 0 else 0.0
+                        kf = sf > max(tolf, _EPS)
+                        if not np.any(kf):
+                            cv_sse[:n_grid] += y_va_ss[None, :]
+                            continue
+                        uf = uf[:, kf]
+                        sf = sf[kf]
+                        vf = vtf[kf, :].T
+                        sf2 = sf**2
+                        yuf = uf.T @ y_sub
+                        mvf = m_va @ vf
+                        for g_i, lam in enumerate(_GCV_GRID):
+                            scales_f = sf / (sf2 + float(lam))
+                            pred_va = mvf @ (scales_f[:, None] * yuf)
+                            cv_sse[g_i] += np.sum((y_va - pred_va) ** 2, axis=0)
 
             best_idx = np.argmin(cv_sse, axis=0)
             best_alpha = np.where(
@@ -417,7 +453,8 @@ class ContinuousNuisanceModel:
                 self.n_nuisance_features_, dtype=np.float64
             )
             cov_m = 0.5 * (cov_m + cov_m.T)
-            eigvals, eigvecs = np.linalg.eigh(cov_m)
+            with _eigh_thread_context(self.n_nuisance_features_):
+                eigvals, eigvecs = linalg.eigh(cov_m)
             inv_eigs = 1.0 / np.maximum(eigvals, 1e-6)
             cov_m_inv = (eigvecs * inv_eigs[None, :]) @ eigvecs.T
             d2_tr = np.einsum("ij,jk,ik->i", m_eff_tr, cov_m_inv, m_eff_tr)

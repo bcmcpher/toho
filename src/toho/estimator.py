@@ -434,6 +434,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         nuisance_ridge_alpha: NuisanceAlphaMode = "gcv",
         orthogonalize_nuisance: bool = True,
         nuisance_clip_quantiles: tuple[float, float] | None = (0.005, 0.995),
+        nuisance_cv_groups: str | None = None,
         batch_order: BatchOrderMode = "auto",
         batch_min_eta2: float = 0.005,
         multibatch_strategy: MultibatchStrategy = "auto",
@@ -468,6 +469,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.nuisance_ridge_alpha = nuisance_ridge_alpha
         self.orthogonalize_nuisance = orthogonalize_nuisance
         self.nuisance_clip_quantiles = nuisance_clip_quantiles
+        self.nuisance_cv_groups = nuisance_cv_groups
         self.batch_order = batch_order
         self.batch_min_eta2 = batch_min_eta2
         self.multibatch_strategy = multibatch_strategy
@@ -548,6 +550,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                         excluded.update(self.nuisance_cols)
                     if self.nuisance_spline_cols is not None:
                         excluded.update(self.nuisance_spline_cols)
+                    if self.nuisance_cv_groups is not None:
+                        excluded.add(self.nuisance_cv_groups)
                     if self.subject_col is not None:
                         excluded.add(self.subject_col)
                     if self.random_slope_col is not None:
@@ -705,6 +709,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         parent_levels: Sequence[np.ndarray] | None = None,
         parent_cols: list[str] | None = None,
         leaf_col: str | None = None,
+        nuis_groups_tr: np.ndarray | None = None,
     ) -> TohoHarmonizer:
         """Fit the unified single-pass Stage 1–4 pipeline (flat or Hierarchical BW-OT)."""
         self.has_site_ = True
@@ -833,7 +838,12 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 ridge_alpha=self.nuisance_ridge_alpha,
                 orthogonalize_bio=self.orthogonalize_nuisance,
                 clip_quantiles=self.nuisance_clip_quantiles,
-            ).fit(resid_tr, nuis_input, c_tr, groups=sites_tr)
+            ).fit(
+                resid_tr,
+                nuis_input,
+                c_tr,
+                groups=nuis_groups_tr if nuis_groups_tr is not None else sites_tr,
+            )
             if nuis_mod.n_nuisance_features_ > 0:
                 self.nuisance_model_ = nuis_mod
                 self.nuisance_active_ = True
@@ -950,6 +960,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         nuis_input: pd.DataFrame | np.ndarray | None,
         subjs_tr: np.ndarray | None,
         slopes_tr: np.ndarray | None,
+        nuis_groups_tr: np.ndarray | None = None,
     ) -> TohoHarmonizer:
         """Fit topology-aware multi-batch harmonization (`P3.2`: Hierarchical, Crossed Joint-Mean, or Sequential)."""
         if self.batch_order not in ("auto", "given"):
@@ -1042,6 +1053,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 parent_levels=parent_arrays if parent_arrays else None,
                 parent_cols=parent_cols,
                 leaf_col=leaf_col,
+                nuis_groups_tr=nuis_groups_tr,
             )
             # Record post-harmonization variance across all hierarchy levels
             x_harm_tr = self._transform_single_site_array(
@@ -1183,6 +1195,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     sites=stage_sites_in,
                     covars=cov_input,
                     nuisance=nuis_input if apply_nuis_here else None,
+                    nuisance_cv_groups=nuis_groups_tr if apply_nuis_here else None,
                     subjects=subjs_tr,
                     random_slopes=slopes_tr,
                 )
@@ -1265,6 +1278,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     sites=batch_dict[chosen],
                     covars=cov_input,
                     nuisance=nuis_input if apply_nuis_here else None,
+                    nuisance_cv_groups=nuis_groups_tr if apply_nuis_here else None,
                     subjects=subjs_tr,
                     random_slopes=slopes_tr,
                 )
@@ -1315,6 +1329,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 x_cur,
                 covars=cov_input,
                 nuisance=nuis_input,
+                nuisance_cv_groups=nuis_groups_tr,
                 subjects=subjs_tr,
                 random_slopes=slopes_tr,
             )
@@ -1374,6 +1389,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         sites: Sequence[Any] | np.ndarray | Mapping[str, Sequence[Any] | np.ndarray] | None = None,
         covars: pd.DataFrame | np.ndarray | None = None,
         nuisance: pd.DataFrame | np.ndarray | None = None,
+        nuisance_cv_groups: Sequence[Any] | np.ndarray | None = None,
         subjects: Sequence[Any] | np.ndarray | None = None,
         random_slopes: Sequence[Any] | np.ndarray | None = None,
     ) -> TohoHarmonizer:
@@ -1431,6 +1447,22 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 "random_slope_col / random_slopes requires subject_col (or subjects=...) for longitudinal mode."
             )
 
+        nuis_groups_tr: np.ndarray | None = None
+        if nuisance_cv_groups is not None:
+            nuis_groups_tr = _coerce_id_array(nuisance_cv_groups, "nuisance_cv_groups")
+            if len(nuis_groups_tr) != x_tr.shape[0]:
+                raise ValueError(
+                    f"Length of nuisance_cv_groups ({len(nuis_groups_tr)}) does not match X rows ({x_tr.shape[0]})."
+                )
+        elif self.nuisance_cv_groups is not None and isinstance(X, pd.DataFrame):
+            if self.nuisance_cv_groups not in X.columns:
+                raise ValueError(
+                    f"nuisance_cv_groups={self.nuisance_cv_groups!r} not found in DataFrame."
+                )
+            nuis_groups_tr = _coerce_id_array(
+                X[self.nuisance_cv_groups], f"nuisance_cv_groups={self.nuisance_cv_groups!r}"
+            )
+
         self.feature_cols_: list[str] = (
             fcols if fcols is not None else [f"x{j}" for j in range(x_tr.shape[1])]
         )
@@ -1448,7 +1480,13 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         # P3.2 Multi-batch mode
         if batch_dict is not None:
             return self._fit_multibatch(
-                x_work, batch_dict, cov_input, nuis_input, subjs_tr, slopes_tr
+                x_work,
+                batch_dict,
+                cov_input,
+                nuis_input,
+                subjs_tr,
+                slopes_tr,
+                nuis_groups_tr=nuis_groups_tr,
             )
 
         # Single-site or site-ID-free mode
@@ -1553,7 +1591,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 ridge_alpha=self.nuisance_ridge_alpha,
                 orthogonalize_bio=self.orthogonalize_nuisance,
                 clip_quantiles=self.nuisance_clip_quantiles,
-            ).fit(resid_tr, nuis_input, c_tr)
+            ).fit(resid_tr, nuis_input, c_tr, groups=nuis_groups_tr)
             if nuis_only.n_nuisance_features_ == 0:
                 raise ValueError(
                     "Site-ID-free mode (site_col=None) encoded 0 nuisance features; check nuisance_cols / nuisance."
@@ -1581,6 +1619,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             parent_levels=None,
             parent_cols=None,
             leaf_col=single_site_col,
+            nuis_groups_tr=nuis_groups_tr,
         )
 
     def __sklearn_is_fitted__(self) -> bool:
@@ -2228,6 +2267,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 if self.nuisance_clip_quantiles is not None
                 else None
             ),
+            "nuisance_cv_groups": self.nuisance_cv_groups,
             "batch_order": self.batch_order,
             "batch_min_eta2": self.batch_min_eta2,
             "multibatch_strategy": self.multibatch_strategy,
@@ -2408,6 +2448,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             nuisance_ridge_alpha=nuis_alpha,
             orthogonalize_nuisance=bool(params.get("orthogonalize_nuisance", True)),
             nuisance_clip_quantiles=nuis_clip_q,
+            nuisance_cv_groups=params.get("nuisance_cv_groups"),
             batch_order=params.get("batch_order", "auto"),
             batch_min_eta2=float(params.get("batch_min_eta2", 0.005)),
             multibatch_strategy=params.get("multibatch_strategy", "auto"),
@@ -2750,6 +2791,7 @@ def harmonize_table(
     nuisance_spline_cols: Sequence[str] | None = None,
     nuisance_ridge_alpha: NuisanceAlphaMode = "gcv",
     orthogonalize_nuisance: bool = True,
+    nuisance_cv_groups: str | None = None,
     batch_order: BatchOrderMode = "auto",
     batch_min_eta2: float = 0.005,
     multibatch_strategy: MultibatchStrategy = "auto",
@@ -2782,6 +2824,7 @@ def harmonize_table(
     nuisance_spline_cols: Sequence[str] | None = None,
     nuisance_ridge_alpha: NuisanceAlphaMode = "gcv",
     orthogonalize_nuisance: bool = True,
+    nuisance_cv_groups: str | None = None,
     batch_order: BatchOrderMode = "auto",
     batch_min_eta2: float = 0.005,
     multibatch_strategy: MultibatchStrategy = "auto",
@@ -2813,6 +2856,7 @@ def harmonize_table(
     nuisance_spline_cols: Sequence[str] | None = None,
     nuisance_ridge_alpha: NuisanceAlphaMode = "gcv",
     orthogonalize_nuisance: bool = True,
+    nuisance_cv_groups: str | None = None,
     batch_order: BatchOrderMode = "auto",
     batch_min_eta2: float = 0.005,
     multibatch_strategy: MultibatchStrategy = "auto",
@@ -2847,6 +2891,7 @@ def harmonize_table(
         nuisance_spline_cols=nuisance_spline_cols,
         nuisance_ridge_alpha=nuisance_ridge_alpha,
         orthogonalize_nuisance=orthogonalize_nuisance,
+        nuisance_cv_groups=nuisance_cv_groups,
         batch_order=batch_order,
         batch_min_eta2=batch_min_eta2,
         multibatch_strategy=multibatch_strategy,

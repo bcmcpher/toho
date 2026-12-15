@@ -154,6 +154,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable biological orthogonalization of nuisance features (use joint FWL deconfounding).",
     )
     p_ft.add_argument(
+        "--nuisance-cv-groups",
+        type=str,
+        default=None,
+        help="Optional fit-only grouping column (e.g., site_id) for Leave-One-Group-Out CV of nuisance penalties (not required at transform time).",
+    )
+    p_ft.add_argument(
         "--batch-order",
         type=str,
         choices=["auto", "given"],
@@ -381,6 +387,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             nuisance_spline_cols=nuisance_splines,
             nuisance_ridge_alpha=_parse_nuisance_alpha(args.nuisance_ridge_alpha),
             orthogonalize_nuisance=not bool(args.no_orthogonalize_nuisance),
+            nuisance_cv_groups=args.nuisance_cv_groups,
             batch_order=batch_order,
             batch_min_eta2=float(args.batch_min_eta2),
             multibatch_strategy=mb_strategy,

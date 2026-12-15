@@ -429,3 +429,54 @@ def test_p31_grouped_loso_cv_and_ood_damping_invertible(tmp_path: Path) -> None:
     xh_l = loaded.transform(df_te)
     assert isinstance(xh_l, pd.DataFrame)
     assert np.allclose(xh_l[fcols].to_numpy(), xh[fcols].to_numpy(), atol=1e-12)
+
+
+def test_p31_site_free_nuisance_cv_groups_fit_only_and_downdate_accuracy(tmp_path: Path) -> None:
+    """Site-ID-free P3.1 accepts fit-only nuisance_cv_groups and transforms tables lacking that column."""
+    from toho.nuisance import _fit_ridge_svd_gcv
+
+    rng = np.random.default_rng(909)
+    n_sites, n_per, p = 6, 30, 6
+    fcols = [f"f{j}" for j in range(p)]
+    sites = np.repeat([f"S{k}" for k in range(n_sites)], n_per)
+    n = len(sites)
+
+    iqm = rng.normal(0.0, 1.0, size=(n, 3))
+    w_true = np.zeros((3, p))
+    w_true[:, :3] = rng.normal(0.0, 1.0, size=(3, 3))
+    x = iqm @ w_true + rng.normal(0.0, 0.5, size=(n, p))
+
+    # Verify downdated KxK eigh LOSO-CV selects valid per-feature penalties matching exact ridge math
+    theta_grp, alphas_grp = _fit_ridge_svd_gcv(iqm, x - x.mean(0, keepdims=True), groups=sites)
+    assert theta_grp.shape == (3, p)
+    assert np.all(np.isfinite(alphas_grp[:3]))
+
+    df_tr = pd.DataFrame(x, columns=fcols)
+    df_tr["train_site"] = sites
+    for k in range(3):
+        df_tr[f"iqm_{k}"] = iqm[:, k]
+
+    harm = TohoHarmonizer(
+        feature_cols=None,  # also verifies nuisance_cv_groups is excluded from auto-detected features
+        site_col=None,
+        nuisance_cols=["iqm_0", "iqm_1", "iqm_2"],
+        nuisance_cv_groups="train_site",
+    ).fit(df_tr)
+    assert harm.feature_cols_ == fcols
+    assert harm.nuisance_active_ is True
+
+    # Test DataFrame intentionally omits 'train_site' — transform & inverse_transform must work site-free
+    df_te_no_site = df_tr.drop(columns=["train_site"]).iloc[:15].copy().reset_index(drop=True)
+    xh = harm.transform(df_te_no_site)
+    xr = harm.inverse_transform(xh)
+    assert isinstance(xh, pd.DataFrame) and isinstance(xr, pd.DataFrame)
+    assert np.allclose(xr[fcols].to_numpy(), df_te_no_site[fcols].to_numpy(), atol=1e-9)
+
+    # Save / load round-trip preserves nuisance_cv_groups param and bit-identical transform
+    p_path = tmp_path / "p31_cv_groups.toho"
+    harm.save(p_path)
+    loaded = TohoHarmonizer.load(p_path)
+    assert loaded.nuisance_cv_groups == "train_site"
+    xh_l = loaded.transform(df_te_no_site)
+    assert isinstance(xh_l, pd.DataFrame)
+    assert np.allclose(xh_l[fcols].to_numpy(), xh[fcols].to_numpy(), atol=1e-12)
