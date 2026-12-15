@@ -20,11 +20,15 @@ from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
+from sklearn.covariance import LedoitWolf
 
 from toho.covariates import CovariateDesignEncoder, _is_categorical_series
 
 _EPS = 1e-10
 _GCV_GRID = np.logspace(-2.0, 5.0, 29, dtype=np.float64)
+_GCV_GAMMA = 1.4  # Standard mgcv/Kim-Gu GCV complexity inflation preventing small-N under-smoothing
+_OOD_QUANTILE = 0.95
+_MAX_LOSO_FOLDS = 12
 
 NuisanceAlphaMode = float | Literal["gcv"]
 
@@ -81,11 +85,17 @@ def _fit_ridge_svd_gcv(
     m_orth: np.ndarray,
     y_centered: np.ndarray,
     ridge_alpha: NuisanceAlphaMode = "gcv",
+    groups: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Fit per-feature ridge coefficients `theta` for `y_centered ~ m_orth @ theta`.
 
-    When `ridge_alpha="gcv"`, solves exact closed-form Generalized Cross-Validation across a
-    log-spaced grid plus the null model (`lambda = inf`, `theta = 0`) using a single thin SVD.
+    When `ridge_alpha="gcv"`:
+    - If `groups` is provided with at least 3 distinct groups (e.g., training sites in hybrid
+      mode), performs fast SVD-based Leave-One-Group-Out (or balanced K-group) cross-validation
+      across the regularization grid plus the null model (`lambda = inf`, `theta = 0`) so
+      selected penalties directly optimize cross-site generalization.
+    - Otherwise, solves closed-form Generalized Cross-Validation with complexity inflation
+      (`gamma = 1.4`) plus the null model guardrail using a single thin SVD.
 
     Returns
     -------
@@ -119,29 +129,83 @@ def _fit_ridge_svd_gcv(
     if isinstance(ridge_alpha, str):
         if ridge_alpha != "gcv":
             raise ValueError(f"nuisance_ridge_alpha must be 'gcv' or a float >= 0; got {ridge_alpha!r}.")
-        # Evaluate GCV across grid + null model (lambda = inf)
-        s_tot = np.sum(y_centered**2, axis=0)  # (p,)
-        yu2 = yu**2  # (r, p)
-        s_perp = np.maximum(0.0, s_tot - np.sum(yu2, axis=0))  # (p,)
 
-        n_f = float(n)
-        null_denom = max(1.0 - 1.0 / n_f, 1e-6) ** 2
-        best_gcv = (s_tot / n_f) / null_denom
-        best_alpha = np.full(p, np.inf, dtype=np.float64)
+        use_grouped = False
+        fold_masks: list[np.ndarray] = []
+        if groups is not None and len(groups) == n:
+            g_str = np.asarray(groups, dtype=str)
+            uniq_g = sorted(np.unique(g_str).tolist())
+            if len(uniq_g) >= 3:
+                if len(uniq_g) <= _MAX_LOSO_FOLDS:
+                    fold_masks = [g_str == g for g in uniq_g]
+                else:
+                    # Pack sites round-robin by size into balanced group folds
+                    counts = [(int(np.sum(g_str == g)), g) for g in uniq_g]
+                    counts.sort(reverse=True)
+                    bins: list[list[str]] = [[] for _ in range(_MAX_LOSO_FOLDS)]
+                    for idx_c, (_, g) in enumerate(counts):
+                        bins[idx_c % _MAX_LOSO_FOLDS].append(g)
+                    fold_masks = [np.isin(g_str, b) for b in bins if b]
+                use_grouped = all(int(np.sum(~m)) >= 2 and int(np.sum(m)) >= 1 for m in fold_masks)
 
-        for lam in _GCV_GRID:
-            f_k = s2 / (s2 + lam)  # (r,)
-            df = float(np.sum(f_k)) + 1.0
-            if df >= n_f - 1e-3:
-                continue
-            denom = max(1.0 - df / n_f, 1e-6) ** 2
-            one_minus_f2 = (1.0 - f_k) ** 2  # (r,)
-            rss = s_perp + one_minus_f2 @ yu2  # (p,)
-            gcv = (rss / n_f) / denom
-            improved = gcv < best_gcv
-            if np.any(improved):
-                best_gcv[improved] = gcv[improved]
-                best_alpha[improved] = float(lam)
+        if use_grouped:
+            n_grid = len(_GCV_GRID)
+            cv_sse = np.zeros((n_grid + 1, p), dtype=np.float64)
+            for va_mask in fold_masks:
+                tr_mask = ~va_mask
+                m_sub = m_orth[tr_mask]
+                y_sub = y_centered[tr_mask]
+                m_va = m_orth[va_mask]
+                y_va = y_centered[va_mask]
+                # Null model (lambda = inf)
+                cv_sse[n_grid] += np.sum(y_va**2, axis=0)
+                uf, sf, vtf = np.linalg.svd(m_sub, full_matrices=False)
+                tolf = float(sf[0]) * max(m_sub.shape) * 1e-12 if len(sf) > 0 else 0.0
+                kf = sf > max(tolf, _EPS)
+                if not np.any(kf):
+                    cv_sse[:n_grid] += np.sum(y_va**2, axis=0)[None, :]
+                    continue
+                uf = uf[:, kf]
+                sf = sf[kf]
+                vf = vtf[kf, :].T
+                sf2 = sf**2
+                yuf = uf.T @ y_sub
+                mvf = m_va @ vf  # (n_va, r_f)
+                for g_i, lam in enumerate(_GCV_GRID):
+                    scales_f = sf / (sf2 + float(lam))
+                    pred_va = mvf @ (scales_f[:, None] * yuf)
+                    cv_sse[g_i] += np.sum((y_va - pred_va) ** 2, axis=0)
+
+            best_idx = np.argmin(cv_sse, axis=0)
+            best_alpha = np.where(
+                best_idx < n_grid,
+                _GCV_GRID[np.minimum(best_idx, n_grid - 1)],
+                np.inf,
+            ).astype(np.float64)
+        else:
+            # Evaluate inflated GCV (gamma = 1.4) across grid + null model (lambda = inf)
+            s_tot = np.sum(y_centered**2, axis=0)  # (p,)
+            yu2 = yu**2  # (r, p)
+            s_perp = np.maximum(0.0, s_tot - np.sum(yu2, axis=0))  # (p,)
+
+            n_f = float(n)
+            null_denom = max(1.0 - 1.0 / n_f, 1e-6) ** 2
+            best_gcv = (s_tot / n_f) / null_denom
+            best_alpha = np.full(p, np.inf, dtype=np.float64)
+
+            for lam in _GCV_GRID:
+                f_k = s2 / (s2 + lam)  # (r,)
+                df = _GCV_GAMMA * float(np.sum(f_k)) + 1.0
+                if df >= n_f - 1e-3:
+                    continue
+                denom = max(1.0 - df / n_f, 1e-6) ** 2
+                one_minus_f2 = (1.0 - f_k) ** 2  # (r,)
+                rss = s_perp + one_minus_f2 @ yu2  # (p,)
+                gcv = (rss / n_f) / denom
+                improved = gcv < best_gcv
+                if np.any(improved):
+                    best_gcv[improved] = gcv[improved]
+                    best_alpha[improved] = float(lam)
 
         theta = np.zeros((k, p), dtype=np.float64)
         active = np.isfinite(best_alpha)
@@ -220,6 +284,8 @@ class ContinuousNuisanceModel:
         self.m_mean_: np.ndarray | None = None
         self.theta_: np.ndarray | None = None
         self.alphas_: np.ndarray | None = None
+        self.ood_cov_inv_: np.ndarray | None = None
+        self.ood_d2_thresh_: float | None = None
         self.n_nuisance_features_: int = 0
         self.is_fitted_: bool = False
 
@@ -305,8 +371,10 @@ class ContinuousNuisanceModel:
         resid_tr: np.ndarray,
         nuis_data: pd.DataFrame | np.ndarray | None,
         c_tr: np.ndarray | None = None,
+        *,
+        groups: np.ndarray | None = None,
     ) -> ContinuousNuisanceModel:
-        """Fit nuisance encoder, biological projection, and per-feature SVD-GCV slopes on train."""
+        """Fit nuisance encoder, biological projection, OOD Mahalanobis guard, and SVD-GCV/LOSO slopes."""
         nuis_clipped = self._fit_and_clip(nuis_data)
         self.encoder_ = CovariateDesignEncoder(
             covar_cols=self.nuisance_cols,
@@ -319,6 +387,8 @@ class ContinuousNuisanceModel:
             self.w_orth_ = None
             self.m_mean_ = None
             self.theta_ = None
+            self.ood_cov_inv_ = None
+            self.ood_d2_thresh_ = None
             self.alphas_ = np.full(resid_tr.shape[1], np.inf, dtype=np.float64)
             self.is_fitted_ = True
             return self
@@ -334,9 +404,30 @@ class ContinuousNuisanceModel:
             m_orth,
             y_centered,
             ridge_alpha=self.ridge_alpha,
+            groups=groups,
         )
         self.theta_ = theta
         self.alphas_ = alphas
+
+        # Fit regularized Mahalanobis OOD guard on training effective nuisance design
+        m_eff_tr = m_orth if self.orthogonalize_bio else (m_tr - self.m_mean_[None, :])
+        if m_eff_tr.shape[0] >= 10 and self.clip_quantiles is not None:
+            lw_m = LedoitWolf(assume_centered=True, store_precision=False).fit(m_eff_tr)
+            cov_m = np.asarray(lw_m.covariance_, dtype=np.float64) + 1e-4 * np.eye(
+                self.n_nuisance_features_, dtype=np.float64
+            )
+            cov_m = 0.5 * (cov_m + cov_m.T)
+            eigvals, eigvecs = np.linalg.eigh(cov_m)
+            inv_eigs = 1.0 / np.maximum(eigvals, 1e-6)
+            cov_m_inv = (eigvecs * inv_eigs[None, :]) @ eigvecs.T
+            d2_tr = np.einsum("ij,jk,ik->i", m_eff_tr, cov_m_inv, m_eff_tr)
+            thresh = float(np.quantile(d2_tr, _OOD_QUANTILE))
+            self.ood_cov_inv_ = np.asarray(cov_m_inv, dtype=np.float64)
+            self.ood_d2_thresh_ = max(thresh, float(self.n_nuisance_features_), 1.0)
+        else:
+            self.ood_cov_inv_ = None
+            self.ood_d2_thresh_ = None
+
         self.is_fitted_ = True
         return self
 
@@ -366,6 +457,13 @@ class ContinuousNuisanceModel:
         else:
             assert self.m_mean_ is not None
             m_eff = m_arr - self.m_mean_[None, :]
+
+        # Smoothly damp multivariate OOD nuisance vectors (exact 1.0 in-distribution; analytically invertible)
+        if self.ood_cov_inv_ is not None and self.ood_d2_thresh_ is not None:
+            d2 = np.einsum("ij,jk,ik->i", m_eff, self.ood_cov_inv_, m_eff)
+            ood_w = np.minimum(1.0, np.sqrt(self.ood_d2_thresh_ / np.maximum(d2, _EPS)))
+            m_eff = m_eff * ood_w[:, None]
+
         return np.asarray(m_eff @ self.theta_, dtype=np.float64)
 
     def to_state(self, prefix: str = "nuis_") -> tuple[dict[str, Any], dict[str, np.ndarray]]:
@@ -385,6 +483,8 @@ class ContinuousNuisanceModel:
         if self.clip_lo_ is not None and self.clip_hi_ is not None:
             arrays[f"{prefix}clip_lo"] = self.clip_lo_
             arrays[f"{prefix}clip_hi"] = self.clip_hi_
+        if self.ood_cov_inv_ is not None:
+            arrays[f"{prefix}ood_cov_inv"] = self.ood_cov_inv_
         meta: dict[str, Any] = {
             "nuisance_cols": self.nuisance_cols,
             "nuisance_spline_cols": self.nuisance_spline_cols,
@@ -393,6 +493,7 @@ class ContinuousNuisanceModel:
             "orthogonalize_bio": self.orthogonalize_bio,
             "clip_quantiles": list(self.clip_quantiles) if self.clip_quantiles is not None else None,
             "clip_cols": list(self.clip_cols_),
+            "ood_d2_thresh": float(self.ood_d2_thresh_) if self.ood_d2_thresh_ is not None else None,
             "n_nuisance_features": self.n_nuisance_features_,
             "encoder": enc_meta,
             "prefix": prefix,
@@ -436,5 +537,8 @@ class ContinuousNuisanceModel:
             model.theta_ = np.asarray(arrays[f"{prefix}theta"], dtype=np.float64)
         if f"{prefix}alphas" in arrays:
             model.alphas_ = np.asarray(arrays[f"{prefix}alphas"], dtype=np.float64)
+        if f"{prefix}ood_cov_inv" in arrays and meta.get("ood_d2_thresh") is not None:
+            model.ood_cov_inv_ = np.asarray(arrays[f"{prefix}ood_cov_inv"], dtype=np.float64)
+            model.ood_d2_thresh_ = float(meta["ood_d2_thresh"])
         model.is_fitted_ = True
         return model

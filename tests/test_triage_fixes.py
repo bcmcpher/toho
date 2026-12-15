@@ -272,3 +272,160 @@ def test_domain_link_warps_zero_violations_exact_inverse_and_serialization(tmp_p
         DomainLinkTransform("positive").fit(np.array([[-1.0, 2.0], [1.0, 3.0]]))
     with pytest.raises(ValueError, match="outside \\[0, 1\\]"):
         DomainLinkTransform("bounded").fit(np.array([[0.2, 1.5], [0.5, 0.8]]))
+
+
+def test_domain_link_no_cross_column_inv_contamination_and_zero_safe_positive(tmp_path: Path) -> None:
+    """Bijective softplus prevents nonnegative clipping from corrupting correlated large-scale columns."""
+    rng = np.random.default_rng(123)
+    n_tr, n_te = 180, 60
+    sites_tr = np.array([f"S{i % 3}" for i in range(n_tr)])
+    sites_te = np.array([f"S{i % 3}" for i in range(n_te)])
+
+    # Correlated large-scale volume (~1e6), symmetric thickness (~2.5), and zero-containing nonnegative col
+    z = rng.normal(0.0, 1.0, size=n_tr + n_te)
+    vol = 1.0e6 + 1.2e5 * z + rng.normal(0.0, 3.0e4, size=n_tr + n_te)
+    thick = 2.6 + 0.18 * z + rng.normal(0.0, 0.08, size=n_tr + n_te)
+    vessel = np.maximum(0.0, 20.0 + 15.0 * z + rng.normal(0.0, 8.0, size=n_tr + n_te))
+    # Inject site shifts so BW-OT pushes small vessel values strongly downward
+    s_all = np.concatenate([sites_tr, sites_te])
+    vessel[s_all == "S0"] += 45.0
+    vol[s_all == "S1"] += 1.5e5
+    thick[s_all == "S2"] -= 0.3
+
+    df_all = pd.DataFrame({"site_id": s_all, "vol": vol, "thick": thick, "vessel": vessel})
+    df_tr = df_all.iloc[:n_tr].reset_index(drop=True)
+    df_te = df_all.iloc[n_tr:].reset_index(drop=True)
+    # Inject a test-time failed-segmentation 0.0 into a training-positive thickness column
+    df_te.loc[0, "thick"] = 0.0
+
+    harm = TohoHarmonizer(
+        feature_cols=["vol", "thick", "vessel"],
+        site_col="site_id",
+        domain_mode="auto",
+    ).fit(df_tr)
+    assert harm.domain_link_.link_kinds_[1] == "softplus"
+    assert harm.domain_link_.link_kinds_[2] == "softplus"
+
+    xh = harm.transform(df_te)
+    assert isinstance(xh, pd.DataFrame)
+    assert np.all(xh[["vol", "thick", "vessel"]].to_numpy() > 0.0)
+    # Test-time 0.0 in thick must not blow up vol or thick into extreme values
+    assert float(xh.loc[0, "thick"]) < 5.0
+    assert 3.0e5 < float(xh.loc[0, "vol"]) < 2.5e6
+
+    xr = harm.inverse_transform(xh)
+    assert isinstance(xr, pd.DataFrame)
+    # Positive entries across ALL columns (including large-scale vol) invert cleanly with zero cross-column blowup
+    assert np.allclose(xr["vol"].to_numpy(), df_te["vol"].to_numpy(), rtol=1e-7, atol=1e-3)
+    pos_vessel = df_te["vessel"].to_numpy() > 0.0
+    assert np.allclose(
+        xr.loc[pos_vessel, "vessel"].to_numpy(),
+        df_te.loc[pos_vessel, "vessel"].to_numpy(),
+        atol=1e-7,
+    )
+
+    # Serialization round-trip preserves softplus scales and bit-identical transform
+    p = tmp_path / "softplus_domain.toho"
+    harm.save(p)
+    reloaded = TohoHarmonizer.load(p)
+    xh_r = reloaded.transform(df_te)
+    assert isinstance(xh_r, pd.DataFrame)
+    assert np.allclose(
+        xh_r[["vol", "thick", "vessel"]].to_numpy(),
+        xh[["vol", "thick", "vessel"]].to_numpy(),
+        atol=1e-12,
+    )
+
+
+def test_hierarchical_parent_mean_eb_shrinkage_guards_uninformative_vendors() -> None:
+    """Nested-ANOVA BLUP shrinks parent means when within-vendor site variance dominates."""
+    rng = np.random.default_rng(314)
+    n_per_site, p = 25, 10
+    # 4 training sites with strong independent site shifts, arbitrarily grouped into 2 uninformative vendors
+    site_shifts = {
+        "S0": rng.normal(0.0, 2.0, size=p),
+        "S1": rng.normal(0.0, 2.0, size=p),
+        "S2": rng.normal(0.0, 2.0, size=p),
+        "S3": rng.normal(0.0, 2.0, size=p),
+    }
+    # Force opposite shifts within each vendor so true vendor mean effect is ~0
+    site_shifts["S1"] = -site_shifts["S0"]
+    site_shifts["S3"] = -site_shifts["S2"]
+    vendor_map = {"S0": "V0", "S1": "V0", "S2": "V1", "S3": "V1"}
+
+    rows = []
+    for s, shift in site_shifts.items():
+        x = rng.normal(0.0, 1.0, size=(n_per_site, p)) + shift[None, :]
+        df_s = pd.DataFrame(x, columns=[f"f{j}" for j in range(p)])
+        df_s["vendor"] = vendor_map[s]
+        df_s["site_id"] = s
+        rows.append(df_s)
+    df_tr = pd.concat(rows, ignore_index=True)
+
+    harm = TohoHarmonizer(
+        feature_cols=[f"f{j}" for j in range(p)],
+        site_col=["vendor", "site_id"],
+        quantile_pre=False,
+    ).fit(df_tr)
+    assert harm.bw_map_ is not None
+    assert len(harm.bw_map_.parent_mean_gammas_) == 1
+    # Uninformative vendor grouping must shrink parent means all the way to grand target_mean
+    assert harm.bw_map_.parent_mean_gammas_[0] < 0.05
+    for v_mean in harm.bw_map_.parent_means_[0].values():
+        assert np.allclose(v_mean, harm.bw_map_.target_mean_, atol=1e-6)
+
+
+def test_p31_grouped_loso_cv_and_ood_damping_invertible(tmp_path: Path) -> None:
+    """Hybrid P3.1 uses grouped LOSO-CV and OOD Mahalanobis damping with exact analytical inverse."""
+    rng = np.random.default_rng(2026)
+    n_sites, n_per, p = 6, 35, 8
+    fcols = [f"f{j}" for j in range(p)]
+    sites = np.repeat([f"S{k}" for k in range(n_sites)], n_per)
+    n = len(sites)
+
+    # Genuine shared IQM effect on first 4 features, pure noise on last 4
+    iqm_shared = rng.normal(0.0, 1.0, size=(n, 3))
+    # Correlated IQM that differs purely by training site (non-transferable spurious proxy)
+    site_id_num = np.repeat(np.arange(n_sites, dtype=float), n_per)
+    iqm_spur = site_id_num[:, None] + rng.normal(0.0, 0.1, size=(n, 2))
+
+    w_true = np.zeros((3, p))
+    w_true[:, :4] = rng.normal(0.0, 1.2, size=(3, 4))
+    x = iqm_shared @ w_true + rng.normal(0.0, 0.5, size=(n, p))
+    df_tr = pd.DataFrame(x, columns=fcols)
+    df_tr["site_id"] = sites
+    for k in range(3):
+        df_tr[f"iqm_{k}"] = iqm_shared[:, k]
+    for k in range(2):
+        df_tr[f"spur_{k}"] = iqm_spur[:, k]
+    nuis_cols = [f"iqm_{k}" for k in range(3)] + [f"spur_{k}" for k in range(2)]
+
+    harm = TohoHarmonizer(
+        feature_cols=fcols,
+        site_col="site_id",
+        nuisance_cols=nuis_cols,
+        quantile_pre=False,
+    ).fit(df_tr)
+    assert harm.nuisance_model_ is not None
+    assert harm.nuisance_model_.ood_cov_inv_ is not None
+    assert harm.nuisance_model_.ood_d2_thresh_ is not None
+
+    # Create unseen-site test batch with multivariate OOD IQM shift (correlated corner)
+    df_te = df_tr.iloc[:20].copy().reset_index(drop=True)
+    df_te["site_id"] = "S_UNSEEN"
+    df_te["iqm_0"] = 2.8
+    df_te["iqm_1"] = -2.8
+    df_te["iqm_2"] = 2.8
+
+    xh = harm.transform(df_te)
+    xr = harm.inverse_transform(xh)
+    assert isinstance(xh, pd.DataFrame) and isinstance(xr, pd.DataFrame)
+    assert np.allclose(xr[fcols].to_numpy(), df_te[fcols].to_numpy(), atol=1e-9)
+
+    # Serialization round-trip preserves OOD Mahalanobis guard bit-identically
+    path = tmp_path / "p31_ood.toho"
+    harm.save(path)
+    loaded = TohoHarmonizer.load(path)
+    xh_l = loaded.transform(df_te)
+    assert isinstance(xh_l, pd.DataFrame)
+    assert np.allclose(xh_l[fcols].to_numpy(), xh[fcols].to_numpy(), atol=1e-12)

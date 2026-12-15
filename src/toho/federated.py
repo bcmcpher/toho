@@ -889,7 +889,7 @@ def compute_site_round2_stats(
         if cov_shrinkage == "none":
             cov_emp = np.atleast_2d(np.cov(z_arr, rowvar=False))
         else:
-            cov_lw = np.asarray(LedoitWolf().fit(z_arr).covariance_, dtype=np.float64)
+            cov_lw = np.asarray(LedoitWolf(store_precision=False).fit(z_arr).covariance_, dtype=np.float64)
 
     return SiteRound2Stats(
         site_id=str(site_id),

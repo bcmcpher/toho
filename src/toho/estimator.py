@@ -833,7 +833,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 ridge_alpha=self.nuisance_ridge_alpha,
                 orthogonalize_bio=self.orthogonalize_nuisance,
                 clip_quantiles=self.nuisance_clip_quantiles,
-            ).fit(resid_tr, nuis_input, c_tr)
+            ).fit(resid_tr, nuis_input, c_tr, groups=sites_tr)
             if nuis_mod.n_nuisance_features_ > 0:
                 self.nuisance_model_ = nuis_mod
                 self.nuisance_active_ = True

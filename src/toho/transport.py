@@ -67,7 +67,10 @@ def _robust_location_and_lw_cov(
             eff_scale = np.sqrt(weights * (float(n) / (w_sum * sigma_c)))
             x_w = centered * eff_scale[:, None]
             if use_lw:
-                cov = np.asarray(LedoitWolf(assume_centered=True).fit(x_w).covariance_, dtype=np.float64)
+                cov = np.asarray(
+                    LedoitWolf(assume_centered=True, store_precision=False).fit(x_w).covariance_,
+                    dtype=np.float64,
+                )
             else:
                 cov = (x_w.T @ x_w) / float(max(n - 1, 1))
             cov = 0.5 * (cov + cov.T) + 1e-4 * np.eye(n_p, dtype=np.float64)
@@ -344,6 +347,7 @@ class BuresWassersteinMap:
         self.parent_maps_: list[dict[str, np.ndarray]] = []
         self.parent_inv_maps_: list[dict[str, np.ndarray]] = []
         self.parent_gammas_: list[float] = []
+        self.parent_mean_gammas_: list[float] = []
         self.is_fitted_: bool = False
 
     def fit(
@@ -380,14 +384,47 @@ class BuresWassersteinMap:
                 z_tr, coord_clip=self.robust_coord_clip, use_lw=True
             )
         else:
-            lw_glob = LedoitWolf().fit(z_tr)
+            lw_glob = LedoitWolf(store_precision=False).fit(z_tr)
             cov_glob = np.asarray(lw_glob.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
 
-        # Build optional hierarchical Empirical-Bayes covariance ladder (coarsest -> finest)
+        # Precompute per-site location and raw/LW covariance once (reused in hierarchical ANOVA & final blend)
+        site_means: dict[str, np.ndarray] = {}
+        site_raw_covs: dict[str, np.ndarray | None] = {}
+        site_counts: dict[str, int] = {}
+        weights: dict[str, float] = {}
+        for s in uniq_sites:
+            xs = z_tr[sites_tr == s]
+            n_s = int(xs.shape[0])
+            site_counts[s] = n_s
+            weights[s] = float(n_s) / float(n_tr)
+            if self.robust:
+                mu_s, cov_rob = _robust_location_and_lw_cov(
+                    xs,
+                    coord_clip=self.robust_coord_clip,
+                    use_lw=(self.cov_shrinkage != "none"),
+                )
+                site_means[s] = mu_s
+                site_raw_covs[s] = cov_rob if n_s >= 5 else None
+            else:
+                site_means[s] = np.mean(xs, axis=0)
+                if n_s >= 5:
+                    if self.cov_shrinkage == "none":
+                        site_raw_covs[s] = np.atleast_2d(np.cov(xs, rowvar=False)) + 1e-4 * np.eye(n_p)
+                    else:
+                        lw_s = LedoitWolf(store_precision=False).fit(xs)
+                        site_raw_covs[s] = np.asarray(lw_s.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
+                else:
+                    site_raw_covs[s] = None
+
+        # Build optional hierarchical Empirical-Bayes mean & covariance ladder (coarsest -> finest)
         parent_means_list: list[dict[str, np.ndarray]] = []
         parent_covs_list: list[dict[str, np.ndarray]] = []
         parent_gammas_list: list[float] = []
+        parent_mean_gammas_list: list[float] = []
         site_to_finest_parent: dict[str, str] = {}
+        grand_mean = np.zeros(n_p, dtype=np.float64)
+        for s in uniq_sites:
+            grand_mean += weights[s] * site_means[s]
 
         if parent_levels:
             # Center within leaf sites so between-site mean shifts don't contaminate parent covariances
@@ -396,12 +433,7 @@ class BuresWassersteinMap:
             for s in uniq_sites:
                 m_s = sites_tr == s
                 if int(np.sum(m_s)) >= 2:
-                    loc_s = (
-                        _huber_location(z_within[m_s], k=1.5)
-                        if self.robust
-                        else np.mean(z_within[m_s], axis=0)
-                    )
-                    z_within[m_s] -= loc_s[None, :]
+                    z_within[m_s] -= site_means[s][None, :]
                     centered_sites.add(str(s))
                 else:
                     loc_g = _huber_location(z_tr, k=1.5) if self.robust else np.mean(z_tr, axis=0)
@@ -414,11 +446,13 @@ class BuresWassersteinMap:
                     z_within * glob_scale, coord_clip=self.robust_coord_clip, use_lw=True
                 )
             else:
-                lw_glob_w = LedoitWolf().fit(z_within * glob_scale)
+                lw_glob_w = LedoitWolf(store_precision=False).fit(z_within * glob_scale)
                 cov_glob_within = np.asarray(lw_glob_w.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
 
             prev_level_arr: np.ndarray | None = None
             prev_level_covs: dict[str, np.ndarray] = {}
+            prev_level_means: dict[str, np.ndarray] = {}
+            tr_glob_within = float(np.trace(cov_glob_within))
 
             for p_arr in parent_levels:
                 p_str = np.asarray(p_arr, dtype=str)
@@ -462,7 +496,7 @@ class BuresWassersteinMap:
                                 z_within[mg] * sc, coord_clip=self.robust_coord_clip, use_lw=True
                             )
                         else:
-                            lw_g = LedoitWolf().fit(z_within[mg] * sc)
+                            lw_g = LedoitWolf(store_precision=False).fit(z_within[mg] * sc)
                             cov_g_lw = np.asarray(lw_g.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
                         raw_covs_g[g] = cov_g_lw
                         alphas_g[g] = (
@@ -503,11 +537,13 @@ class BuresWassersteinMap:
                         n_sub_tot = sum(int(np.sum(sites_tr == s)) for s in sub_sites)
                         d_in_g = 0.0
                         for s in sub_sites:
-                            xs_sub = z_within[sites_tr == s]
-                            lw_sub = LedoitWolf().fit(xs_sub)
-                            cov_sub = np.asarray(lw_sub.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
+                            cov_sub = site_raw_covs[s]
+                            if cov_sub is None:
+                                xs_sub = z_within[sites_tr == s]
+                                lw_sub = LedoitWolf(store_precision=False).fit(xs_sub)
+                                cov_sub = np.asarray(lw_sub.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
                             diff_sub = cov_sub - raw_covs_g[g]
-                            d_in_g += (float(xs_sub.shape[0]) / float(n_sub_tot)) * float(
+                            d_in_g += (float(site_counts[s]) / float(n_sub_tot)) * float(
                                 np.sum(diff_sub * diff_sub)
                             )
                         w_g = float(np.sum(mg)) / float(n_tr)
@@ -525,71 +561,104 @@ class BuresWassersteinMap:
                     eff_w = gamma_lvl * alphas_g[g]
                     covs_g[g] = eff_w * raw_covs_g[g] + (1.0 - eff_w) * priors_g[g]
 
-                parent_means_list.append(means_g)
+                # Empirical-Bayes nested-ANOVA BLUP shrinkage for parent means:
+                # prevents 1-scanner parents or weak-parent hierarchies from exporting leaf-scanner
+                # mean offsets zero-shot to unseen scanners.
+                child_sites_g: dict[str, list[str]] = {}
+                prior_means_g: dict[str, np.ndarray] = {}
+                ss_within_mean = 0.0
+                df_within_mean = 0
+                for g in uniq_p:
+                    mg = p_str == g
+                    kids = sorted({str(s) for s in np.unique(sites_tr[mg])})
+                    child_sites_g[g] = kids
+                    prior_means_g[g] = (
+                        prev_level_means[p_to_prev[g]]
+                        if (prev_level_arr is not None and p_to_prev[g] in prev_level_means)
+                        else grand_mean
+                    )
+                    if len(kids) >= 2:
+                        k_mean = np.mean(np.stack([site_means[s] for s in kids], axis=0), axis=0)
+                        for s in kids:
+                            diff_m = site_means[s] - k_mean
+                            ss_within_mean += float(np.sum(diff_m * diff_m))
+                        df_within_mean += len(kids) - 1
+
+                sigma2_within_site = (
+                    ss_within_mean / float(df_within_mean) if df_within_mean > 0 else 0.0
+                )
+                d_between_mean = 0.0
+                e_mean_noise = 0.0
+                for g in uniq_p:
+                    mg = p_str == g
+                    n_g = max(int(np.sum(mg)), 1)
+                    w_g = float(n_g) / float(n_tr)
+                    k_g = max(len(child_sites_g[g]), 1)
+                    diff_g = means_g[g] - prior_means_g[g]
+                    d_between_mean += w_g * float(np.sum(diff_g * diff_g))
+                    # sigma2_within_site already includes finite-sample site-mean variance;
+                    # take max() with sampling floor rather than summing to avoid double-counting.
+                    var_g = max(sigma2_within_site / float(k_g), tr_glob_within / float(n_g))
+                    e_mean_noise += w_g * max(1.0 - w_g, 0.1) * var_g
+
+                tau2_parent_mean = max(0.0, d_between_mean - e_mean_noise)
+                gamma_mean_lvl = (
+                    float(np.clip(tau2_parent_mean / (d_between_mean + 1e-12), 0.0, 1.0))
+                    if d_between_mean > 1e-12
+                    else 0.0
+                )
+                shrunk_means_g: dict[str, np.ndarray] = {}
+                for g in uniq_p:
+                    mg = p_str == g
+                    n_g = max(int(np.sum(mg)), 1)
+                    k_g = max(len(child_sites_g[g]), 1)
+                    if df_within_mean > 0:
+                        var_g = max(sigma2_within_site / float(k_g), tr_glob_within / float(n_g))
+                        blup_w = (
+                            tau2_parent_mean / (tau2_parent_mean + var_g)
+                            if (tau2_parent_mean + var_g) > 1e-12
+                            else 0.0
+                        )
+                    else:
+                        # No parent has >= 2 child sites to separate parent vs site variance: conservative shrinkage
+                        blup_w = gamma_mean_lvl * (float(k_g) / float(k_g + 1))
+                    shrunk_means_g[g] = blup_w * means_g[g] + (1.0 - blup_w) * prior_means_g[g]
+
+                parent_means_list.append(shrunk_means_g)
                 parent_covs_list.append(covs_g)
                 parent_gammas_list.append(gamma_lvl)
+                parent_mean_gammas_list.append(gamma_mean_lvl)
                 prev_level_arr = p_str
                 prev_level_covs = covs_g
+                prev_level_means = shrunk_means_g
 
             assert prev_level_arr is not None
             for s in uniq_sites:
                 ms = sites_tr == s
                 site_to_finest_parent[s] = str(prev_level_arr[ms][0])
 
-        site_means: dict[str, np.ndarray] = {}
         site_covs: dict[str, np.ndarray] = {}
-        site_counts: dict[str, int] = {}
         site_alphas: dict[str, float] = {}
-        weights: dict[str, float] = {}
 
         for s in uniq_sites:
-            xs = z_tr[sites_tr == s]
-            n_s = int(xs.shape[0])
-            site_counts[s] = n_s
-            weights[s] = float(n_s) / float(n_tr)
+            n_s = site_counts[s]
             prior_s = (
                 parent_covs_list[-1][site_to_finest_parent[s]]
                 if (parent_covs_list and s in site_to_finest_parent)
                 else cov_glob
             )
-            if self.robust:
-                mu_s, cov_rob = _robust_location_and_lw_cov(
-                    xs,
-                    coord_clip=self.robust_coord_clip,
-                    use_lw=(self.cov_shrinkage != "none"),
-                )
-                site_means[s] = mu_s
-                if n_s >= 5:
-                    if self.cov_shrinkage in ("none", "lw"):
-                        site_covs[s] = cov_rob
-                        site_alphas[s] = 1.0
-                    else:
-                        alpha = min(1.0, float(n_s) / float(max(2 * n_p, 12)))
-                        site_covs[s] = alpha * cov_rob + (1.0 - alpha) * prior_s
-                        site_alphas[s] = alpha
+            cov_raw = site_raw_covs[s]
+            if cov_raw is not None:
+                if self.cov_shrinkage in ("none", "lw"):
+                    site_covs[s] = cov_raw
+                    site_alphas[s] = 1.0
                 else:
-                    site_covs[s] = prior_s.copy()
-                    site_alphas[s] = 0.0
+                    alpha = min(1.0, float(n_s) / float(max(2 * n_p, 12)))
+                    site_covs[s] = alpha * cov_raw + (1.0 - alpha) * prior_s
+                    site_alphas[s] = alpha
             else:
-                site_means[s] = np.mean(xs, axis=0)
-                if n_s >= 5:
-                    if self.cov_shrinkage == "none":
-                        cov_s = np.atleast_2d(np.cov(xs, rowvar=False)) + 1e-4 * np.eye(n_p)
-                        site_covs[s] = cov_s
-                        site_alphas[s] = 1.0
-                    else:
-                        lw = LedoitWolf().fit(xs)
-                        cov_s = np.asarray(lw.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
-                        if self.cov_shrinkage == "lw":
-                            site_covs[s] = cov_s
-                            site_alphas[s] = 1.0
-                        else:
-                            alpha = min(1.0, float(n_s) / float(max(2 * n_p, 12)))
-                            site_covs[s] = alpha * cov_s + (1.0 - alpha) * prior_s
-                            site_alphas[s] = alpha
-                else:
-                    site_covs[s] = prior_s.copy()
-                    site_alphas[s] = 0.0
+                site_covs[s] = prior_s.copy()
+                site_alphas[s] = 0.0
 
         if self.reference_site is not None:
             target_mean = site_means[self.reference_site].copy()
@@ -646,6 +715,7 @@ class BuresWassersteinMap:
         self.parent_maps_ = parent_maps_list
         self.parent_inv_maps_ = parent_inv_maps_list
         self.parent_gammas_ = parent_gammas_list
+        self.parent_mean_gammas_ = parent_mean_gammas_list
         self.is_fitted_ = True
         return self
 
@@ -714,7 +784,7 @@ class BuresWassersteinMap:
                     cov_s = np.atleast_2d(np.cov(z_arr, rowvar=False)) + 1e-4 * np.eye(n_p)
                     alpha = 1.0
                 else:
-                    lw = LedoitWolf().fit(z_arr)
+                    lw = LedoitWolf(store_precision=False).fit(z_arr)
                     cov_lw = np.asarray(lw.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
                     if self.cov_shrinkage == "lw":
                         cov_s = cov_lw
@@ -825,6 +895,7 @@ class BuresWassersteinMap:
             "site_blend_alphas": {s: self.site_blend_alphas_[s] for s in site_names},
             "n_parent_levels": len(self.parent_maps_),
             "parent_gammas": [float(g) for g in self.parent_gammas_],
+            "parent_mean_gammas": [float(g) for g in self.parent_mean_gammas_],
             "parent_names": [sorted(pm.keys()) for pm in self.parent_maps_],
         }
         arrays: dict[str, np.ndarray] = {
@@ -881,6 +952,7 @@ class BuresWassersteinMap:
 
         n_pl = int(meta.get("n_parent_levels", 0))
         obj.parent_gammas_ = [float(g) for g in meta.get("parent_gammas", [])]
+        obj.parent_mean_gammas_ = [float(g) for g in meta.get("parent_mean_gammas", [])]
         p_names_all = meta.get("parent_names", [])
         obj.parent_means_ = []
         obj.parent_covs_ = []
