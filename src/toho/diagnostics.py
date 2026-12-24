@@ -260,10 +260,10 @@ class HarmonizationAudit:
     min_site_n: int
     median_site_n: float
     site_counts: dict[str, int]
-    mean_site_eta2_raw: float
-    mean_site_eta2_harmonized: float
-    cov_frob_raw: float
-    cov_frob_harmonized: float
+    mean_site_eta2_raw: float | None  # None only if a refit audit has no fold that can be scored
+    mean_site_eta2_harmonized: float | None
+    cov_frob_raw: float | None
+    cov_frob_harmonized: float | None
     oos_site_lr_auc_raw: float | None = None
     oos_site_lr_auc_harmonized: float | None = None
     oos_site_rf_auc_raw: float | None = None
@@ -320,10 +320,10 @@ class HarmonizationAudit:
                     f"{self.mean_site_eta2_adjusted_harmonized:.4f}"
                 )
             lines.append(
-                f"  Mean Site eta^2 : {self.mean_site_eta2_raw:.4f} -> {self.mean_site_eta2_harmonized:.4f}"
+                f"  Mean Site eta^2 : {_fmt(self.mean_site_eta2_raw)} -> {_fmt(self.mean_site_eta2_harmonized)}"
             )
             lines.append(
-                f"  Cov Frobenius   : {self.cov_frob_raw:.4f} -> {self.cov_frob_harmonized:.4f}"
+                f"  Cov Frobenius   : {_fmt(self.cov_frob_raw)} -> {_fmt(self.cov_frob_harmonized)}"
             )
             if self.oos_site_lr_auc_raw is not None and self.oos_site_lr_auc_harmonized is not None:
                 lines.append(
@@ -341,8 +341,8 @@ class HarmonizationAudit:
                 )
             lines.append(
                 f"  Batch {bcol} (k={binfo['n_levels']}) : "
-                f"{adj_str}eta2={binfo['eta2_raw']:.4f}->{binfo['eta2_harmonized']:.4f}, "
-                f"covFrob={binfo['cov_frob_raw']:.4f}->{binfo['cov_frob_harmonized']:.4f}"
+                f"{adj_str}eta2={_fmt(binfo['eta2_raw'])}->{_fmt(binfo['eta2_harmonized'])}, "
+                f"covFrob={_fmt(binfo['cov_frob_raw'])}->{_fmt(binfo['cov_frob_harmonized'])}"
             )
         for col, info in self.nuisance_attenuation.items():
             raw_v = info.get("raw")
@@ -364,6 +364,25 @@ class HarmonizationAudit:
             for w in self.warnings:
                 lines.append(f"    - {w}")
         return "\n".join(lines)
+
+
+def _fmt(value: float | None) -> str:
+    return "not computed" if value is None else f"{value:.4f}"
+
+
+def _small_site_warnings(min_site_n: int) -> list[str]:
+    messages: list[str] = []
+    if min_site_n < 25:
+        messages.append(
+            f"Small-N site detected (min_site_n={min_site_n} < 25): pure double-shrinkage BW-OT "
+            "(quantile_pre=False or 'auto') is recommended over unshrunk quantile pre-alignment."
+        )
+    if min_site_n < 5:
+        messages.append(
+            f"Ultra-small site detected (min_site_n={min_site_n} < 5): site covariance falls back "
+            "completely to pooled global Ledoit-Wolf covariance (location-only alignment)."
+        )
+    return messages
 
 
 def _audit_single_batch_level(
@@ -517,16 +536,7 @@ def audit_harmonization(
                     f"{MIN_SUBJECTS_PER_CLASS} subjects in each site, and every site in each training fold."
                 )
 
-        if min_site_n < 25:
-            audit_warnings.append(
-                f"Small-N site detected (min_site_n={min_site_n} < 25): pure double-shrinkage BW-OT "
-                "(quantile_pre=False or 'auto') is recommended over unshrunk quantile pre-alignment."
-            )
-        if min_site_n < 5:
-            audit_warnings.append(
-                f"Ultra-small site detected (min_site_n={min_site_n} < 5): site covariance falls back "
-                "completely to pooled global Ledoit-Wolf covariance (location-only alignment)."
-            )
+        audit_warnings.extend(_small_site_warnings(min_site_n))
 
     def choose_folds(
         metric: str, valid: np.ndarray, y: np.ndarray

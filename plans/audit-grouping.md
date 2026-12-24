@@ -49,9 +49,13 @@ classifier, so a good result does not show that the maps generalize.
   forest) with subject folds, 0.658 and 0.959 with row folds. With a site effect: 0.998 and 0.989.
 - Output without `subject_col` is byte-identical to `9413ca5` on 24 audits, except the two new
   fields and the summary text.
-- `audit_with_refit(df, harmonizer)` in `src/toho/refit_audit.py` fits one copy per fold. The
-  classifiers train on harmonized training rows and score held-out rows. Eta² and covariance
-  distance are fold means over held-out rows, because pooling the folds would cancel the errors.
+- `audit_with_refit(df, harmonizer)` in `src/toho/refit_audit.py` fits one copy per fold. Eta² and
+  covariance distance are fold means over held-out rows, because pooling the folds would cancel the
+  errors. A fold with too few rows is left out, and the value is `None` if no fold remains. The
+  adjusted eta² takes its slopes from the training rows.
+- Grouped folds permute the subject codes instead of `shuffle=True`, which does not stratify
+  correctly in scikit-learn 1.7 and earlier (27 of 300 tables lost a 3-subject site from a
+  training fold in 1.3.2 and 1.7.2, none after the change).
 - `audit_with_refit` raises an error if a site cannot be in each training fold. It is a Python
   function only, with no CLI command.
 - Limit: a covariate that the harmonizer reads in `transform` leaks into its own score. The report

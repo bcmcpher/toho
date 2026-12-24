@@ -7,6 +7,7 @@ harmonizer did not use.
 
 from __future__ import annotations
 
+import re
 import warnings
 from collections.abc import Sequence
 from typing import Any, Literal
@@ -16,16 +17,19 @@ import pandas as pd
 from sklearn.base import clone
 
 from toho._scoring import Fold, Split, class_splits, make_folds, numeric_splits
+from toho.covariates import fit_covariate_effects
 from toho.diagnostics import (
     _MIN_COVARIATE_N,
     HarmonizationAudit,
     _adjustment_design,
-    _audit_single_batch_level,
+    _mean_pairwise_cov_frob,
+    _mean_site_eta2,
     _resolve_batch_cols,
     _resolve_groups,
     _score_covariates,
     _site_auc,
     _site_codes,
+    _small_site_warnings,
     _unscored_message,
     min_per_class,
 )
@@ -82,20 +86,24 @@ def _refit_fold(
     harmonizer: TohoHarmonizer, train_df: pd.DataFrame, test_df: pd.DataFrame
 ) -> tuple[list[str], np.ndarray, np.ndarray, list[str]]:
     """Fit a copy on the training rows. Return features, harmonized train and test rows, and warnings."""
-    messages: list[str] = []
+    caught_messages: list[str] = []
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        fitted = clone(harmonizer).fit(train_df)
+        # A table output gives the feature columns by name in every mode.
+        fitted = clone(harmonizer).set_params(return_features_only=False).fit(train_df)
         fcols = list(fitted.feature_cols_)
         x_train, x_test = (
             fitted.transform(part)[fcols].to_numpy(dtype=np.float64) for part in (train_df, test_df)
         )
     for item in caught:
         if issubclass(item.category, TohoRegimeWarning):
-            messages.append(str(item.message))
+            caught_messages.append(str(item.message))
         else:
             warnings.warn(item.message, stacklevel=3)
-    return (fcols, x_train, x_test, messages)
+    # A stage of a multi-batch model warns without the "[column]" prefix that fit_warnings_ has.
+    recorded = list(fitted.fit_warnings_)
+    extra = [m for m in caught_messages if not any(r.endswith(m) for r in recorded)]
+    return (fcols, x_train, x_test, recorded + extra)
 
 
 def audit_with_refit(
@@ -114,7 +122,9 @@ def audit_with_refit(
     and the held-out rows. The site and covariate classifiers are trained on the training rows and
     scored on the held-out rows. `eta^2` and the covariance distance are computed on the held-out
     rows of each fold, then averaged with the fold sizes as weights. They are higher than in
-    `audit_harmonization`, because a fold has fewer rows. Compare them with the raw values.
+    `audit_harmonization`, because a fold has fewer rows. Compare them with the raw values. The
+    adjusted `eta^2` uses covariate slopes from the training rows. A fold with too few rows for a
+    statistic is left out of its mean.
 
     Parameters
     ----------
@@ -123,7 +133,8 @@ def audit_with_refit(
     harmonizer : TohoHarmonizer
         Supplies the settings. It is copied, and does not need to be fitted.
     covar_cols : Sequence[str], optional
-        Covariates to score and to adjust `eta^2` for. The default is `harmonizer.covar_cols`.
+        Covariates to score. The default is `harmonizer.covar_cols`. `eta^2` is adjusted for these
+        and for `harmonizer.spline_cols`.
         If the harmonizer uses a covariate, `transform` reads its held-out values, so its score is
         not an honest prediction score. The report contains a warning for each such column.
     subject_col : str, optional
@@ -164,11 +175,15 @@ def audit_with_refit(
 
     scored = list(covar_cols if covar_cols is not None else harmonizer.covar_cols or [])
     used = {*(harmonizer.covar_cols or []), *(harmonizer.spline_cols or [])}
-    design, complete = _adjustment_design(df, scored, [c for c in harmonizer.spline_cols or [] if c in scored])
-    levels = {
-        col: _held_out_level(df[col].astype(str).to_numpy(), raw_folds, harm_folds, design, complete)
-        for col in batch_cols
-    }
+    design, complete = _adjustment_design(df, scored, harmonizer.spline_cols)
+    levels: dict[str, dict[str, Any]] = {}
+    for col in batch_cols:
+        levels[col], level_messages = _held_out_level(
+            col, df[col].astype(str).to_numpy(), raw_folds, harm_folds, design, complete
+        )
+        messages.extend(level_messages)
+    if primary_col is not None:
+        messages.extend(_small_site_warnings(levels[primary_col]["min_n"]))
 
     def choose_folds(
         metric: str, valid: np.ndarray, y: np.ndarray
@@ -230,31 +245,74 @@ def audit_with_refit(
         batch_audits={c: {k: v for k, v in i.items() if k != "counts"} for c, i in levels.items()}
         if len(batch_cols) > 1
         else {},
-        warnings=list(dict.fromkeys(messages)),
+        warnings=_merge_messages(messages),
         cv_unit=unit,
         fit_scope="out_of_fold",
         **auc,
     )
 
 
+def _without_covariates(
+    x_train: np.ndarray, x_test: np.ndarray, sites_train: np.ndarray, c_train: np.ndarray, c_test: np.ndarray
+) -> np.ndarray:
+    """Remove covariate effects from held-out rows, with slopes from the training rows.
+
+    Slopes that are fitted on the few held-out rows would absorb the variance within site, and
+    `eta^2` would approach 1 without a site effect.
+    """
+    _, beta = fit_covariate_effects(x_train, sites_train, c_train)
+    return x_test if beta is None else np.asarray(x_test - c_test @ beta)
+
+
+def _held_out_eta2(x_raw: np.ndarray, x_harm: np.ndarray, sites: np.ndarray) -> list[float | None]:
+    """Return `eta^2` of raw and harmonized rows, or None if the rows cannot show a site effect."""
+    if not len(np.unique(sites)) >= 2 or len(sites) <= len(np.unique(sites)):
+        return [None, None]
+    return [_mean_site_eta2(x_raw, sites), _mean_site_eta2(x_harm, sites)]
+
+
 def _held_out_level(
+    col: str,
     sites: np.ndarray,
     raw_folds: Sequence[Fold],
     harm_folds: Sequence[Fold],
     design: np.ndarray | None,
     complete: np.ndarray | None,
-) -> dict[str, Any]:
-    """Average the batch statistics of the held-out rows over the folds. Counts are for all rows."""
-    row_in_design = np.cumsum(complete) - 1 if complete is not None else None
-    per_fold: list[dict[str, Any]] = []
+) -> tuple[dict[str, Any], list[str]]:
+    """Average the batch statistics of the held-out rows over the folds that have enough rows.
+
+    Counts are for all rows. The second value lists the statistics that no fold can give.
+    """
+    per_fold: dict[str, list[float | None]] = {key: [] for key in _FOLD_MEANS}
+    full_design: np.ndarray | None = None
+    if design is not None and complete is not None:
+        full_design = np.zeros((len(sites), design.shape[1]))
+        full_design[complete] = design
     for raw, harm in zip(raw_folds, harm_folds, strict=True):
-        c_fold: np.ndarray | None = None
-        mask: np.ndarray | None = None
-        if design is not None and complete is not None and row_in_design is not None:
-            mask = complete[raw.test]
-            if int(np.sum(mask)) >= 3:
-                c_fold = design[row_in_design[raw.test[mask]]]
-        per_fold.append(_audit_single_batch_level(raw.x_test, harm.x_test, sites[raw.test], c_fold, mask))
+        s_test = sites[raw.test]
+        eta2 = _held_out_eta2(raw.x_test, harm.x_test, s_test)
+        adjusted: list[float | None] = [None, None]
+        if full_design is not None and complete is not None:
+            in_tr, in_te = complete[raw.train], complete[raw.test]
+            if int(np.sum(in_tr)) >= 3 and np.any(in_te):
+                resid = [
+                    _without_covariates(
+                        f.x_train[in_tr],
+                        f.x_test[in_te],
+                        sites[f.train[in_tr]],
+                        full_design[f.train[in_tr]],
+                        full_design[f.test[in_te]],
+                    )
+                    for f in (raw, harm)
+                ]
+                adjusted = _held_out_eta2(resid[0], resid[1], s_test[in_te])
+        # A covariance needs at least 3 rows, and a distance needs two of them.
+        frob: list[float | None] = [None, None]
+        if int(np.sum(np.unique(s_test, return_counts=True)[1] >= 3)) >= 2:
+            frob = [_mean_pairwise_cov_frob(f.x_test, s_test) for f in (raw, harm)]
+        for key, value in zip(_FOLD_MEANS, [*eta2, *adjusted, *frob], strict=True):
+            per_fold[key].append(value)
+
     weights = np.array([len(f.test) for f in raw_folds], dtype=np.float64)
     names, counts = np.unique(sites, return_counts=True)
     level: dict[str, Any] = {
@@ -263,11 +321,28 @@ def _held_out_level(
         "median_n": float(np.median(counts)),
         "counts": {str(s): int(c) for s, c in zip(names, counts, strict=True)},
     }
-    for key in _FOLD_MEANS:
-        known = np.array([info[key] is not None for info in per_fold])
-        values = np.array([info[key] for info in per_fold if info[key] is not None], dtype=np.float64)
-        level[key] = float(np.average(values, weights=weights[known])) if len(values) else None
-    return level
+    for key, values in per_fold.items():
+        known = np.array([v is not None for v in values])
+        scored = np.array([v for v in values if v is not None], dtype=np.float64)
+        level[key] = float(np.average(scored, weights=weights[known])) if len(scored) else None
+    messages = [
+        f"No {name} for {col!r}: no held-out fold has {needed}. Use fewer splits or larger sites."
+        for name, key, needed in (
+            ("eta^2", "eta2_raw", "two levels and more rows than levels"),
+            ("covariance distance", "cov_frob_raw", "two levels with at least 3 rows"),
+            ("adjusted eta^2", "eta2_adjusted_raw", "enough rows with complete covariates"),
+        )
+        if level[key] is None and (key != "eta2_adjusted_raw" or design is not None)
+    ]
+    return (level, messages)
+
+
+def _merge_messages(messages: Sequence[str]) -> list[str]:
+    """Drop repeats. Messages of different folds that differ only in a count are repeats."""
+    kept: dict[str, str] = {}
+    for message in messages:
+        kept.setdefault(re.sub(r"=[\d.]+", "=#", message), message)
+    return list(kept.values())
 
 
 def _restrict_folds(folds: Sequence[Fold], valid: np.ndarray) -> list[Fold]:

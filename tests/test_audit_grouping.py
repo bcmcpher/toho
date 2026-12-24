@@ -18,6 +18,7 @@ from toho import (
 )
 from toho._scoring import class_splits
 from toho.cli import main as cli_main
+from toho.diagnostics import _mean_pairwise_cov_frob
 
 FEATURES = [f"f{j}" for j in range(10)]
 
@@ -209,7 +210,8 @@ def test_refit_audit_runs_in_each_mode(settings: dict[str, object]) -> None:
     assert audit.covar_preservation["age"]["harmonized"] is not None
     assert (audit.oos_site_rf_auc_harmonized is None) == (settings.get("site_col", "") is None)
     assert set(audit.batch_audits) == (set(settings["site_col"]) if "coil" in str(settings) else set())
-    assert audit.warnings == []
+    # The coil has no effect here, so the model skips its covariance pass.
+    assert all("covariance pass for 'coil' skipped" in w for w in audit.warnings)
 
 
 def test_refit_audit_warns_about_covariates_that_the_harmonizer_reads() -> None:
@@ -239,3 +241,86 @@ def test_refit_audit_rejects_sites_that_cannot_be_in_each_training_fold() -> Non
         audit_with_refit(small, harmonizer, subject_col="subject_id")
     with pytest.raises(ValueError, match="at least two levels"):
         audit_with_refit(df.assign(site_id="S0"), harmonizer)
+
+
+def _cross_sectional(
+    seed: int, site_n: list[int], *, n_features: int = 5, offset: float = 0.0, slope: float = 0.0
+) -> tuple[pd.DataFrame, list[str]]:
+    """Simulate one row per subject. Age rises with the site number if `slope` is not zero."""
+    rng = np.random.default_rng(seed)
+    site = np.repeat(np.arange(len(site_n)), site_n)
+    cols = [f"f{j}" for j in range(n_features)]
+    age = rng.uniform(20, 60, size=len(site)) + (20.0 * site if slope else 0.0)
+    x = rng.normal(0, offset, size=(len(site_n), n_features))[site] + slope * age[:, None]
+    df = pd.DataFrame(x + rng.normal(size=x.shape), columns=cols)
+    df["site_id"] = [f"S{s}" for s in site]
+    df["age"] = age
+    return df, cols
+
+
+def test_refit_audit_leaves_out_statistics_that_no_fold_can_give() -> None:
+    df, cols = _cross_sectional(0, [5] * 4, offset=2.0)
+    harmonizer = TohoHarmonizer(feature_cols=cols)
+    audit = audit_with_refit(df, harmonizer, run_classifiers=False)  # one row per site and fold
+    assert audit.cov_frob_raw is None and audit.cov_frob_harmonized is None
+    assert audit.mean_site_eta2_raw is None and audit.mean_site_eta2_harmonized is None
+    text = "\n".join(audit.warnings)
+    assert "No covariance distance for 'site_id'" in text and "No eta^2 for 'site_id'" in text
+    assert "not computed" in audit.summary()
+    fewer = audit_with_refit(df.loc[df.index.repeat(2)], harmonizer, n_splits=2, run_classifiers=False)
+    assert fewer.cov_frob_raw is not None and fewer.cov_frob_raw > 0
+
+
+def test_refit_audit_averages_only_the_folds_that_give_a_covariance_distance() -> None:
+    # Held-out folds have 2 or 3 rows of S1, so only some folds give a distance.
+    df, cols = _cross_sectional(1, [60, 12])
+    df[cols] = df[cols].mul(np.where(df["site_id"] == "S1", 3.0, 1.0), axis=0)
+    sites = df["site_id"].to_numpy()
+    splits = class_splits((sites == "S1").astype(int), groups=None, min_count=2)
+    assert splits is not None
+    per_fold = [_mean_pairwise_cov_frob(df[cols].to_numpy()[te], sites[te]) for _, te in splits]
+    weights = [len(te) for _, te in splits]
+    known = [k for k, v in enumerate(per_fold) if v > 0]
+    assert 0 < len(known) < 5
+    expected = np.average([per_fold[k] for k in known], weights=[weights[k] for k in known])
+    audit = audit_with_refit(df, TohoHarmonizer(feature_cols=cols), run_classifiers=False)
+    assert audit.cov_frob_raw == pytest.approx(expected)
+
+
+def test_refit_audit_adjusts_eta2_for_spline_columns_outside_covar_cols() -> None:
+    df, cols = _cross_sectional(2, [40] * 3, slope=0.1)
+    audit = audit_with_refit(df, TohoHarmonizer(feature_cols=cols, spline_cols=["age"]), run_classifiers=False)
+    assert audit.mean_site_eta2_adjusted_raw is not None
+    assert audit.mean_site_eta2_adjusted_raw < 0.5 * audit.mean_site_eta2_raw
+
+
+def test_refit_audit_accepts_a_harmonizer_that_returns_only_features() -> None:
+    df, cols = _cross_sectional(3, [30] * 3, offset=1.0)
+    table = audit_with_refit(df, TohoHarmonizer(feature_cols=cols), run_classifiers=False)
+    harmonizer = TohoHarmonizer(feature_cols=cols, return_features_only=True)
+    assert audit_with_refit(df, harmonizer, run_classifiers=False).to_dict() == table.to_dict()
+    assert harmonizer.return_features_only
+
+
+def test_refit_adjusted_eta2_is_not_inflated_when_folds_are_small() -> None:
+    # Six held-out rows, three sites and three covariates: slopes fitted there leave no variance.
+    values = []
+    for seed in range(5):
+        df, cols = _cross_sectional(seed, [10] * 3)
+        covars = ["age", "c1", "c2"]
+        df[["c1", "c2"]] = np.random.default_rng(seed).normal(size=(len(df), 2))
+        audit = audit_with_refit(df, TohoHarmonizer(feature_cols=cols), covar_cols=covars, run_classifiers=False)
+        values.append((audit.mean_site_eta2_adjusted_raw, audit.mean_site_eta2_raw))
+    adjusted, plain = np.mean(values, axis=0)
+    assert abs(adjusted - plain) < 0.1  # no site effect: both are at the chance level of about 0.4
+
+
+def test_refit_audit_reports_the_warnings_of_the_fit_and_of_the_plain_audit() -> None:
+    df, cols = _cross_sectional(4, [40, 40, 4], offset=1.0)
+    df[cols] = np.exp(df[cols])
+    harmonizer = TohoHarmonizer(feature_cols=cols, quantile_pre="auto", quantile_auto_min_n=20)
+    recorded = harmonizer.fit(df).fit_warnings_
+    assert any("skipped small sites" in m for m in recorded)  # never sent through `warnings`
+    messages = audit_with_refit(df, harmonizer, run_classifiers=False).warnings
+    for start in ("quantile_pre='auto' skipped small sites", "Small-N site detected", "Ultra-small site detected"):
+        assert sum(m.startswith(start) for m in messages) == 1
