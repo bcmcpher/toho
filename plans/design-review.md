@@ -41,6 +41,7 @@ acceptance tests of both.
 ## Smaller findings without a spec
 
 `refactor-shared-paths` and `refactor-stage-structure` cover the first five of these.
+Open issues are in the [backlog](backlog.md).
 
 - `estimator.py` is 2,928 lines. `transform`, `inverse_transform` and `adapt_unseen_site` each
   repeat the residualization steps. The stage constructor call occurs three times, and each copy
