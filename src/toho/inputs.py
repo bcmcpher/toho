@@ -164,22 +164,31 @@ def _same_information(target: np.ndarray, column: np.ndarray) -> bool:
     return bool(abs(np.corrcoef(a_num, b_num)[0, 1]) > 1.0 - 1e-10)
 
 
-def check_target(
-    y: Any,
-    cov_input: pd.DataFrame | np.ndarray | None,
-    protected_cols: Sequence[str],
-    n_rows: int,
-) -> None:
-    """Raise if the prediction target `y` is also a protected covariate."""
+def _named_columns(
+    values: pd.DataFrame | np.ndarray | None, listed: Sequence[str], array_name: str, n_rows: int
+) -> dict[str, np.ndarray]:
+    """Return the listed columns of a table, or every column of an array."""
+    if values is None:
+        return {}
+    if isinstance(values, pd.DataFrame):
+        return {c: np.asarray(values[c]) for c in dict.fromkeys(listed) if c in values.columns}
+    arr = np.asarray(values).reshape(n_rows, -1)
+    return {f"{array_name}[:, {j}]": arr[:, j] for j in range(arr.shape[1])}
+
+
+def check_target(y: Any, model: TohoHarmonizer, inputs: ResolvedInputs) -> None:
+    """Raise if the prediction target `y` is also a protected covariate or a nuisance column."""
+    n_rows = len(inputs.x)
     targets: Any = y if sparse.issparse(y) else np.asarray(y)
     if targets.ndim == 0 or targets.shape[0] != n_rows:
         raise ValueError(f"y must have one value per row of X ({n_rows}); got shape {targets.shape}.")
-    columns: dict[str, np.ndarray] = {}
-    if isinstance(cov_input, pd.DataFrame):
-        columns = {c: np.asarray(cov_input[c]) for c in dict.fromkeys(protected_cols) if c in cov_input.columns}
-    elif cov_input is not None:
-        arr = np.asarray(cov_input).reshape(n_rows, -1)
-        columns = {f"covars[:, {j}]": arr[:, j] for j in range(arr.shape[1])}
+    protected = _named_columns(
+        inputs.covars, [*(model.covar_cols or []), *(model.spline_cols or [])], "covars", n_rows
+    )
+    nuisance = _named_columns(
+        inputs.nuisance, [*(model.nuisance_cols or []), *(model.nuisance_spline_cols or [])], "nuisance", n_rows
+    )
+    columns = {**protected, **nuisance}
     if sparse.issparse(targets):
         matrix: Any = targets
         by_column = matrix.reshape((n_rows, -1)).tocsc()  # one dense column at a time
@@ -187,13 +196,17 @@ def check_target(
     else:
         per_target = iter(targets.reshape(n_rows, -1).T)
     matches = {name for t in per_target for name, col in columns.items() if _same_information(t, col)}
-    found = [name for name in columns if name in matches]
-    if found:
-        raise ValueError(
-            f"The prediction target y is also a protected covariate: {found}. transform() restores "
-            f"covariate effects from the covariate values of each row, so every harmonized row would "
-            f"contain a function of its own label. Move these columns to fit_only_covar_cols."
-        )
+    for role, action, group in (
+        ("protected covariate", "restores covariate", protected),
+        ("nuisance column", "removes nuisance", nuisance),
+    ):
+        found = [name for name in group if name in matches]
+        if found:
+            raise ValueError(
+                f"The prediction target y is also a {role}: {found}. transform() {action} effects that "
+                f"it computes from the values of each row, so every harmonized row would contain a "
+                f"function of its own label. Move these columns to fit_only_covar_cols."
+            )
 
 
 def check_column_roles(model: TohoHarmonizer) -> None:

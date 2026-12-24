@@ -59,10 +59,12 @@ scores = cross_val_score(pipe, df, df["diagnosis"], cv=5)
 
 #### Prediction targets
 
-Do not list a prediction target in `covar_cols` or `spline_cols`. For these columns, `transform()`
+Do not list a prediction target in `covar_cols`, `spline_cols`, `nuisance_cols` or `nuisance_spline_cols`.
+For the first two, `transform()`
 subtracts the covariate effect, applies the site map, and restores the effect. The restored effect
 depends on the row's own value. Each harmonized test row then contains a function of its own label,
-and the test score is wrong in either direction.
+and the test score is wrong in either direction. For a nuisance column, `transform()` subtracts the effect
+and does not restore it, which has the same result.
 
 Use `fit_only_covar_cols` for the target:
 
@@ -71,8 +73,8 @@ Use `fit_only_covar_cols` for the target:
 - `transform()` and `inverse_transform()` do not use these columns, and they can be absent.
 - The site map also rescales the effect of the target, because the effect stays in the data.
 - Numeric columns enter linearly.
-- `fit()` raises an error if `y` holds the same information as a column in `covar_cols` or
-  `spline_cols`. It does not detect a target that is only derived from a covariate, such as an age group.
+- `fit()` raises an error if `y` holds the same information as a protected covariate or a nuisance
+  column. It does not detect a target that is only derived from a covariate, such as an age group.
 - With `subject_col`, the random effect of a training subject does not contain that subject's label. Still
   put all rows of a subject in one fold, because its rows resemble each other.
 - `adapt_unseen_site()` uses these columns if the calibration data have them. It warns, and uses the
@@ -233,7 +235,7 @@ iqm_harm = TohoHarmonizer(
     nuisance_cols=["cnr", "motion_fd"],
     nuisance_spline_cols=["snr"],            # nonlinear B-spline nuisance basis
     nuisance_ridge_alpha="gcv",              # closed-form per-feature SVD-GCV (auto null shrinkage)
-    orthogonalize_nuisance=True,             # guarantees zero attenuation of protected biology
+    orthogonalize_nuisance=True,             # keeps covariate effects (exact only on training rows, see below)
 ).fit(train_df)
 
 # Topology-aware multi-batch harmonization:
@@ -249,6 +251,11 @@ mb_harm = TohoHarmonizer(
 ).fit(train_df)
 print(mb_harm.multibatch_topology_, mb_harm.batch_order_, mb_harm.batch_skipped_)
 ```
+
+With `orthogonalize_nuisance=True`, the nuisance effect that `transform()` removes is uncorrelated with the
+protected covariates on the training rows. This is exact only for rows without out-of-distribution damping,
+which shrinks the effect for unusual nuisance values. On new rows, the removed effect can contain a small part
+of a covariate effect.
 
 ### 6. Command-Line Interface
 

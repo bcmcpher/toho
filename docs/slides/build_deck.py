@@ -850,7 +850,7 @@ def build_deck() -> None:
         s15, 6.85, 5.14, 5.93, 1.76, "Extension 4: Continuous IQMs  (nuisance_cols, nuisance_cv_groups)",
         [[r("R", C_INK, True, 13.0, FONT_MATH), sub("clean", C_C, True, 12.0), r(" = R − w", C_INK, False, 13.0, FONT_MATH), sub("OOD", C_B, True, 12.0), r(" · (", C_INK, False, 13.0, FONT_MATH), r("M", C_B, True, 13.0, FONT_MATH), sub("⊥bio", C_BIO, True, 12.0), r(" · θ̂", C_B, True, 13.0, FONT_MATH), sub("LOSO", C_C, True, 12.0), r(")", C_INK, False, 13.0, FONT_MATH)]],
         notes=[
-            [r("▸  FWL orthogonalization guarantees zero attenuation of protected biology; downdated LOSO-CV + Mahalanobis OOD damping protect unseen scanners (site-free or hybrid).", C_BODY, False, 11.1)],
+            [r("▸  FWL orthogonalization keeps protected biology (exact on training rows); downdated LOSO-CV + Mahalanobis OOD damping protect unseen scanners (site-free or hybrid).", C_BODY, False, 11.1)],
         ],
         fill=C_CARD_TEAL, border=C_C, label_color=C_C,
     )

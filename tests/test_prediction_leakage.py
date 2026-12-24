@@ -349,3 +349,30 @@ def test_site_export_does_not_contain_the_pooled_target_effect(tmp_path: Path) -
         with pytest.warns(TohoRegimeWarning, match="does not contain the effect of fit_only_covar_cols"):
             export.adapt_unseen_site(df[df["site_id"] == "S3"])
     assert model.fit_only_beta_ is not None  # the original is unchanged
+
+
+@pytest.mark.parametrize(
+    "roles", [{"nuisance_cols": ["iqm", "dx"]}, {"nuisance_cols": ["iqm"], "nuisance_spline_cols": ["score"]}]
+)
+@pytest.mark.parametrize("site_col", ["site_id", None, ["site_id", "coil"]])
+def test_target_in_the_nuisance_columns_is_an_error(roles: dict[str, Any], site_col: Any) -> None:
+    df = _table()
+    df["score"] = np.random.default_rng(1).normal(size=len(df))
+    model = _model(fit_only_covar_cols=None, site_col=site_col, **roles)
+    leaked = "score" if "nuisance_spline_cols" in roles else "dx"
+    with pytest.raises(ValueError, match=rf"nuisance column: \['{leaked}'\].*fit_only_covar_cols"):
+        model.fit(df, df[leaked])
+    model.fit(df, df["visit"])
+
+
+def test_target_in_a_nuisance_array_is_an_error() -> None:
+    df = _table()
+    dx = (df["dx"] == "PT").to_numpy(dtype=float)
+    arrays = {"sites": df["site_id"], "nuisance": np.column_stack([df["iqm"], dx])}
+    model = TohoHarmonizer(quantile_pre=False)
+    with pytest.raises(ValueError, match=r"nuisance\[:, 1\]"):
+        model.fit(df[FCOLS].to_numpy(), dx, **arrays)
+    # A separate table has its own columns
+    table = TohoHarmonizer(quantile_pre=False, nuisance_cols=["dx"])
+    with pytest.raises(ValueError, match=r"nuisance column: \['dx'\]"):
+        table.fit(df[FCOLS].to_numpy(), dx, sites=df["site_id"], nuisance=df[["dx"]])

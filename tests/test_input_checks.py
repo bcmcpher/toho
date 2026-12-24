@@ -11,6 +11,9 @@ import numpy as np
 import pandas as pd
 import pytest
 from sklearn.exceptions import NotFittedError
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import cross_val_score
+from sklearn.pipeline import Pipeline
 
 from toho import TohoHarmonizer, TohoRegimeWarning, extract_site_harmonizer, harmonize_table
 from toho.cli import main as cli_main
@@ -466,3 +469,41 @@ def test_overwrite_leaves_nothing_of_the_earlier_calibration(
     )
     # The input model keeps the first calibration
     assert not np.allclose(harm.transform(rows)[FCOLS], replaced.transform(rows)[FCOLS])
+
+
+@pytest.mark.parametrize("site_col", ["site_id", ["vendor", "site_id"], ["site_id", "coil"], "sequential"])
+@pytest.mark.parametrize("call", ["fit", "fit_transform", "pipeline", "cross_validation", "table", "federated"])
+def test_warnings_of_a_fit_point_to_the_line_of_the_user(site_col: Any, call: str) -> None:
+    df = _cohort({s: ["HC", "PT"] * 6 for s in "ABCD"} | {"E": ["HC", "PT", "HC", "PT"]})
+    df["vendor"] = np.where(df["site_id"].isin(["A", "B"]), "V0", "V1")
+    df["coil"] = np.where(np.arange(len(df)) % 3 == 0, "c0", "c1")
+    df["copy"] = df["age"]
+    params: dict[str, Any] = {"covar_cols": ["age"], "nuisance_cols": ["copy"], "site_col": site_col}
+    if site_col == "sequential":
+        params |= {"site_col": ["site_id", "coil"], "multibatch_strategy": "sequential"}
+    if "coil" in params["site_col"]:
+        params |= {"batch_min_eta2": 0.0, "batch_min_cov_relevance": 0.0}  # skip no stage
+    if call == "federated":
+        if site_col != "site_id":
+            pytest.skip("a federated model has one batch column")
+        params = {"covar_cols": ["age"], "min_site_n": 4}
+    if call != "federated":
+        harm = TohoHarmonizer(feature_cols=FCOLS, return_features_only=True, **params)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        if call == "fit":
+            harm.fit(df)
+        elif call == "fit_transform":
+            harm.fit_transform(df)
+        elif call == "pipeline":
+            Pipeline([("toho", harm), ("model", LogisticRegression())]).fit(df, df["dx"])
+        elif call == "cross_validation":
+            pipe = Pipeline([("toho", harm), ("model", LogisticRegression())])
+            cross_val_score(pipe, df, df["dx"], cv=3)
+        elif call == "table":
+            harmonize_table(df, FCOLS, **params)
+        else:
+            TohoHarmonizer.fit_federated({s: g for s, g in df.groupby("site_id")}, feature_cols=FCOLS, **params)
+    ours = [w for w in caught if issubclass(w.category, TohoRegimeWarning)]
+    assert ours
+    assert {w.filename for w in ours} == {__file__}

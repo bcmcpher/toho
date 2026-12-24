@@ -21,6 +21,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv lock --check
       - run: uv venv --python ${{ matrix.python-version }}
       - run: uv pip install -e ".[dev]"
       - run: .venv/bin/ruff check src tests benchmarks
