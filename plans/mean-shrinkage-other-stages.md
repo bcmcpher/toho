@@ -109,7 +109,14 @@ remove the rest of the offset.
 
 `adapt_unseen_site()` must apply the same rule. Store the prior mean and the two variances, in the units of
 the residuals before the first stage. For a crossed model, store them for each batch column, and use them in
-the internal stage that adapts the new level. Increase the model schema version. Old files must load and
+the internal stage that adapts the new level.
+
+With `overwrite=True`, a crossed level can already have an effect in the joint mean model. That model removes
+this effect before the internal stage runs. Apply the rule to the total offset: add the stored effect back,
+shrink, then subtract the stored effect from the mean that the stage stores. Otherwise the level is shrunk
+twice, and too much of its offset is removed.
+
+Increase the model schema version. Old files must load and
 give their old output. `extract_site_harmonizer` must remove the new fields, as it does for `tau2_` now.
 
 ### Federated fit
@@ -144,6 +151,8 @@ Each step is one commit with its tests. Do all of them on one branch.
 - **New site:** in heteroscedastic and quantile models, calibration with the rows of a training site gives
   that site the stored offset of the fit, within the tolerance of the frozen target. In crossed models,
   a calibrated small level meets the error rule.
+- **Recalibration:** in a crossed model, `overwrite=True` with the training rows of a small level removes the
+  same total offset as the fit, within the tolerance of the frozen target.
 - **Federated:** the pooled and federated fits agree within 1e-10 for quantile fits in which all sites send
   all their quantiles. The payload sizes do not change.
 - **No change elsewhere:** `transform()` gives identical output for models with only the Bures-Wasserstein
