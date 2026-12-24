@@ -231,6 +231,18 @@ def test_feature_cols_is_required_for_tables() -> None:
     TohoHarmonizer(quantile_pre=False).fit(df[FCOLS].to_numpy(), sites=df["site_id"].to_numpy())
 
 
+@pytest.mark.parametrize("as_type", [pd.Index, np.array, tuple])
+def test_feature_cols_can_be_an_index_or_an_array(as_type: Any, tmp_path: Path) -> None:
+    df = _cohort(BALANCED)
+    expected = TohoHarmonizer(feature_cols=FCOLS, covar_cols=["dx"]).fit_transform(df)
+    harm = TohoHarmonizer(feature_cols=as_type(FCOLS), covar_cols=["dx"]).fit(df)
+    assert harm.feature_cols_ == FCOLS
+    pd.testing.assert_frame_equal(harm.transform(df), expected)
+    harm.save(tmp_path / "m.toho")
+    pd.testing.assert_frame_equal(TohoHarmonizer.load(tmp_path / "m.toho").transform(df), expected)
+    harmonize_table(df, as_type(FCOLS), covar_cols=["dx"])
+
+
 def test_harmonize_table_passes_on_confounded() -> None:
     df = _cohort(SEPARATED)
     with pytest.raises(ValueError, match="completely confounded"):

@@ -262,12 +262,13 @@ def _resolve_table(
     is_fit: bool,
 ) -> ResolvedInputs:
     single_site_col, multi_batch_cols = normalize_site_col(model.site_col)
-    if is_fit and model.feature_cols is None:
+    selected = model.feature_cols if is_fit else model.feature_cols_
+    if selected is None:
         raise ValueError(
             "feature_cols is required when X is a DataFrame. Every listed column is "
             "changed, so the features are not guessed from the numeric columns."
         )
-    fcols = list((model.feature_cols or ()) if is_fit else model.feature_cols_)
+    fcols = list(selected)
     missing = [c for c in fcols if c not in X.columns]
     if missing:
         raise ValueError(f"Missing feature_cols in DataFrame: {missing}")
