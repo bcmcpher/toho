@@ -11,8 +11,8 @@ the item on the branch that fixes it.
   derived from a nuisance column is not detected, as for covariates.
 
 - [ ] **`fit_federated` has no `fit_only_covar_cols`.** A federated user cannot protect a diagnosis
-  that differs between sites without the risk of label leakage. Needs a spec, because the sites must
-  send more statistics and the disclosure checks must cover them.
+  that differs between sites without the risk of label leakage. Needs a short plan, not a spec: the
+  existing statistics are sufficient. See [the plan](federated-fit-only-covariates.md).
   - Start: `federated.py`, and `_fit_only_effect` in `estimator.py`.
   - Done when: pooled and federated fits agree within the tolerance of the existing federated tests.
 
