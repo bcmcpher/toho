@@ -17,7 +17,7 @@ Public Modules & Exports
 - Longitudinal mixed-effects residualization: `LongitudinalLMEEffects`, `LMESolverMode`.
 - Federated harmonization: `fit_federated`, `extract_site_harmonizer`, `FederatedFitReport`,
   `SiteSchemaStats`, `SiteRound1Stats`, `SiteQuantileStats`, `SiteRound2Stats`.
-- Diagnostics & auditing: `HarmonizationAudit`, `audit_harmonization`.
+- Diagnostics & auditing: `HarmonizationAudit`, `audit_harmonization`, `audit_with_refit`.
 - Visual diagnostics (optional `toho[plot]`): `plot_pca_alignment`, `plot_feature_impact`,
   `plot_covariance_and_maps`, `plot_covariate_trajectory`, `plot_longitudinal_trajectories`,
   `plot_harmonization_report`, `plot_simulated_cohort_comparison`.
@@ -72,6 +72,7 @@ from toho.plotting import (
     plot_simulated_cohort_comparison,
 )
 from toho.quantile import QuantileBarycenterMap
+from toho.refit_audit import audit_with_refit
 from toho.simulation import (
     SIMULATION_PRESETS,
     SimulatedCohort,
@@ -123,6 +124,7 @@ __all__ = [
     "aggregate_round1_stats",
     "aggregate_round2_stats",
     "audit_harmonization",
+    "audit_with_refit",
     "build_shared_covariate_template",
     "compute_batch_cov_relevance",
     "compute_bures_wasserstein_barycenter",

@@ -3237,5 +3237,7 @@ def harmonize_table(
         or None,
         run_classifiers=run_audit_classifiers,
         extra_warnings=harm.fit_warnings_,
+        subject_col=subject_col,
+        fit_scope="same_rows",
     )
     return (harm_out, audit)

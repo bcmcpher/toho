@@ -11,9 +11,8 @@ from scipy.stats import spearmanr
 from sklearn.covariance import LedoitWolf
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import roc_auc_score
-from sklearn.model_selection import GroupKFold
-from sklearn.preprocessing import StandardScaler
 
+from toho._scoring import class_probabilities, class_splits, macro_auc, make_folds
 from toho.covariates import CovariateDesignEncoder
 from toho.diagnostics import audit_harmonization
 
@@ -259,26 +258,16 @@ def grouped_oos_site_rf_auc(
     x = df[list(feature_cols)].to_numpy(dtype=np.float64)
     sites = df[site_col].astype(str).to_numpy()
     groups = df[group_col].astype(str).to_numpy()
-    uniq_sites = sorted(np.unique(sites).tolist())
-    n_classes = len(uniq_sites)
-    n_groups = len(np.unique(groups))
-    eff_splits = min(int(n_splits), n_groups)
-    if n_classes < 2 or eff_splits < 2:
+    y = np.asarray(pd.Categorical(sites).codes, dtype=np.int64)
+    splits = class_splits(y, groups=groups, min_count=2, n_splits=n_splits, random_state=random_state)
+    if splits is None:
         return None
-    label_map = {s: i for i, s in enumerate(uniq_sites)}
-    y = np.array([label_map[s] for s in sites], dtype=np.int64)
-    gkf = GroupKFold(n_splits=eff_splits)
-    probs = np.zeros((len(y), n_classes), dtype=np.float64)
-    for tr_idx, te_idx in gkf.split(x, y, groups=groups):
-        sc = StandardScaler()
-        x_tr = sc.fit_transform(x[tr_idx])
-        x_te = sc.transform(x[te_idx])
-        rf = RandomForestClassifier(n_estimators=100, max_depth=8, random_state=random_state, n_jobs=1)
-        rf.fit(x_tr, y[tr_idx])
-        probs[te_idx] = rf.predict_proba(x_te)
-    if n_classes == 2:
-        return float(roc_auc_score(y, probs[:, 1]))
-    return float(roc_auc_score(y, probs, multi_class="ovr", average="macro"))
+    probs = class_probabilities(
+        make_folds(x, splits),
+        y,
+        lambda: RandomForestClassifier(n_estimators=100, max_depth=8, random_state=random_state, n_jobs=1),
+    )
+    return macro_auc(y, probs)
 
 
 def evaluate_cov_drift_preservation(
