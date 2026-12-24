@@ -28,6 +28,16 @@ MeanShrinkageMode = Literal["eb", "none"]
 MIN_COV_ROWS = 5
 # Weight of the ratio that all features share, in between-site degrees of freedom
 _RATIO_PRIOR_DOF = 4
+# Below this number of within-site degrees of freedom, the pooled covariance is blended toward the
+# identity, and the site means are not shrunk
+_MIN_WITHIN_DF = 10
+# A site mean that is this many standard errors or more from its prior is treated as a real offset
+_MAX_SHRINK_SE = 2.0
+
+MEAN_SHRINKAGE_OFF_MESSAGE = (
+    "mean_shrinkage='eb' is not applied, because the quantile or heteroscedastic stage removes the full "
+    "sample offset of each site first."
+)
 
 
 def small_site_message(site_counts: Mapping[str, int]) -> str | None:
@@ -56,7 +66,8 @@ def estimate_between_site_variance(
     None, which means "do not shrink". Below 4 (5 sites) all features share one ratio to `sigma2`.
     From there on, each feature has its own ratio, moderated toward the shared one, because a single
     low estimate would shrink a real site offset too much. The ratio is pooled and not the variance:
-    the residuals are standardized by their total variance, which contains the site offsets.
+    the residuals are standardized by their total variance, which contains the site offsets. A feature
+    with an extreme ratio has a limited influence on the shared one.
     """
     groups: dict[str, list[str]] = {}
     for s in site_means:
@@ -71,12 +82,15 @@ def estimate_between_site_variance(
         mu = np.stack([site_means[s] for s in members], axis=0)
         ss += n @ (mu - (n @ mu) / np.sum(n)) ** 2
         eff_n += float(np.sum(n) - np.sum(n**2) / np.sum(n))
-    varies = sigma2 > 0.0
+    # Rounding error gives a feature that is constant within each site a tiny positive variance
+    varies = sigma2 > 1e-10 * float(np.max(sigma2, initial=0.0))
     if not np.any(varies):
         return None
     safe_sigma2 = np.where(varies, sigma2, 1.0)
-    ratio = np.where(varies, (ss - float(dof) * sigma2) / (eff_n * safe_sigma2), 0.0)
-    shared = float(np.mean(ratio[varies]))
+    f_stat = np.where(varies, ss / (float(dof) * safe_sigma2), 1.0)
+    ratio = (f_stat - 1.0) * float(dof) / eff_n
+    f_shared = float(np.mean(np.minimum(f_stat[varies], 10.0 * np.median(f_stat[varies]))))
+    shared = (f_shared - 1.0) * float(dof) / eff_n
     own_weight = float(dof) / float(dof + _RATIO_PRIOR_DOF) if dof >= 4 else 0.0
     ratio = own_weight * ratio + (1.0 - own_weight) * shared
     return np.asarray(np.maximum(ratio, 0.0) * sigma2, dtype=np.float64)
@@ -85,10 +99,30 @@ def estimate_between_site_variance(
 def shrink_site_mean(
     mean: np.ndarray, n: int, prior: np.ndarray, tau2: np.ndarray, sigma2: np.ndarray
 ) -> np.ndarray:
-    """Return the empirical-Bayes site mean: `prior + tau2 / (tau2 + sigma2 / n) * (mean - prior)`."""
-    total = tau2 + sigma2 / float(n)
+    """Return the empirical-Bayes site mean: `prior + tau2 / (tau2 + sigma2 / n) * (mean - prior)`.
+
+    `tau2` describes a typical site and feature, and it can be far too small for a site with an unusual
+    offset. The step toward the prior is therefore limited to `4 * se**2 / |mean - prior|`, where
+    `se**2 = sigma2 / n`. An offset of many standard errors is then removed almost completely.
+    """
+    se2 = sigma2 / float(n)
+    total = tau2 + se2
     weight = np.where(total > 0.0, tau2 / np.where(total > 0.0, total, 1.0), 1.0)
-    return np.asarray(prior + weight * (mean - prior), dtype=np.float64)
+    dev = mean - prior
+    dist = np.abs(dev)
+    limit = _MAX_SHRINK_SE**2 * se2 / np.where(dist > 0.0, dist, 1.0)
+    step = np.minimum((1.0 - weight) * dist, limit)
+    return np.asarray(mean - np.sign(dev) * step, dtype=np.float64)
+
+
+def stabilize_pooled_cov(cov: np.ndarray, within_df: int) -> np.ndarray:
+    """Blend a pooled covariance that rests on very few rows toward the identity.
+
+    Ledoit-Wolf does not detect this case: the two centered rows of a two-row site are mirror images,
+    so it sees no sampling noise and returns a matrix close to rank 1.
+    """
+    weight = min(1.0, float(within_df) / float(_MIN_WITHIN_DF))
+    return np.asarray(weight * cov + (1.0 - weight) * np.eye(cov.shape[0]), dtype=np.float64)
 
 
 def _robust_location_and_lw_cov(
@@ -383,7 +417,8 @@ class BuresWassersteinMap:
         Early-stopping relative Frobenius tolerance for the barycenter fixed-point iteration.
     mean_shrinkage : {"eb", "none"}, default="eb"
         - `"eb"`: Shrinks each site mean toward the pooled mean (or the mean of its parent batch) by
-          `tau2 / (tau2 + sigma2 / n_s)` per feature. The reference site is not shrunk.
+          `tau2 / (tau2 + sigma2 / n_s)` per feature. The reference site is not shrunk. An offset of
+          many standard errors is not shrunk either (see `shrink_site_mean`).
         - `"none"`: Uses the sample mean of each site.
     """
 
@@ -543,6 +578,7 @@ class BuresWassersteinMap:
                 else:
                     lw_glob = LedoitWolf(store_precision=False).fit(z_spread)
                     cov_glob = np.asarray(lw_glob.covariance_, dtype=np.float64) + 1e-4 * np.eye(n_p)
+                cov_glob = stabilize_pooled_cov(cov_glob, within_df)
 
             if parent_levels:
                 prev_level_arr: np.ndarray | None = None
@@ -740,7 +776,7 @@ class BuresWassersteinMap:
             prior_mean: np.ndarray | None = None
             tau2: np.ndarray | None = None
             shrunk_means = dict(site_means)
-            if self.mean_shrinkage == "eb" and within_df >= 1:
+            if self.mean_shrinkage == "eb" and within_df >= _MIN_WITHIN_DF:
                 tau2 = estimate_between_site_variance(
                     site_means, site_counts, sigma2, site_to_finest_parent or None
                 )

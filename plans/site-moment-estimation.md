@@ -68,20 +68,33 @@ is a comparison of outcomes, not of the mean estimator alone.
 - In a nested model, a site shrinks toward its finest parent. `adapt_unseen_site` does the same for a
   known parent, and does not shrink when the parent is unknown.
 - A site with one row is left out of the pooled within-site covariance.
+- The step toward the prior is limited to `4 * se² / |mean - prior|`. `tau2` describes a typical site,
+  so without the limit a site with one unusual offset kept most of it.
+- One feature with an extreme `tau2 / sigma2` cannot dominate the shared ratio.
+- Mean shrinkage is not applied when an earlier stage has removed the site means: an active quantile
+  stage, `heteroscedastic=True`, or a crossed multi-batch model. `tau2` is not valid there. A warning
+  is given for the first two when a site has fewer than 5 rows.
+- Below 10 within-site degrees of freedom, the pooled covariance is blended toward the identity, and
+  the site means are not shrunk.
+- A site export does not contain `tau2`, `sigma2` or the pooled mean. With 3 sites, their exact values
+  gave the means of the other sites.
 - Files use schema 0.4.0. Models of earlier versions (`.toho` and `.joblib`) give identical output.
 - With `mean_shrinkage="none"`, a nested or crossed fit with large sites is identical to the earlier
   version, except for the stored pooled covariance.
 
-Within-site variance in the first test, 20 seeds: 1.02, 1.04, 1.03, 0.97, 1.01, 1.05.
+Within-site variance in the first test, 20 seeds: 1.02, 1.03, 1.03, 0.98, 1.01, 1.05.
 
 Mean squared error for the small site, before / after. Five other sites have 200 rows; 60 seeds:
 
 | Site-offset SD | n = 1 | n = 3 | n = 10 |
 | :-- | :-- | :-- | :-- |
-| 0 | 0.98 / 0.00 | 0.33 / 0.00 | 0.11 / 0.00 |
-| 0.3 | 0.92 / 0.09 | 0.31 / 0.08 | 0.10 / 0.06 |
-| 1 | 0.90 / 0.53 | 0.33 / 0.27 | 0.13 / 0.11 |
-| 3 | 0.97 / 0.91 | 0.42 / 0.34 | 0.23 / 0.11 |
+| 0 | 0.93 / 0.03 | 0.32 / 0.01 | 0.10 / 0.00 |
+| 0.3 | 0.88 / 0.12 | 0.29 / 0.09 | 0.10 / 0.06 |
+| 1 | 0.85 / 0.57 | 0.32 / 0.28 | 0.13 / 0.10 |
+| 3 | 0.93 / 0.94 | 0.42 / 0.33 | 0.23 / 0.11 |
+
+The cell for SD 3 and n = 1 is within noise at 60 seeds. With 600 paired seeds it is 0.975 / 0.957
+(difference -0.018, standard error 0.008).
 
 Change in the benchmarks (`run_benchmarks --suite all --quick` and `triage_toho --part all`):
 
@@ -95,5 +108,7 @@ The means cover only the results that changed.
 
 ## Limits
 
-- `heteroscedastic=True` and the quantile stage remove the full sample offset of a site before this
-  step, so shrinkage has almost no effect there.
+- With `heteroscedastic=True`, an active quantile stage or a crossed model, small sites are still moved
+  by their full sample mean, as before this change.
+- A site export keeps pooled quantities. With very few sites, these allow approximate conclusions about
+  the other sites. `federated-disclosure` covers this.

@@ -13,7 +13,11 @@ import pytest
 from toho import TohoHarmonizer
 from toho.estimator import TohoRegimeWarning
 from toho.federated import extract_site_harmonizer, fit_federated
-from toho.transport import BuresWassersteinMap, estimate_between_site_variance, shrink_site_mean
+from toho.transport import (
+    BuresWassersteinMap,
+    estimate_between_site_variance,
+    shrink_site_mean,
+)
 
 P = 20
 
@@ -80,9 +84,10 @@ def test_between_site_variance_is_unbiased_and_needs_replication() -> None:
 
 
 def test_shrink_site_mean_limits() -> None:
-    mean, prior = np.array([4.0, 4.0, 4.0]), np.zeros(3)
-    got = shrink_site_mean(mean, 2, prior, np.array([0.0, 1.0, 0.0]), np.array([2.0, 2.0, 0.0]))
-    np.testing.assert_allclose(got, [0.0, 2.0, 4.0])
+    mean, prior = np.array([1.5, 1.5, 4.0, -40.0, 0.0]), np.zeros(5)
+    tau2, sigma2 = np.array([0.0, 1.0, 0.0, 0.0, 0.0]), np.array([2.0, 2.0, 0.0, 2.0, 2.0])
+    # The last large offset is 40 standard errors from the prior, so it moves by 4 / 40 only
+    np.testing.assert_allclose(shrink_site_mean(mean, 2, prior, tau2, sigma2), [0.0, 0.75, 4.0, -39.9, 0.0])
 
 
 @pytest.mark.parametrize("robust", [False, True])
@@ -187,3 +192,114 @@ def test_file_of_an_earlier_version_keeps_its_unshrunk_means(tmp_path: Path) -> 
 def test_invalid_mean_shrinkage() -> None:
     with pytest.raises(ValueError, match="mean_shrinkage"):
         TohoHarmonizer(mean_shrinkage="yes").fit(np.eye(4), sites=["a", "a", "b", "b"])  # type: ignore[arg-type]
+
+
+def _left(harm: TohoHarmonizer, x: np.ndarray, sites: Any, ref: np.ndarray) -> np.ndarray:
+    """Return the absolute feature means that are left after harmonization, relative to `ref`."""
+    return np.asarray(np.abs(np.asarray(harm.transform(x, sites=sites)).mean(axis=0) - ref))
+
+
+@pytest.mark.parametrize("sizes", [[200, 200, 10], [200, 200, 200, 20], [200, 200, 50]])
+def test_a_large_offset_in_one_feature_is_removed(sizes: list[int]) -> None:
+    rng = np.random.default_rng(8)
+    mu = np.zeros((len(sizes), P))
+    mu[-1, 0] = 3.0
+    x, s = _sample(rng, mu, sizes)
+    harm = _fit(x, s, robust=False)
+    last = s == f"S{len(sizes) - 1}"
+    target = np.average([x[s == k].mean(axis=0) for k in np.unique(s)], axis=0, weights=sizes)
+    assert _left(harm, x[last], s[last], target)[0] < 0.3
+
+
+def test_the_only_site_of_a_vendor_loses_its_large_offset() -> None:
+    rng = np.random.default_rng(9)
+    mu = np.zeros((5, 6))
+    mu[4] = 3.0
+    x, s = _sample(rng, mu, [250] * 4 + [10])
+    vendor = np.where(s == "S4", "B", "A")
+    harm = TohoHarmonizer(quantile_pre=False, robust=False, site_col=["vendor", "site_id"])
+    out = harm.fit(x, sites={"vendor": vendor, "site_id": s}).transform(x, sites={"vendor": vendor, "site_id": s})
+    assert np.max(np.abs(out[vendor == "B"].mean(axis=0) - out[vendor == "A"].mean(axis=0))) < 0.4
+
+
+def test_crossed_model_removes_the_offset_of_an_adapted_site() -> None:
+    rng = np.random.default_rng(10)
+    n_sites = 6
+    mu = rng.normal(0.0, 2.0, size=(n_sites, 5))
+    x, s = _sample(rng, np.zeros((n_sites, 5)), [150] * n_sites)
+    idx = np.array([int(name[1:]) for name in s])
+    # Scales that differ by site keep the site column in the covariance stages
+    x = mu[idx] + x * np.linspace(0.5, 2.0, n_sites)[idx][:, None]
+    coil = rng.choice(["c1", "c2"], size=len(s))
+    x[coil == "c2"] += 1.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", TohoRegimeWarning)
+        harm = TohoHarmonizer(quantile_pre=False, robust=False, site_col=["site", "coil"])
+        harm.fit(x, sites={"site": s, "coil": coil})
+        assert harm.multibatch_topology_ == "crossed_joint_mean" and "site" in harm.batch_stage_cols_
+        cal_coil = rng.choice(["c1", "c2"], size=300)
+        cal = 4.0 + rng.normal(size=(300, 5)) + (cal_coil == "c2")[:, None]
+        cal_sites = {"site": np.full(300, "N"), "coil": cal_coil}
+        out = harm.adapt_unseen_site(cal, batch_col="site", sites=cal_sites).transform(cal, sites=cal_sites)
+    assert np.max(np.abs(np.asarray(out).mean(axis=0) - x.mean(axis=0))) < 0.3
+
+
+@pytest.mark.parametrize("params", [{"quantile_pre": True}, {"heteroscedastic": True, "quantile_pre": False}])
+def test_no_mean_shrinkage_after_a_stage_that_removes_site_means(params: dict[str, Any]) -> None:
+    rng = np.random.default_rng(11)
+    x, s = _sample(rng, rng.normal(0.0, 3.0, size=(6, 5)), [100] * 5 + [4])
+    age = rng.uniform(20, 80, size=(len(s), 1))
+    with pytest.warns(TohoRegimeWarning, match="mean_shrinkage='eb' is not applied"):
+        harm = TohoHarmonizer(robust=False, **params).fit(x, sites=s, covars=age)
+    assert harm.bw_map_ is not None and harm.bw_map_.tau2_ is None and harm.mean_shrinkage == "eb"
+
+
+def test_small_site_that_the_quantile_stage_skips_loses_its_offset() -> None:
+    rng = np.random.default_rng(12)
+    mu = rng.normal(0.0, 3.0, size=(6, 5))
+    idx = np.repeat(np.arange(6), [200] * 5 + [10])
+    x = mu[idx] + rng.exponential(size=(len(idx), 5)) ** 1.5
+    s = np.array([f"S{i}" for i in idx])
+    rms = {}
+    for mode in ("eb", "none"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", TohoRegimeWarning)
+            harm = TohoHarmonizer(robust=False, mean_shrinkage=mode).fit(x, sites=s)  # type: ignore[arg-type]
+        assert harm.quantile_active_
+        rms[mode] = harm.transform(x, sites=s)
+    np.testing.assert_allclose(rms["eb"], rms["none"])
+
+
+def test_feature_that_is_constant_within_sites_does_not_disable_shrinkage() -> None:
+    rng = np.random.default_rng(13)
+    x, s = _sample(rng, np.zeros((6, 8)), [50] * 5 + [2])
+    per_site = {k: v for k, v in zip(np.unique(s), rng.normal(size=6), strict=True)}
+    x = np.column_stack([x, [per_site[k] / 3.0 for k in s]])
+    harm = _fit(x, s, robust=False)
+    assert harm.bw_map_ is not None and harm.bw_map_.tau2_ is not None
+    assert np.max(harm.bw_map_.tau2_[:8]) < 0.2
+
+
+def test_pooled_covariance_from_two_rows_does_not_destroy_an_adapted_site() -> None:
+    rng = np.random.default_rng(14)
+    x, s = _sample(rng, np.zeros((21, P)), [1] * 20 + [2])
+    cols = [f"f{j}" for j in range(P)]
+    df = pd.DataFrame(x, columns=cols).assign(site_id=s)
+    cal = rng.normal(size=(40, P))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", TohoRegimeWarning)
+        fed, _ = fit_federated(
+            {str(k): g for k, g in df.groupby("site_id")}, min_site_n=1, feature_cols=cols, quantile_pre=False
+        )
+    for harm in (_fit(x, s, robust=False), fed):
+        out = harm.adapt_unseen_site(cal, site_name="N").transform(cal, sites=np.full(40, "N"))
+        assert np.median([np.corrcoef(cal[:, j], np.asarray(out)[:, j])[0, 1] for j in range(P)]) > 0.9
+
+
+def test_site_export_has_no_variance_components() -> None:
+    rng = np.random.default_rng(15)
+    x, s = _sample(rng, rng.normal(size=(3, 4)), [30, 40, 50])
+    harm = _fit(x, s, robust=False)
+    assert harm.bw_map_ is not None and harm.bw_map_.sigma2_ is not None
+    bw = extract_site_harmonizer(harm, "S0").bw_map_
+    assert bw is not None and bw.sigma2_ is None and bw.tau2_ is None and bw.prior_mean_ is None

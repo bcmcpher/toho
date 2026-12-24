@@ -51,6 +51,8 @@ from toho.covariates import (
 )
 from toho.quantile import QuantileBarycenterMap, _enforce_strictly_increasing
 from toho.transport import (
+    _MIN_WITHIN_DF,
+    MEAN_SHRINKAGE_OFF_MESSAGE,
     BuresWassersteinMap,
     CovShrinkageMode,
     MeanShrinkageMode,
@@ -60,6 +62,7 @@ from toho.transport import (
     estimate_between_site_variance,
     shrink_site_mean,
     small_site_message,
+    stabilize_pooled_cov,
 )
 
 if TYPE_CHECKING:
@@ -960,6 +963,7 @@ def aggregate_round2_stats(
             * (float(n_within) / float(within_df))
             + 1e-4 * np.eye(n_p)
         )
+        cov_glob = stabilize_pooled_cov(cov_glob, within_df)
 
     site_means: dict[str, np.ndarray] = {}
     site_covs: dict[str, np.ndarray] = {}
@@ -1030,7 +1034,7 @@ def aggregate_round2_stats(
     )
     tau2 = (
         estimate_between_site_variance(site_means, site_counts, sigma2)
-        if mean_shrinkage == "eb" and within_df >= 1
+        if mean_shrinkage == "eb" and within_df >= _MIN_WITHIN_DF
         else None
     )
     if tau2 is not None:
@@ -1061,6 +1065,10 @@ def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHar
     knots, Monge-Brenier maps, or fit warnings, and removes the name of another site that was the
     `reference_site`. Preserves exact `transform()`,
     `inverse_transform()`, and `.toho` serialization for `site_id`.
+
+    The export also drops the between-site and within-site variances, so `adapt_unseen_site()` on it uses
+    the sample mean of a new site. It keeps pooled quantities (the target, the pooled covariance and the
+    residual scale). With very few sites, these still allow approximate conclusions about the others.
 
     Raises `ValueError` for a nested or longitudinal model. Those hold the statistics of other parent
     batches, or the IDs and effects of subjects at other sites, which this function cannot remove.
@@ -1096,6 +1104,8 @@ def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHar
     bw.site_blend_alphas_ = {s_key: bw.site_blend_alphas_[s_key]}
     if bw.reference_site is not None and bw.reference_site != s_key:
         bw.reference_site = None
+    # With 3 sites, the exact variances and the pooled mean give the means of the two other sites
+    bw.prior_mean_ = bw.tau2_ = bw.sigma2_ = None
 
     if scoped.quantile_map_ is not None:
         qm = scoped.quantile_map_
@@ -1401,6 +1411,10 @@ def fit_federated(
             r_sd = np.sqrt(np.maximum(sum_rq2 / n_tot_f - resid_mean**2, 0.0))
             resid_scale = np.where(r_sd > _EPS, r_sd, 1.0)
 
+    if quantile_active and mean_shrinkage == "eb" and small_msg is not None:
+        fit_warnings.append(MEAN_SHRINKAGE_OFF_MESSAGE)
+        warnings.warn(MEAN_SHRINKAGE_OFF_MESSAGE, TohoRegimeWarning, stacklevel=2)
+
     # Round 2: Local standardized Ledoit-Wolf + exact pooled global Ledoit-Wolf sufficient stats
     r2_stats: list[SiteRound2Stats] = []
     for s in ordered_sites:
@@ -1417,7 +1431,7 @@ def fit_federated(
         cov_shrinkage=cov_shrinkage,
         reference_site=reference_site,
         min_site_n=min_site_n,
-        mean_shrinkage=mean_shrinkage,
+        mean_shrinkage="none" if quantile_active else mean_shrinkage,
     )
 
     # Assemble standard TohoHarmonizer instance identical to pooled .fit()

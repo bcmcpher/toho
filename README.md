@@ -190,7 +190,7 @@ toho adapt --model cohort_model.toho --calibration new_site_cal.tsv --out-model 
 
 | Regime | Recommended Configuration |
 | :--- | :--- |
-| **Small-$N$ sites** ($\min_s n_s < 25$) | `quantile_pre=False` (or `"auto"`) + `cov_shrinkage="double"`. Shrunk means leave part of a small site's offset in place, so its site $\eta^2$ can rise while its error falls. Use `mean_shrinkage="none"` to remove the full sample offset. Sites with fewer than 5 rows give a warning. |
+| **Small-$N$ sites** ($\min_s n_s < 25$) | `quantile_pre=False` (or `"auto"`) + `cov_shrinkage="double"`. Shrunk means leave part of a small site's offset in place, so its site $\eta^2$ can rise while its error falls. Use `mean_shrinkage="none"` to remove the full sample offset. The shrinkage is not applied with an active quantile stage, `heteroscedastic=True` or a crossed multi-batch model. Sites with fewer than 5 rows give a warning. |
 | **Skewed / non-Gaussian features** ($\min_s n_s \ge 25$) | `quantile_pre="auto"` (skewness-aware `Shrink-Quantile + BW-OT`) |
 | **Heteroscedastic biological variance** (lifespan/sex) | Add `heteroscedastic=True` (`BW-OT-LS`) |
 | **Longitudinal / repeated measures** | Add `subject_col="subject_id"` (+ `lme_solver="reml"`, `random_slope_col="time"`) |

@@ -40,6 +40,7 @@ from toho.longitudinal import LMESolverMode, LongitudinalLMEEffects
 from toho.nuisance import ContinuousNuisanceModel, NuisanceAlphaMode
 from toho.quantile import QuantileBarycenterMap
 from toho.transport import (
+    MEAN_SHRINKAGE_OFF_MESSAGE,
     BuresWassersteinMap,
     CovShrinkageMode,
     MeanShrinkageMode,
@@ -421,7 +422,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
     mean_shrinkage : {"eb", "none"}, default="eb"
         `"eb"` shrinks each site mean toward the pooled mean (or the mean of its parent batch) by
         `tau2 / (tau2 + sigma2 / n_s)`, so a small site keeps the part of its offset that its rows
-        cannot support. It has no effect with fewer than 3 sites. `"none"` uses the sample mean.
+        cannot support. It has no effect with fewer than 3 sites, and it is not applied when an
+        earlier stage removes the site means (active quantile stage, `heteroscedastic=True`, or a
+        crossed multi-batch model). `"none"` uses the sample mean.
     reference_site : str or Mapping[str, str], optional
         Optional canonical training site onto which all other sites are mapped (leaving the
         reference site strictly invariant). In multi-batch mode, may be a mapping
@@ -1174,6 +1177,15 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         else:
             self.quantile_map_ = None
 
+        # Both stages remove the sample offset of each site, so the variance between the remaining site
+        # means is not that of the true offsets
+        mean_shrinkage = self.mean_shrinkage
+        if mean_shrinkage == "eb" and (self.heteroscedastic_active_ or self.quantile_active_):
+            mean_shrinkage = "none"
+            if small_msg is not None:
+                self.fit_warnings_.append(MEAN_SHRINKAGE_OFF_MESSAGE)
+                warnings.warn(MEAN_SHRINKAGE_OFF_MESSAGE, TohoRegimeWarning, stacklevel=2)
+
         # Standardize residuals strictly on training set before covariance estimation
         if use_robust:
             self.resid_mean_ = _huber_location(resid_tr, k=self.robust_huber_k)
@@ -1190,7 +1202,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.bw_map_ = BuresWassersteinMap(
             n_iter=self.barycenter_iter,
             cov_shrinkage=self.cov_shrinkage,
-            mean_shrinkage=self.mean_shrinkage,
+            mean_shrinkage=mean_shrinkage,
             reference_site=ref_site_str,
             robust=use_robust,
         ).fit(z_tr, sites_tr, parent_levels=parent_levels)
@@ -1435,6 +1447,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     stage_site_col,
                     nuisance=apply_nuis_here,
                     multibatch_strategy="hierarchical" if len(ch) > 1 else "auto",
+                    mean_shrinkage="none",  # the joint mean model has removed the site means
                 )
                 stage_sites_in: np.ndarray | dict[str, np.ndarray] = (
                     {c: batch_dict[c] for c in ch} if len(ch) > 1 else batch_dict[leaf]
