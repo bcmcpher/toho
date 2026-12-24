@@ -36,7 +36,13 @@ the item on the branch that fixes it.
 
 ## Housekeeping
 
-- [x] **`uv.lock` is out of date.** Fixed 2026-12-24. CI now runs `uv lock --check`.
+- [x] **`uv.lock` is out of date.** Fixed 2026-12-24. CI was removed on 2026-12-24, so check the lock file
+  by hand with `uv lock --check`.
+
+- [ ] **`test_site_export_names_nothing_from_elsewhere` fails on some platforms.** Found 2026-12-24. The case
+  `nested_longitudinal-True` failed on the GitHub runners, but the export looks correct locally. The test
+  searches the raw bytes for the vendor name `GE`. The probable cause is a chance match of these two
+  bytes in float data. This is not confirmed.
 
 - [ ] **The slide deck is not rebuilt after the latest changes.** Follow `docs/slides/README.md`. The
   output is not in git, so only changes to the scripts need a commit.
