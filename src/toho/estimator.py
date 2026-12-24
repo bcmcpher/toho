@@ -58,6 +58,7 @@ from toho.quantile import (
 from toho.serialization import PARAM_SPECS, read_model, write_model
 from toho.steps import (
     BatchRows,
+    RemoveJointMean,
     RemoveNuisance,
     Rows,
     RunStage,
@@ -707,6 +708,48 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             )
         return (resid_tr, c_tr, d_tr, site_intercepts)
 
+    def _resolve_robust(self, x_tr: np.ndarray, sites_tr: np.ndarray | None) -> bool:
+        """Decide whether to use robust estimates, and store the outlier statistics of the decision."""
+        if self.robust != "auto" and not isinstance(self.robust, bool):
+            raise ValueError(f"robust must be True, False, or 'auto'; got {self.robust!r}.")
+        frac, max_z = compute_robust_outlier_stats(x_tr, sites_tr)
+        self.robust_outlier_frac_ = frac
+        self.robust_max_z_ = max_z
+        self.robust_active_ = (frac >= 0.002 or max_z >= 10.0) if self.robust == "auto" else self.robust
+        return self.robust_active_
+
+    def _fit_nuisance_model(
+        self,
+        resid_tr: np.ndarray,
+        nuis_input: pd.DataFrame | np.ndarray,
+        c_tr: np.ndarray | None,
+        d_tr: np.ndarray | None,
+        groups: np.ndarray | None,
+    ) -> bool:
+        """Fit the nuisance model on residuals. Return False, and store nothing, if it has no columns."""
+        model = ContinuousNuisanceModel(
+            nuisance_cols=self.nuisance_cols,
+            nuisance_spline_cols=self.nuisance_spline_cols,
+            n_knots=self.n_knots,
+            ridge_alpha=self.nuisance_ridge_alpha,
+            orthogonalize_bio=self.orthogonalize_nuisance,
+            clip_quantiles=self.nuisance_clip_quantiles,
+        ).fit(resid_tr, nuis_input, c_tr, fit_only=d_tr, groups=groups)
+        if model.collinear_cols_:
+            msg = (
+                f"Nuisance columns {model.collinear_cols_} are collinear with the covariates, including "
+                f"fit_only_covar_cols {list(self.fit_only_covar_cols or [])}. Their separate effect cannot "
+                f"be estimated, so it is not removed."
+            )
+            self.fit_warnings_.append(msg)
+            warnings.warn(msg, TohoRegimeWarning, stacklevel=4)
+        if model.n_nuisance_features_ == 0:
+            return False
+        self.nuisance_model_ = model
+        self.nuisance_active_ = True
+        self.nuisance_alphas_ = model.alphas_
+        return True
+
     def _fit_single_site_core(
         self,
         x_tr: np.ndarray,
@@ -736,16 +779,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             warnings.warn(small_msg, TohoRegimeWarning, stacklevel=2)
 
         # Resolve robust estimation regime (auto-gated on gross training outlier rate/magnitude)
-        out_frac, max_rz = compute_robust_outlier_stats(x_tr, sites_tr)
-        self.robust_outlier_frac_ = out_frac
-        self.robust_max_z_ = max_rz
-        if self.robust == "auto":
-            use_robust = (out_frac >= 0.002) or (max_rz >= 10.0)
-        elif isinstance(self.robust, bool):
-            use_robust = self.robust
-        else:
-            raise ValueError(f"robust must be True, False, or 'auto'; got {self.robust!r}.")
-        self.robust_active_ = use_robust
+        use_robust = self._resolve_robust(x_tr, sites_tr)
 
         # Resolve quantile_pre sample-size regime guardrail (skewness check runs after Stage 1/1b/1c)
         q_rule = resolve_quantile_rule(
@@ -766,26 +800,10 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
 
         # Stage 1c (P3.1): Optional continuous nuisance / IQM removal before site-level OT
         if nuis_input is not None:
-            nuis_mod = ContinuousNuisanceModel(
-                nuisance_cols=self.nuisance_cols,
-                nuisance_spline_cols=self.nuisance_spline_cols,
-                n_knots=self.n_knots,
-                ridge_alpha=self.nuisance_ridge_alpha,
-                orthogonalize_bio=self.orthogonalize_nuisance,
-                clip_quantiles=self.nuisance_clip_quantiles,
-            ).fit(
-                resid_tr,
-                nuis_input,
-                c_tr,
-                fit_only=d_tr,
-                groups=nuis_groups_tr if nuis_groups_tr is not None else sites_tr,
-            )
-            self._warn_collinear_nuisance(nuis_mod)
-            if nuis_mod.n_nuisance_features_ > 0:
-                self.nuisance_model_ = nuis_mod
-                self.nuisance_active_ = True
-                self.nuisance_alphas_ = nuis_mod.alphas_
-                nuis_eff_tr = nuis_mod.predict_effect(nuis_input, c_tr, x_tr.shape[0], x_tr.shape[1])
+            groups = nuis_groups_tr if nuis_groups_tr is not None else sites_tr
+            if self._fit_nuisance_model(resid_tr, nuis_input, c_tr, d_tr, groups):
+                assert self.nuisance_model_ is not None
+                nuis_eff_tr = self.nuisance_model_.predict_effect(nuis_input, c_tr, *x_tr.shape)
                 if d_tr is None:
                     resid_tr = resid_tr - nuis_eff_tr
                 else:
@@ -921,6 +939,44 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         stage._is_stage = True
         return stage
 
+    def _fit_stage(
+        self,
+        x_cur: np.ndarray,
+        col: str | None,
+        parent_cols: list[str],
+        rows: BatchRows,
+        nuis_groups_tr: np.ndarray | None,
+        **overrides: Any,
+    ) -> np.ndarray:
+        """Fit and store one internal harmonizer, and return the harmonized training values.
+
+        The first stage also removes the nuisance effect.
+        """
+        nuisance = rows.nuisance if not self.batch_stages_ else None
+        stage = self._new_stage(
+            [*parent_cols, col] if col is not None and parent_cols else col,
+            nuisance=nuisance is not None,
+            **overrides,
+        )
+        step = RunStage(stage, col, parent_cols)
+        stage.fit(
+            x_cur,
+            sites=step.sites(rows.batches),
+            covars=rows.covars,
+            nuisance=nuisance,
+            nuisance_cv_groups=nuis_groups_tr if nuisance is not None else None,
+            subjects=rows.subjects,
+            random_slopes=rows.slopes,
+        )
+        stage.feature_cols_ = list(self.feature_cols_)
+        self.batch_stages_.append(stage)
+        self.batch_stage_cols_.append(col)
+        self.batch_stage_parent_cols_.append(parent_cols)
+        if col is not None:
+            self.batch_order_.append(col)
+            self.fit_warnings_.extend([f"[{col}] {w}" for w in stage.fit_warnings_])
+        return step.forward(x_cur, rows)
+
     def _fit_multibatch(
         self,
         x_tr: np.ndarray,
@@ -1035,8 +1091,11 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.batch_cols_ = list(batch_cols)
         self.batch_variance_history_ = [_measure_all_eta2(x_tr)]
 
-        x_cur = x_tr.copy()
-        nuis_applied = False
+        x_cur = x_tr.copy()  # row-major, also if X was a table; the order changes the rounding
+        # Every level is a training level, so the effect of each row is known
+        rows = BatchRows(
+            batch_dict, cov_input, nuis_input, subjs_tr, slopes_tr, usable=np.ones(len(x_tr), dtype=bool)
+        )
         min_eta2 = float(self.batch_min_eta2)
 
         if use_crossed_joint:
@@ -1044,18 +1103,19 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             self.multibatch_topology_ = "crossed_joint_mean"
             # Use the finest (leaf) column of every chain in the joint mean solve so design is full-rank
             joint_cols = [ch[-1] for ch in chains]
-            batch_df_tr = pd.DataFrame({col: batch_dict[col] for col in joint_cols})
             joint_mean_mod = ContinuousNuisanceModel(
                 nuisance_cols=joint_cols,
                 ridge_alpha=1e-4,
                 orthogonalize_bio=False,
-            ).fit(x_cur, batch_df_tr, c_protected, fit_only=c_fit_only)
-            mean_eff_tr = joint_mean_mod.predict_effect(
-                batch_df_tr, c_protected, x_tr.shape[0], x_tr.shape[1]
+            ).fit(
+                x_cur,
+                pd.DataFrame({col: batch_dict[col] for col in joint_cols}),
+                c_protected,
+                fit_only=c_fit_only,
             )
-            x_cur = x_cur - mean_eff_tr
+            x_cur = RemoveJointMean(joint_mean_mod, joint_cols, c_eval_enc).forward(x_cur, rows)
             self.joint_batch_mean_model_ = joint_mean_mod
-            self.joint_batch_mean_cols_ = list(joint_cols)
+            self.joint_batch_mean_cols_ = joint_cols
             self.batch_variance_history_.append(_measure_all_eta2(x_cur))
 
             # Dynamically evaluate Empirical-Bayes Wishart covariance relevance gamma on current
@@ -1088,7 +1148,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 remaining_chains.remove(ch)
 
                 leaf = ch[-1]
-                p_cols = ch[:-1]
                 self.batch_cov_relevances_[leaf] = gamma_c
                 if gamma_c < min_gamma and rem_eta2 < min_eta2:
                     self.batch_skipped_.append(leaf)
@@ -1098,45 +1157,15 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     )
                     continue
 
-                apply_nuis_here = (not nuis_applied) and (nuis_input is not None)
-                stage_site_col: str | list[str] = ch if len(ch) > 1 else leaf
-                stage = self._new_stage(
-                    stage_site_col,
-                    nuisance=apply_nuis_here,
+                x_cur = self._fit_stage(
+                    x_cur,
+                    leaf,
+                    ch[:-1],
+                    rows,
+                    nuis_groups_tr,
                     multibatch_strategy="hierarchical" if len(ch) > 1 else "auto",
                     mean_shrinkage="none",  # the joint mean model has removed the site means
                 )
-                stage_sites_in: np.ndarray | dict[str, np.ndarray] = (
-                    {c: batch_dict[c] for c in ch} if len(ch) > 1 else batch_dict[leaf]
-                )
-                stage.fit(
-                    x_cur,
-                    sites=stage_sites_in,
-                    covars=cov_input,
-                    nuisance=nuis_input if apply_nuis_here else None,
-                    nuisance_cv_groups=nuis_groups_tr if apply_nuis_here else None,
-                    subjects=subjs_tr,
-                    random_slopes=slopes_tr,
-                )
-                stage.feature_cols_ = list(self.feature_cols_)
-                x_cur_out = stage.transform(
-                    x_cur,
-                    sites=stage_sites_in,
-                    covars=cov_input,
-                    nuisance=nuis_input if apply_nuis_here else None,
-                    subjects=subjs_tr,
-                    random_slopes=slopes_tr,
-                )
-                assert isinstance(x_cur_out, np.ndarray)
-                x_cur = x_cur_out
-                if apply_nuis_here:
-                    nuis_applied = True
-
-                self.batch_stages_.append(stage)
-                self.batch_stage_cols_.append(leaf)
-                self.batch_stage_parent_cols_.append(p_cols)
-                self.batch_order_.append(leaf)
-                self.fit_warnings_.extend([f"[{leaf}] {w}" for w in stage.fit_warnings_])
                 self.batch_variance_history_.append(_measure_all_eta2(x_cur))
         else:
             # --- Case C: Explicit Sequential Multi-Batch (OPNested-style) ---
@@ -1161,56 +1190,14 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     )
                     continue
 
-                apply_nuis_here = (not nuis_applied) and (nuis_input is not None)
-                stage = self._new_stage(
-                    chosen, nuisance=apply_nuis_here, reference_site=ref_map.get(chosen)
+                x_cur = self._fit_stage(
+                    x_cur, chosen, [], rows, nuis_groups_tr, reference_site=ref_map.get(chosen)
                 )
-                stage.fit(
-                    x_cur,
-                    sites=batch_dict[chosen],
-                    covars=cov_input,
-                    nuisance=nuis_input if apply_nuis_here else None,
-                    nuisance_cv_groups=nuis_groups_tr if apply_nuis_here else None,
-                    subjects=subjs_tr,
-                    random_slopes=slopes_tr,
-                )
-                stage.feature_cols_ = list(self.feature_cols_)
-                x_cur_out = stage.transform(
-                    x_cur,
-                    sites=batch_dict[chosen],
-                    covars=cov_input,
-                    nuisance=nuis_input if apply_nuis_here else None,
-                    subjects=subjs_tr,
-                    random_slopes=slopes_tr,
-                )
-                assert isinstance(x_cur_out, np.ndarray)
-                x_cur = x_cur_out
-                if apply_nuis_here:
-                    nuis_applied = True
-
-                self.batch_stages_.append(stage)
-                self.batch_stage_cols_.append(chosen)
-                self.batch_stage_parent_cols_.append([])
-                self.batch_order_.append(chosen)
-                self.fit_warnings_.extend([f"[{chosen}] {w}" for w in stage.fit_warnings_])
                 self.batch_variance_history_.append(_measure_all_eta2(x_cur))
 
-        # If every batch covariance stage was skipped but continuous nuisance was requested, run site-ID-free nuisance
-        if (not nuis_applied) and (nuis_input is not None):
-            stage = self._new_stage(None, nuisance=True)
-            stage.fit(
-                x_cur,
-                covars=cov_input,
-                nuisance=nuis_input,
-                nuisance_cv_groups=nuis_groups_tr,
-                subjects=subjs_tr,
-                random_slopes=slopes_tr,
-            )
-            stage.feature_cols_ = list(self.feature_cols_)
-            self.batch_stages_.append(stage)
-            self.batch_stage_cols_.append(None)
-            self.batch_stage_parent_cols_.append([])
-            nuis_applied = True
+        # If every batch column was skipped, a stage without sites removes the nuisance effect
+        if nuis_input is not None and not self.batch_stages_:
+            self._fit_stage(x_cur, None, [], rows, nuis_groups_tr)
 
         # Summary fitted attributes for API uniformity
         self.use_longitudinal_ = subjs_tr is not None
@@ -1364,37 +1351,15 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             self.has_site_ = False
 
             dummy_sites = np.full(x_work.shape[0], "__global__", dtype=object).astype(str)
-            out_frac_sf, max_rz_sf = compute_robust_outlier_stats(x_work, None)
-            self.robust_outlier_frac_ = out_frac_sf
-            self.robust_max_z_ = max_rz_sf
-            if self.robust == "auto":
-                use_robust_sf = (out_frac_sf >= 0.002) or (max_rz_sf >= 10.0)
-            elif isinstance(self.robust, bool):
-                use_robust_sf = self.robust
-            else:
-                raise ValueError(f"robust must be True, False, or 'auto'; got {self.robust!r}.")
-            self.robust_active_ = use_robust_sf
-
+            use_robust_sf = self._resolve_robust(x_work, None)
             resid_tr, c_tr, d_tr, _ = self._fit_effects(
                 x_work, dummy_sites, inputs.covars, inputs.subjects, inputs.slopes, robust=use_robust_sf
             )
 
-            nuis_only = ContinuousNuisanceModel(
-                nuisance_cols=self.nuisance_cols,
-                nuisance_spline_cols=self.nuisance_spline_cols,
-                n_knots=self.n_knots,
-                ridge_alpha=self.nuisance_ridge_alpha,
-                orthogonalize_bio=self.orthogonalize_nuisance,
-                clip_quantiles=self.nuisance_clip_quantiles,
-            ).fit(resid_tr, inputs.nuisance, c_tr, fit_only=d_tr, groups=nuis_groups_tr)
-            self._warn_collinear_nuisance(nuis_only)
-            if nuis_only.n_nuisance_features_ == 0:
+            if not self._fit_nuisance_model(resid_tr, inputs.nuisance, c_tr, d_tr, nuis_groups_tr):
                 raise ValueError(
                     "Site-ID-free mode (site_col=None) encoded 0 nuisance features; check nuisance_cols / nuisance."
                 )
-            self.nuisance_model_ = nuis_only
-            self.nuisance_active_ = True
-            self.nuisance_alphas_ = nuis_only.alphas_
             self.is_fitted_ = True
             return self
 
@@ -1532,17 +1497,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             jacobian=lambda r: inverse_jacobian(self, r, part),
         )
         return replace(rows, subject=subject)
-
-    def _warn_collinear_nuisance(self, model: ContinuousNuisanceModel) -> None:
-        """Warn that a nuisance effect was left in the data, because covariates explain its column."""
-        if model.collinear_cols_:
-            msg = (
-                f"Nuisance columns {model.collinear_cols_} are collinear with the covariates, including "
-                f"fit_only_covar_cols {list(self.fit_only_covar_cols or [])}. Their separate effect cannot "
-                f"be estimated, so it is not removed."
-            )
-            self.fit_warnings_.append(msg)
-            warnings.warn(msg, TohoRegimeWarning, stacklevel=4)
 
     def _fit_only_effect(
         self, cov_input: pd.DataFrame | np.ndarray | None, n_rows: int
