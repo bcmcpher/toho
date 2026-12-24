@@ -24,7 +24,7 @@ from scipy import linalg
 from sklearn.covariance import LedoitWolf
 
 from toho.covariates import CovariateDesignEncoder, _is_categorical_series
-from toho.transport import _eigh_thread_context
+from toho.transport import blas_thread_limit
 
 _EPS = 1e-10
 _GCV_GRID = np.logspace(-2.0, 5.0, 29, dtype=np.float64)
@@ -137,7 +137,7 @@ def _fit_ridge_svd_gcv(
             np.full(p, np.inf, dtype=np.float64),
         )
 
-    with _eigh_thread_context(min(n, k)):
+    with blas_thread_limit(min(n, k)):
         u, s, vt = np.linalg.svd(m_orth, full_matrices=False)
     # Drop numerically zero singular directions
     tol = float(s[0]) * max(n, k) * 1e-12 if len(s) > 0 else 0.0
@@ -183,7 +183,7 @@ def _fit_ridge_svd_gcv(
                 # Exact downdated K x K normal-equation eigh per fold (10-20x faster than N x K SVD)
                 g_full = m_orth.T @ m_orth  # (k, k)
                 b_full = m_orth.T @ y_centered  # (k, p)
-                with _eigh_thread_context(k):
+                with blas_thread_limit(k):
                     for va_mask in fold_masks:
                         m_va = m_orth[va_mask]
                         y_va = y_centered[va_mask]
@@ -211,7 +211,7 @@ def _fit_ridge_svd_gcv(
                             pred_va = mvf @ (inv_f[:, None] * vbf)
                             cv_sse[g_i] += np.sum((y_va - pred_va) ** 2, axis=0)
             else:
-                with _eigh_thread_context(n):
+                with blas_thread_limit(n):
                     for va_mask in fold_masks:
                         tr_mask = ~va_mask
                         m_sub = m_orth[tr_mask]
@@ -494,7 +494,7 @@ class ContinuousNuisanceModel:
                 self.n_nuisance_features_, dtype=np.float64
             )
             cov_m = 0.5 * (cov_m + cov_m.T)
-            with _eigh_thread_context(self.n_nuisance_features_):
+            with blas_thread_limit(self.n_nuisance_features_):
                 eigvals, eigvecs = linalg.eigh(cov_m)
             inv_eigs = 1.0 / np.maximum(eigvals, 1e-6)
             cov_m_inv = (eigvecs * inv_eigs[None, :]) @ eigvecs.T

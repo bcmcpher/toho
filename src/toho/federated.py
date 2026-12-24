@@ -56,8 +56,8 @@ from toho.transport import (
     BuresWassersteinMap,
     CovShrinkageMode,
     MeanShrinkageMode,
-    _eigh_thread_context,
     _monge_brenier_pair,
+    blas_thread_limit,
     compute_bures_wasserstein_barycenter,
     estimate_between_site_variance,
     shrink_site_mean,
@@ -1014,7 +1014,7 @@ def aggregate_round2_stats(
 
     site_maps: dict[str, np.ndarray] = {}
     site_inv_maps: dict[str, np.ndarray] = {}
-    with _eigh_thread_context(n_p):
+    with blas_thread_limit(n_p):
         for s in uniq_sites:
             if reference_site is not None and s == reference_site:
                 a_s = np.eye(n_p, dtype=np.float64)

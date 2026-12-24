@@ -17,7 +17,7 @@ Input X (N × P), site s, optional covariates C, optional subject u
   │     • Cross-sectional: Ridge-OLS joint fit of [Site_OH | C (numeric + one-hot cat + cubic B-splines)]
   │                        -> subtract C·β̂
   │     • Longitudinal:    Adaptive 2-pass ridge-BLUP LME [Site_OH | C | Subject_u] -> subtract C·β̂ + û_i
-  │                        (unseen test subjects strictly receive û = 0)
+  │                        (û_i of a new subject is predicted from its own rows)
   │
   ├─► [Stage 2] Optional Marginal Quantile Alignment (auto-enabled when min(n_site) >= 25)
   │     • Raw Quantile W1:    Monotone piecewise-linear map q_{s,p} -> q̄_p (IQR-bounded tail slope)
@@ -34,7 +34,7 @@ Input X (N × P), site s, optional covariates C, optional subject u
   │     • Unique SPD map A_s = Σ̃_s^{-1/2} (Σ̃_s^{1/2} B Σ̃_s^{1/2})^{1/2} Σ̃_s^{-1/2}
   │     • Transport: Z_harm = μ_target + (Z - μ̂_s) A_s^T
   │
-  └─► [Restore] Invert scaling and add back biological effects C·β̂ (+ returning subject û_i)
+  └─► [Restore] Invert scaling and add back biological effects C·β̂ (+ subject effect û_i)
 ```
 
 ### Summary of Core Variants

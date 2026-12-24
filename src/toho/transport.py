@@ -160,7 +160,7 @@ def _robust_location_and_lw_cov(
 
     weights = np.ones(n, dtype=np.float64)
     cov = np.eye(n_p, dtype=np.float64)
-    ctx = _eigh_thread_context(n_p) if use_thread_context else nullcontext()
+    ctx = blas_thread_limit(n_p) if use_thread_context else nullcontext()
     with ctx:
         for _ in range(max(1, int(max_iter))):
             w_sum = max(float(np.sum(weights)), 1e-12)
@@ -247,8 +247,8 @@ def compute_batch_cov_relevance(
     return float(np.clip((d_obs - e_noise) / (d_obs + 1e-12), 0.0, 1.0))
 
 
-def _eigh_thread_context(dim: int) -> AbstractContextManager[Any]:
-    """Bound BLAS threads during small/medium symmetric eigendecompositions to avoid oversubscription."""
+def blas_thread_limit(dim: int) -> AbstractContextManager[Any]:
+    """Bound BLAS threads during many small/medium matrix operations to avoid oversubscription."""
     try:
         from threadpoolctl import threadpool_limits  # type: ignore[import-untyped]
     except Exception:
@@ -330,7 +330,7 @@ def monge_brenier_map(
         `A = Sigma_s^{-1/2} (Sigma_s^{1/2} Sigma_t Sigma_s^{1/2})^{1/2} Sigma_s^{-1/2}`
     which satisfies `A Sigma_s A = Sigma_t` and minimizes `E[||Z - A Z||_2^2]`.
     """
-    with _eigh_thread_context(source_cov.shape[0]):
+    with blas_thread_limit(source_cov.shape[0]):
         a_mat, _ = _monge_brenier_pair(source_cov, target_cov, floor=floor)
     return a_mat
 
@@ -374,7 +374,7 @@ def compute_bures_wasserstein_barycenter(
 
     last_delta = 0.0
     tol_f = max(0.0, float(tol))
-    with _eigh_thread_context(n_p):
+    with blas_thread_limit(n_p):
         for _ in range(max(1, int(n_iter))):
             prev = bary_cov
             b_sq, b_inv = sym_psd_sqrt(bary_cov, floor=floor)
@@ -508,7 +508,7 @@ class BuresWassersteinMap:
         n_tr, n_p = z_tr.shape
         # Hoist single BLAS thread context across global/site/parent covariance fits to avoid
         # repeated threadpoolctl /proc/self/maps scans per site.
-        with _eigh_thread_context(n_p):
+        with blas_thread_limit(n_p):
             # Precompute per-site location and raw/LW covariance once (reused in hierarchical ANOVA & final blend)
             site_means: dict[str, np.ndarray] = {}
             site_raw_covs: dict[str, np.ndarray | None] = {}
@@ -923,7 +923,7 @@ class BuresWassersteinMap:
                         prior_mean = self.parent_means_[ell][str(pkey)]
                     break
 
-        with _eigh_thread_context(n_p):
+        with blas_thread_limit(n_p):
             if self.robust:
                 mu_s, cov_rob = _robust_location_and_lw_cov(
                     z_arr,
