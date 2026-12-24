@@ -1,6 +1,6 @@
 # Audit validity for repeated measures
 
-Status: implemented (2026-12-24)
+Status: implemented and merged to `main`, 2026-12-24
 
 ## Problem
 

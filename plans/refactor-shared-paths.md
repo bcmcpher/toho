@@ -1,6 +1,6 @@
 # Refactor 1: shared residualization and parameter paths
 
-Status: implemented on branch `plan/refactor-shared-paths`. See [As built](#as-built).
+Status: implemented and merged to `main`. See [As built](#as-built).
 
 ## Problem
 

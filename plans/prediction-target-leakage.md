@@ -1,6 +1,6 @@
 # Prediction-target leakage
 
-Status: implemented on branch `plan/prediction-target-leakage`
+Status: implemented and merged to `main`
 
 ## Problem
 

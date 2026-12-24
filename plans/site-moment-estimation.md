@@ -1,6 +1,6 @@
 # Site mean and covariance estimation
 
-Status: implemented
+Status: implemented and merged to `main`
 
 ## Problem
 

@@ -1,6 +1,6 @@
 # Federated disclosure and equivalence
 
-Status: implemented on `plan/federated-disclosure`
+Status: implemented and merged to `main`
 
 ## Problem
 

@@ -1,7 +1,6 @@
 # Refactor 2: stage structure
 
-Status: planned on `plan/refactor-stage-structure`, 2026-12-24. Waits for sign-off on the
-[decisions](#decisions).
+Status: implemented on `plan/refactor-stage-structure`, 2026-12-24. See [As built](#as-built).
 
 ## Problem
 
@@ -133,3 +132,25 @@ These change output on purpose, so they come after the refactor is shown to chan
   fails, restore the old order of operations. Do not raise the limit.
 - Warnings from `fit` about small sites point to `estimator.py`, not to the line of the user. The
   refactor keeps this, because it must change nothing. It can be fixed later.
+
+## As built
+
+- `estimator.py` has 2,103 lines instead of 3,487. The rest is in `inputs.py`, `steps.py`,
+  `serialization.py`, `table.py` and `_warnings.py`.
+- The refactor changed nothing in the comparison: 46 of 46 modes gave a difference of 0.0 from `main`,
+  with the same messages, warning files and metadata. `.joblib` files from `main` also gave the same
+  output, and so did 149 `.toho` files from the eight older schema versions.
+- One warning location changed. For six old crossed or sequential files, the warning about an earlier
+  version of `toho` now points to the caller instead of `estimator.py`.
+- The solver for the effects of new subjects receives the site steps (3 to 8), not steps 2 to 8. The
+  nuisance offset is handled apart. This keeps the results exact.
+- `harmonize_table` can no longer be imported from `toho.estimator`. Import it from `toho`.
+- The code review found one error: `feature_cols` as a pandas Index or a NumPy array made `fit` fail.
+  The comparison did not show it, because all its modes use a list. A test now covers it.
+- Correction 1 (knot spread) changes the output of calibrated sites in models with an active quantile
+  stage, which are 38 of the 46 modes. The output after `fit` is the same as before. It also changes
+  rows at other sites if a new subject has rows at a calibrated site too, because one effect is
+  estimated from all rows of the subject. In the comparison, this was at most 0.08.
+- Correction 2 (old knots) changes none of the 46 modes, because each replaced site there has enough
+  rows. A test compares `overwrite=True` with the same rows under a new name, for five model types.
+  It fails without the correction.
