@@ -246,3 +246,151 @@ def test_federated_npz_stats_file_exchange_round_trip(tmp_path: Path) -> None:
     bw_fed = aggregate_round2_stats(r2_loaded)
     assert bw_fed.is_fitted_
     assert sorted(bw_fed.site_maps_.keys()) == ["Site_0", "Site_1", "Site_2"]
+
+
+def test_federated_rejects_a_covariate_with_different_types_between_sites() -> None:
+    coh = simulate_cohort(n_sites=3, n_features=4, n_train_per_site=40, n_test_per_site=5, seed=705)
+    tables = _split_by_site(coh.train_df)
+    for i, tbl in enumerate(tables.values()):
+        is_patient = np.arange(len(tbl)) % 2
+        tbl["dx"] = is_patient if i == 1 else np.where(is_patient, "pat", "ctl")
+    with pytest.raises(ValueError, match=r"\['dx'\].*'Site_0' and 'Site_1'"):
+        fit_federated(tables, feature_cols=coh.feature_cols, covar_cols=["dx"])
+
+
+def _case_mix_cohort(n_per_site: int = 520, seed: int = 0) -> tuple[pd.DataFrame, list[str]]:
+    """Return three sites with skewed features and 20%, 50% and 80% patients."""
+    rng = np.random.default_rng(seed)
+    fcols = [f"f{j}" for j in range(5)]
+    parts: list[pd.DataFrame] = []
+    for i, share in enumerate([0.2, 0.5, 0.8]):
+        patient = rng.random(n_per_site) < share
+        age = rng.uniform(20.0, 70.0, n_per_site)
+        x = rng.gamma(2.0, 1.0, (n_per_site, 5)) ** (1.0 + 0.3 * i) + i + 0.03 * age[:, None]
+        x += 0.8 * patient[:, None] * np.linspace(0.0, 2.0, 5)
+        parts.append(
+            pd.DataFrame(x, columns=fcols).assign(
+                site_id=f"S{i}",
+                age=age,
+                sex=rng.choice(["F", "M"], n_per_site),
+                dx=np.where(patient, "pat", "ctl"),
+                score=2.0 * patient + rng.normal(size=n_per_site),
+            )
+        )
+    return (pd.concat(parts, ignore_index=True), fcols)
+
+
+def _values(model: TohoHarmonizer, df: pd.DataFrame, fcols: list[str]) -> np.ndarray:
+    out = model.transform(df)
+    assert isinstance(out, pd.DataFrame)
+    return out[fcols].to_numpy(dtype=np.float64)
+
+
+@pytest.mark.parametrize("quantile_pre", [False, True, "auto"])
+@pytest.mark.parametrize("reference_site", [None, "S1"])
+@pytest.mark.parametrize("covar_cols", [None, ["sex", "age"]])
+def test_federated_fit_only_covariates_equal_pooled_fit(
+    tmp_path: Path,
+    quantile_pre: bool | Literal["auto"],
+    reference_site: str | None,
+    covar_cols: list[str] | None,
+) -> None:
+    df, fcols = _case_mix_cohort()
+    spline_cols = ["age"] if covar_cols else None
+    pooled = TohoHarmonizer(
+        feature_cols=fcols,
+        covar_cols=covar_cols,
+        spline_cols=spline_cols,
+        fit_only_covar_cols=["dx", "score"],
+        quantile_pre=quantile_pre,
+        reference_site=reference_site,
+        robust=False,
+    ).fit(df)
+    fed, _ = TohoHarmonizer.fit_federated(
+        _split_by_site(df),
+        feature_cols=fcols,
+        covar_cols=covar_cols,
+        spline_cols=spline_cols,
+        fit_only_covar_cols=["dx", "score"],
+        quantile_pre=quantile_pre,
+        reference_site=reference_site,
+        spline_bounds={"age": (df["age"].min(), df["age"].max())} if spline_cols else None,
+    )
+    assert fed.quantile_active_ == pooled.quantile_active_
+    assert (fed.beta_ is None) == (covar_cols is None)
+    assert fed.fit_only_beta_ is not None and pooled.fit_only_beta_ is not None
+    np.testing.assert_allclose(fed.fit_only_beta_, pooled.fit_only_beta_, atol=1e-10)
+
+    new, _ = _case_mix_cohort(n_per_site=40, seed=1)
+    expected = _values(pooled, new, fcols)
+    np.testing.assert_allclose(_values(fed, new, fcols), expected, atol=1e-10)
+
+    # The label is not used, and can be absent
+    without = new.drop(columns=["dx", "score"])
+    flipped = new.assign(dx=np.where(new["dx"] == "pat", "ctl", "pat"))
+    assert np.array_equal(_values(fed, without, fcols), _values(fed, new, fcols))
+    assert np.array_equal(_values(fed, flipped, fcols), _values(fed, new, fcols))
+
+    fed.save(tmp_path / "fed.toho")
+    loaded = TohoHarmonizer.load(tmp_path / "fed.toho")
+    np.testing.assert_allclose(_values(loaded, new, fcols), expected, atol=1e-10)
+
+    cal = new[new["site_id"] == "S2"].assign(site_id="S9").reset_index(drop=True)
+    adapted = [m.adapt_unseen_site(cal, site_name="S9") for m in (pooled, fed, loaded)]
+    for model in adapted[1:]:
+        np.testing.assert_allclose(_values(model, cal, fcols), _values(adapted[0], cal, fcols), atol=1e-10)
+
+    export = extract_site_harmonizer(fed, "S0")
+    assert export.fit_only_beta_ is None and export.fit_only_encoder_ is None
+
+
+def test_federated_fit_only_covariates_are_checked() -> None:
+    df, fcols = _case_mix_cohort(n_per_site=60)
+    tables = _split_by_site(df)
+
+    rare = {s: t.copy() for s, t in tables.items()}
+    rare["S0"]["dx"] = np.where(np.arange(60) < 2, "pat", "ctl")
+    with pytest.raises(ValueError, match="category 'pat' of covariate 'dx'"):
+        fit_federated(rare, feature_cols=fcols, fit_only_covar_cols=["dx"])
+
+    far = {s: t.copy() for s, t in tables.items()}
+    far["S0"].loc[0, "score"] = 1e4
+    with pytest.raises(ValueError, match="covariate 'score' singles out 1"):
+        fit_federated(far, feature_cols=fcols, covar_cols=["sex"], fit_only_covar_cols=["score"])
+
+    by_site = {s: t.assign(dx="pat" if s == "S0" else "ctl") for s, t in tables.items()}
+    with pytest.raises(ValueError, match="dx"):
+        fit_federated(by_site, feature_cols=fcols, fit_only_covar_cols=["dx"])
+
+    mixed = {s: t.copy() for s, t in tables.items()}
+    mixed["S1"]["dx"] = (mixed["S1"]["dx"] == "pat").astype(int)
+    with pytest.raises(ValueError, match="same coding"):
+        fit_federated(mixed, feature_cols=fcols, fit_only_covar_cols=["dx"])
+
+    with pytest.raises(ValueError, match="cannot also be in covar_cols"):
+        fit_federated(tables, feature_cols=fcols, covar_cols=["dx"], fit_only_covar_cols=["dx"])
+
+    arrays = {s: (t[fcols].to_numpy(), None) for s, t in tables.items()}
+    with pytest.raises(ValueError, match="must be a DataFrame"):
+        fit_federated(arrays, fit_only_covar_cols=["dx"])
+
+
+def test_federated_fit_only_covariate_with_one_category() -> None:
+    df, fcols = _case_mix_cohort(n_per_site=60)
+    df["dx"] = "ctl"
+    kwargs = {"feature_cols": fcols, "fit_only_covar_cols": ["dx"]}
+    fed, _ = fit_federated(_split_by_site(df), **kwargs)
+    pooled = TohoHarmonizer(robust=False, quantile_pre=False, **kwargs).fit(df)
+    assert fed.fit_only_beta_ is not None and fed.fit_only_beta_.shape == (0, 5)
+    np.testing.assert_allclose(_values(fed, df, fcols), _values(pooled, df, fcols), atol=1e-10)
+
+
+@pytest.mark.parametrize("missing", ["S0", "S2"])
+def test_federated_arrays_need_covariates_at_all_sites(missing: str) -> None:
+    df, fcols = _case_mix_cohort(n_per_site=60)
+    arrays = {
+        s: (t[fcols].to_numpy(), None if s == missing else t[["age"]].to_numpy())
+        for s, t in _split_by_site(df).items()
+    }
+    with pytest.raises(ValueError, match=rf"Sites \['{missing}'\] have no covariates"):
+        fit_federated(arrays)

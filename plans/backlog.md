@@ -10,11 +10,8 @@ the item on the branch that fixes it.
   `fit(X, y)` raises an error that names the column, for tables and arrays. A target that is only
   derived from a nuisance column is not detected, as for covariates.
 
-- [ ] **`fit_federated` has no `fit_only_covar_cols`.** A federated user cannot protect a diagnosis
-  that differs between sites without the risk of label leakage. Needs a spec, because the sites must
-  send more statistics and the disclosure checks must cover them.
-  - Start: `federated.py`, and `_fit_only_effect` in `estimator.py`.
-  - Done when: pooled and federated fits agree within the tolerance of the existing federated tests.
+- [x] **`fit_federated` has no `fit_only_covar_cols`.** Fixed 2026-12-24. The pooled and federated fits
+  agree within 1e-10. See [the plan](federated-fit-only-covariates.md).
 
 - [ ] **`mean_shrinkage="eb"` is off for some models.** These are models with an active heteroscedastic
   or quantile stage, and crossed models. An earlier stage has removed the full site means there, so

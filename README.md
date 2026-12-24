@@ -80,7 +80,8 @@ Use `fit_only_covar_cols` for the target:
 - `adapt_unseen_site()` uses these columns if the calibration data have them. It warns, and uses the
   training average, if a value is missing or was not seen in `fit()`.
 - A model from `extract_site_harmonizer()` does not contain the effect of these columns.
-- `fit_federated()` does not support `fit_only_covar_cols`.
+- `fit_federated()` accepts these columns if each site table is a DataFrame. Each site then sends its
+  number of patients and the cross-products of the diagnosis (see the federated section).
 
 
 #### Input checks
@@ -179,6 +180,7 @@ fed_harm, report = TohoHarmonizer.fit_federated(
     site_col="site_id",
     covar_cols=["age", "sex"],
     spline_cols=["age"],
+    fit_only_covar_cols=["diagnosis"],  # optional: a prediction target, never used in transform()
     quantile_pre="auto",
     min_site_n=5,  # smallest site
     min_cell_n=5,  # smallest group that a covariate may single out
@@ -189,7 +191,8 @@ harm_a = extract_site_harmonizer(fed_harm, "Hospital_A")
 ```
 
 **What a site sends:** the number of rows, the category names and the spline bounds; the sums of the
-features and their squares, the covariate means, and the cross-products of covariates and features;
+features and their squares, the covariate means, and the cross-products of covariates and features
+(all including `fit_only_covar_cols`);
 the mean, covariance, scatter and fourth-order norm of the standardized residuals. With an active
 quantile stage, it also sends a few quantiles per feature, the mean skewness, and the sums of the
 aligned residuals and their squares.
@@ -210,6 +213,8 @@ aligned residuals and their squares.
 
 - The difference between two fits, with and without a person, gives the data of that person.
 - The cross-products give the size of each combination of two categories, however small.
+  With a diagnosis, this includes the number of male patients at a site, even if it is one.
+- The cross-products give the mean features of each category at each site, such as those of the patients.
 - The statistics of a site with few rows and many features constrain its rows strongly.
 - A quantile can be the exact value of one person.
 - The coordinator sees the statistics of each site separately.

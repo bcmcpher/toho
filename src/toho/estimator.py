@@ -2024,6 +2024,7 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         site_col: str = "site_id",
         covar_cols: Sequence[str] | None = None,
         spline_cols: Sequence[str] | None = None,
+        fit_only_covar_cols: Sequence[str] | None = None,
         quantile_pre: bool | Literal["auto"] = False,
         quantile_auto_min_n: int = 25,
         quantile_auto_min_skew: float = 0.35,
@@ -2044,8 +2045,8 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         """Fit a `TohoHarmonizer` from the summary statistics of each site. Experimental.
 
         Convenience classmethod delegating to `toho.federated.fit_federated()`. The docstring of
-        `toho.federated` lists what a site sends and the remaining privacy risks. It does not support
-        `fit_only_covar_cols`: do not list a prediction target in `covar_cols` or `spline_cols`.
+        `toho.federated` lists what a site sends and the remaining privacy risks. Put a
+        prediction target in `fit_only_covar_cols`, not in `covar_cols` or `spline_cols`.
 
         Parameters
         ----------
@@ -2074,6 +2075,7 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
             site_col=site_col,
             covar_cols=covar_cols,
             spline_cols=spline_cols,
+            fit_only_covar_cols=fit_only_covar_cols,
             quantile_pre=quantile_pre,
             quantile_auto_min_n=quantile_auto_min_n,
             quantile_auto_min_skew=quantile_auto_min_skew,
