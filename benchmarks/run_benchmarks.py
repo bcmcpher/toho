@@ -3,7 +3,9 @@
 Usage:
     python -m benchmarks.run_benchmarks --suite all
     python -m benchmarks.run_benchmarks --suite b1,b3,b8 --quick --out benchmarks/baseline_v01.json
-    python -m benchmarks.run_benchmarks --suite all --compare benchmarks/baseline_v01.json
+    python -m benchmarks.run_benchmarks --suite b1,b3,b8 --quick --compare benchmarks/baseline_v01.json
+
+A comparison needs the same `--quick` setting as the baseline.
 """
 
 from __future__ import annotations
@@ -602,6 +604,30 @@ def run_b6_federated_equivalence(*, quick: bool = False) -> list[dict[str, Any]]
     return rows
 
 
+def _profile_fit_transform(
+    harm_kwargs: dict[str, Any], x: np.ndarray, keys: dict[str, np.ndarray], *, n_transform: int = 1000
+) -> dict[str, float]:
+    """Time fit/transform untraced, then repeat under tracemalloc (which slows allocation) for peak memory."""
+    x_te = x[:n_transform]
+    keys_te = {k: v[:n_transform] for k, v in keys.items()}
+
+    t0 = time.perf_counter()
+    harm = TohoHarmonizer(**harm_kwargs).fit(x, **keys)
+    t1 = time.perf_counter()
+    harm.transform(x_te, **keys_te)
+    t2 = time.perf_counter()
+
+    tracemalloc.start()
+    TohoHarmonizer(**harm_kwargs).fit(x, **keys).transform(x_te, **keys_te)
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    return {
+        "fit_ms": (t1 - t0) * 1000.0,
+        "transform_ms": (t2 - t1) * 1000.0,
+        "peak_mb": peak_bytes / (1024.0 * 1024.0),
+    }
+
+
 def run_b8_scaling_profile(*, quick: bool = False) -> list[dict[str, Any]]:
     """B8: Cross-sectional and longitudinal fit/transform latency & peak Python memory profile."""
     rng = np.random.default_rng(88)
@@ -617,25 +643,13 @@ def run_b8_scaling_profile(*, quick: bool = False) -> list[dict[str, Any]]:
         sites = np.array([f"S{i % n_sites}" for i in range(n_rows)])
         covs = rng.normal(size=(n_rows, 4))
 
-        tracemalloc.start()
-        t0 = time.perf_counter()
-        harm = TohoHarmonizer(quantile_pre="auto").fit(x, sites=sites, covars=covs)
-        fit_ms = (time.perf_counter() - t0) * 1000.0
-        t1 = time.perf_counter()
-        _ = harm.transform(
-            x[: min(n_rows, 1000)], sites=sites[: min(n_rows, 1000)], covars=covs[: min(n_rows, 1000)]
-        )
-        tr_ms = (time.perf_counter() - t1) * 1000.0
-        _, peak_bytes = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
+        prof = _profile_fit_transform({"quantile_pre": "auto"}, x, {"sites": sites, "covars": covs})
 
         rows.append(
             {
                 "mode": "cross-sectional",
                 "shape": f"N={n_rows}, P={n_feat}, S={n_sites}",
-                "fit_ms": fit_ms,
-                "transform_ms": tr_ms,
-                "peak_mb": peak_bytes / (1024.0 * 1024.0),
+                **prof,
             }
         )
 
@@ -651,28 +665,15 @@ def run_b8_scaling_profile(*, quick: bool = False) -> list[dict[str, Any]]:
         subjs = np.repeat([f"U{i:04d}" for i in range(n_subj)], visits)
         covs = rng.normal(size=(n_rows, 3))
 
-        tracemalloc.start()
-        t0 = time.perf_counter()
-        harm = TohoHarmonizer(quantile_pre=False).fit(x, sites=sites, covars=covs, subjects=subjs)
-        fit_ms = (time.perf_counter() - t0) * 1000.0
-        t1 = time.perf_counter()
-        _ = harm.transform(
-            x[: min(n_rows, 1000)],
-            sites=sites[: min(n_rows, 1000)],
-            covars=covs[: min(n_rows, 1000)],
-            subjects=subjs[: min(n_rows, 1000)],
+        prof = _profile_fit_transform(
+            {"quantile_pre": False}, x, {"sites": sites, "covars": covs, "subjects": subjs}
         )
-        tr_ms = (time.perf_counter() - t1) * 1000.0
-        _, peak_bytes = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
 
         rows.append(
             {
                 "mode": "longitudinal",
                 "shape": f"Subj={n_subj}x{visits}, P={n_feat}, S={n_sites}",
-                "fit_ms": fit_ms,
-                "transform_ms": tr_ms,
-                "peak_mb": peak_bytes / (1024.0 * 1024.0),
+                **prof,
             }
         )
     return rows
@@ -1170,6 +1171,34 @@ def run_stress_frameworks(*, quick: bool = False) -> dict[str, list[dict[str, An
     return out
 
 
+_ROW_KEY_FIELDS = ("mode", "shape", "scenario", "n_site", "n_cal", "tau_slope", "method")
+
+
+def _row_key(row: dict[str, Any]) -> tuple[str, ...]:
+    return tuple(f"{f}={row[f]}" for f in _ROW_KEY_FIELDS if f in row)
+
+
+def _flatten_tables(results: dict[str, Any], prefix: str = "") -> dict[str, list[dict[str, Any]]]:
+    """Map `suite` or `suite/table` names to their row lists."""
+    tables: dict[str, list[dict[str, Any]]] = {}
+    for name, value in results.items():
+        if isinstance(value, dict):
+            tables.update(_flatten_tables(value, f"{prefix}{name}/"))
+        else:
+            tables[f"{prefix}{name}"] = value
+    return tables
+
+
+def _load_baseline(path: Path, *, quick: bool) -> dict[str, Any]:
+    baseline: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    base_quick = bool(baseline.get("meta", {}).get("quick", False))
+    if base_quick != quick:
+        raise SystemExit(
+            f"Cannot compare: baseline {path} has quick={base_quick}, but this run has quick={quick}."
+        )
+    return baseline
+
+
 def _print_comparison(current: dict[str, Any], baseline: dict[str, Any]) -> None:
     print("\n## Comparison vs. Baseline")
     print(
@@ -1178,35 +1207,37 @@ def _print_comparison(current: dict[str, Any], baseline: dict[str, Any]) -> None
         f"Current: commit={current.get('meta', {}).get('git_commit')} "
         f"(v{current.get('meta', {}).get('toho_version')})"
     )
-    cur_res = current.get("results", {})
-    base_res = baseline.get("results", {})
-    for suite_key in ("b1", "b2", "b3"):
-        if suite_key not in cur_res or suite_key not in base_res:
+    cur_tables = _flatten_tables(current.get("results", {}))
+    base_tables = _flatten_tables(baseline.get("results", {}))
+    for name in sorted(cur_tables.keys() | base_tables.keys()):
+        if name not in cur_tables or name not in base_tables:
+            missing = "current run" if name not in cur_tables else "baseline"
+            print(f"  - [{name}] Skipped: not in the {missing}.")
             continue
-        cur_rows = cur_res[suite_key]
-        base_rows = base_res[suite_key]
-        if len(cur_rows) != len(base_rows):
+        cur_rows = {_row_key(r): r for r in cur_tables[name]}
+        base_rows = {_row_key(r): r for r in base_tables[name]}
+        if len(cur_rows) != len(cur_tables[name]) or len(base_rows) != len(base_tables[name]):
+            print(f"  - [{name}] Skipped: rows do not have unique labels.")
             continue
-        diffs: list[str] = []
-        for c_r, b_r in zip(cur_rows, base_rows, strict=True):
-            label = f"{c_r.get('n_site', '')} {c_r.get('method', '')}".strip()
-            for metric in (
-                "adj_site_eta2",
-                "site_rf_auc",
-                "truth_r2",
-                "sex_log_var_mae",
-                "age_het_log_var_mae",
-            ):
-                if isinstance(c_r.get(metric), float) and isinstance(b_r.get(metric), float):
-                    delta = c_r[metric] - b_r[metric]
-                    if abs(delta) >= 1e-4:
-                        diffs.append(
-                            f"  - [{suite_key}] {label} {metric}: {b_r[metric]:.4f} -> {c_r[metric]:.4f} ({delta:+.4f})"
-                        )
-        if diffs:
-            print("\n".join(diffs))
-        else:
-            print(f"  - [{suite_key}] No metric delta >= 1e-4.")
+        lines: list[str] = []
+        for key in cur_rows.keys() ^ base_rows.keys():
+            where = "current run" if key in cur_rows else "baseline"
+            lines.append(f"  - [{name}] {' '.join(key)}: only in the {where}")
+        for key, c_r in cur_rows.items():
+            b_r = base_rows.get(key, {})
+            for metric, cur_val in c_r.items():
+                base_val = b_r.get(metric)
+                # Timings and memory vary between runs of the same code.
+                if metric.endswith(("_ms", "_mb")) or metric in _ROW_KEY_FIELDS:
+                    continue
+                if not isinstance(cur_val, float) or not isinstance(base_val, float):
+                    continue
+                delta = cur_val - base_val
+                if abs(delta) >= 1e-4:
+                    lines.append(
+                        f"  - [{name}] {' '.join(key)} {metric}: {base_val:.4f} -> {cur_val:.4f} ({delta:+.4f})"
+                    )
+        print("\n".join(lines) if lines else f"  - [{name}] No metric delta >= 1e-4.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1260,6 +1291,8 @@ def _resolve_suites(spec: str) -> set[str]:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     suites = _resolve_suites(args.suite)
+    # Load before running: --out may overwrite the same file.
+    baseline = _load_baseline(args.compare, quick=args.quick) if args.compare is not None else None
 
     payload: dict[str, Any] = {
         "meta": {
@@ -1564,8 +1597,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         print(f"\nSaved benchmark snapshot to {args.out}")
 
-    if args.compare is not None:
-        baseline = json.loads(args.compare.read_text(encoding="utf-8"))
+    if baseline is not None:
         _print_comparison(payload, baseline)
 
     return 0

@@ -14,8 +14,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
-import pathlib
 import time
 from typing import Any
 
@@ -25,6 +23,7 @@ from sklearn.model_selection import GroupKFold
 
 from benchmarks.triage_toho import (
     DATA_ROOT,
+    _check_run_paths,
     _eval_real_cv,
     _fit_eval_toho,
     _load_abide_freesurfer,
@@ -36,6 +35,7 @@ from benchmarks.triage_toho import (
     _site_cov_dispersion,
     _site_eta2,
     _site_rf_auc,
+    _write_json,
 )
 from toho import TohoHarmonizer
 
@@ -109,7 +109,7 @@ def _traveling_subject_metrics(
         "within_subj_var_frac": within_var_frac,
         "fingerprint_1nn": hits / max(1, total),
         "site_eta2": _site_eta2(x_arr, scanners),
-        "site_rf_auc": _site_rf_auc(x_arr, scanners),
+        "site_rf_auc": _site_rf_auc(x_arr, scanners, groups=subjects),
         "site_cov_disp": _site_cov_dispersion(x_arr, scanners),
         "domain_viol": dom_viol,
     }
@@ -172,7 +172,6 @@ def _load_on_harmony_block(
             for c in idps.columns
             if c.startswith("fmri_")
             and pd.api.types.is_numeric_dtype(idps[c])
-            and int(idps[c].isna().sum()) == 0
             and float(idps[c].std()) > 1e-8
         ]
         domain_kind = "continuous"
@@ -195,6 +194,8 @@ def run_on_harmony_benchmarks() -> dict[str, Any]:
     out: dict[str, Any] = {}
     for block in ("dmri_fa", "dmri_md", "t1_morph", "rfmri_fc"):
         df, fcols, nuis_cols, dom_kind = _load_on_harmony_block(block)
+        if not nuis_cols:
+            print(f"WARNING: ON-Harmony block {block} has no nuisance columns; skipping its P3.1 models.")
         gkf = GroupKFold(n_splits=5)
         splits = list(gkf.split(df, groups=df["subject_id"]))
         x_raw = df[fcols].to_numpy(dtype=np.float64)
@@ -513,6 +514,8 @@ def _eval_longitudinal_pooled_synthseg() -> dict[str, Any]:
     p_mr["dx"] = "CN"
 
     p_oa = df_oa[[*common_f, *common_q, "age", "sex", "subject_id", "dx"]].copy()
+    # Share the control label with the other cohorts; otherwise dx is fully confounded with site.
+    p_oa["dx"] = p_oa["dx"].replace({"Nondemented": "CN"})
     p_oa["site_id"] = "OASIS2"
     p_oa["time_yr"] = pd.to_numeric(df_oa["MR Delay"], errors="coerce").fillna(0.0) / 365.25
 
@@ -526,7 +529,8 @@ def _eval_longitudinal_pooled_synthseg() -> dict[str, Any]:
     is_oa = (df_all["site_id"] == "OASIS2").to_numpy()
     oa_subjs = df_all.loc[is_oa, "subject_id"].to_numpy()
     oa_times = df_all.loc[is_oa, "time_yr"].to_numpy(dtype=np.float64)
-    oa_dx = df_all.loc[is_oa, "dx"].to_numpy()
+    oa_dx = df_oa["dx"].to_numpy()  # original OASIS-2 groups, in the same row order
+    all_subjs = df_all["subject_id"].to_numpy()
 
     def _subject_slopes(x_mat: np.ndarray) -> np.ndarray:
         sd = np.maximum(np.std(x_mat, axis=0), 1e-6)
@@ -555,12 +559,12 @@ def _eval_longitudinal_pooled_synthseg() -> dict[str, Any]:
         return {
             "model": label,
             "site_eta2": _site_eta2(x_mat, df_all["site_id"].to_numpy()),
-            "site_rf_auc": _site_rf_auc(x_mat, df_all["site_id"].to_numpy()),
+            "site_rf_auc": _site_rf_auc(x_mat, df_all["site_id"].to_numpy(), groups=all_subjs),
             "site_cov_disp": _site_cov_dispersion(x_mat, df_all["site_id"].to_numpy()),
             "neg_viol": float(np.mean(x_mat < 0.0)),
-            "age_R2": _oos_ridge_r2(x_mat, df_all["age"].to_numpy(), groups=df_all["subject_id"].to_numpy()),
-            "sex_AUC": _oos_logreg_auc(x_mat, df_all["sex"].to_numpy()),
-            "oasis_dx_AUC": _oos_logreg_auc(x_mat[is_oa], oa_dx),
+            "age_R2": _oos_ridge_r2(x_mat, df_all["age"].to_numpy(), groups=all_subjs),
+            "sex_AUC": _oos_logreg_auc(x_mat, df_all["sex"].to_numpy(), groups=all_subjs),
+            "oasis_dx_AUC": _oos_logreg_auc(x_mat[is_oa], oa_dx, groups=oa_subjs),
             "oasis_slope_pres": slp_corr,
             "fit_ms": fit_ms,
             "inv_err": inv_err,
@@ -653,12 +657,16 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
+    out_path = _check_run_paths(args.out, needs_data=True)
 
     results: dict[str, Any] = {}
     t0 = time.perf_counter()
     results.update(run_on_harmony_benchmarks())
+    _write_json(out_path, results)
     results["abide1_multimetric_254"] = run_abide_multimetric_benchmark()
+    _write_json(out_path, results)
     results["pooled_longitudinal_oasis2_synthseg"] = _eval_longitudinal_pooled_synthseg()
+    _write_json(out_path, results)
     elapsed = time.perf_counter() - t0
 
     print(f"\n=== EXTENDED REAL-DATA BENCHMARKS (Options 1–3, {elapsed:.1f}s) ===")
@@ -669,9 +677,7 @@ def main() -> None:
         tbl = block.get("cv_results", block.get("results", []))
         print(pd.DataFrame(tbl).to_string(index=False, float_format=lambda v: f"{v:.4f}"))
 
-    if args.out:
-        out_path = pathlib.Path(args.out)
-        out_path.write_text(json.dumps(results, indent=2, default=str))
+    if out_path is not None:
         print(f"\nSaved extended real benchmark JSON to {out_path}")
 
 

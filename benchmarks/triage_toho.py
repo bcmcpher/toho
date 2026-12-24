@@ -17,6 +17,7 @@ import os
 import pathlib
 import time
 import warnings
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -24,10 +25,11 @@ import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import r2_score, roc_auc_score
-from sklearn.model_selection import GroupKFold, StratifiedKFold
+from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, StratifiedKFold
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
+from benchmarks.metrics import centered_truth_r2
 from toho import TohoHarmonizer, TohoRegimeWarning
 from toho.simulation import SimulatedCohort, list_simulation_presets, simulate_cohort
 
@@ -40,12 +42,84 @@ DATA_ROOT = pathlib.Path(os.environ.get("TOHO_BENCH_DATA") or _DEFAULT_DATA_ROOT
 # ---------------------------------------------------------------------------
 
 
+def _check_run_paths(out: str | None, *, needs_data: bool) -> pathlib.Path | None:
+    """Fail before any long computation if the data root is missing, and create the output folder."""
+    if needs_data and not DATA_ROOT.is_dir():
+        raise SystemExit(f"Real datasets not found at {DATA_ROOT}; set TOHO_BENCH_DATA.")
+    if out is None:
+        return None
+    out_path = pathlib.Path(out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    return out_path
+
+
+def _write_json(out_path: pathlib.Path | None, payload: dict[str, Any]) -> None:
+    if out_path is not None:
+        out_path.write_text(json.dumps(payload, indent=2, default=str))
+
+
 def _true_r2(x_pred: np.ndarray, x_true: np.ndarray) -> float:
+    """Pooled, uncentered R^2. Use only when the truth fixes the absolute offset and units are comparable."""
     ss_res = float(np.sum((x_pred - x_true) ** 2))
     ss_tot = float(np.sum((x_true - np.mean(x_true, axis=0, keepdims=True)) ** 2))
     if ss_tot <= 1e-12:
         return 0.0
     return float(1.0 - ss_res / ss_tot)
+
+
+def _anchored_truth_r2(x_pred: np.ndarray, x_true: np.ndarray, offset: np.ndarray) -> float:
+    """Mean per-feature R^2 after removing a global offset estimated on other (seen-site) rows.
+
+    Centering unseen sites on themselves would hide a uniform failure to harmonize them.
+    """
+    ss_res = np.sum((x_pred - offset - x_true) ** 2, axis=0)
+    ss_tot = np.sum((x_true - np.mean(x_true, axis=0)) ** 2, axis=0)
+    valid = ss_tot > 1e-12
+    if not np.any(valid):
+        return 0.0
+    return float(np.mean(1.0 - ss_res[valid] / ss_tot[valid]))
+
+
+def _oos_class_probs(
+    x: np.ndarray,
+    y: np.ndarray,
+    make_clf: Callable[[], Any],
+    *,
+    groups: np.ndarray | None,
+    min_count: int,
+    seed: int,
+) -> np.ndarray | None:
+    """Out-of-fold class probabilities; `groups` keeps all rows of one subject in the same fold.
+
+    `y` holds codes 0..K-1. Returns None if a class has fewer than `min_count` rows (or groups).
+    """
+    n_classes = int(np.max(y)) + 1
+    if groups is None:
+        smallest = int(np.min(np.bincount(y)))
+    else:
+        smallest = min(len(np.unique(groups[y == k])) for k in range(n_classes))
+    if n_classes < 2 or smallest < min_count:
+        return None
+    n_splits = min(5, smallest)
+    if groups is None:
+        splits = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed).split(x, y)
+    else:
+        splits = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed).split(x, y, groups)
+    probs = np.zeros((len(y), n_classes), dtype=np.float64)
+    for tr, te in splits:
+        clf = make_clf()
+        clf.fit(x[tr], y[tr])
+        # A grouped training fold can lack a class, so align columns by label.
+        probs[np.ix_(te, clf.classes_)] = clf.predict_proba(x[te])
+    return probs
+
+
+def _macro_auc(y: np.ndarray, probs: np.ndarray | None) -> float:
+    if probs is None:
+        return float("nan")
+    if probs.shape[1] == 2:
+        return float(roc_auc_score(y, probs[:, 1]))
+    return float(np.mean([roc_auc_score(y == k, probs[:, k]) for k in range(probs.shape[1])]))
 
 
 def _site_eta2(x: np.ndarray, sites: np.ndarray) -> float:
@@ -64,26 +138,19 @@ def _site_eta2(x: np.ndarray, sites: np.ndarray) -> float:
     return float(np.mean(ss_bet[valid] / ss_tot[valid]))
 
 
-def _site_rf_auc(x: np.ndarray, sites: np.ndarray, *, seed: int = 42) -> float:
-    y = pd.Categorical(sites).codes
-    classes, counts = np.unique(y, return_counts=True)
-    if len(classes) < 2 or int(np.min(counts)) < 3:
-        return float("nan")
-    n_splits = min(5, int(np.min(counts)))
-    cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
-    probs = np.zeros((len(y), len(classes)), dtype=np.float64)
-    for tr, te in cv.split(x, y):
-        clf = RandomForestClassifier(
-            n_estimators=80,
-            max_depth=6,
-            random_state=seed,
-            n_jobs=-1,
-        )
-        clf.fit(x[tr], y[tr])
-        probs[te] = clf.predict_proba(x[te])
-    if len(classes) == 2:
-        return float(roc_auc_score(y, probs[:, 1]))
-    return float(roc_auc_score(y, probs, multi_class="ovr", average="macro"))
+def _site_rf_auc(
+    x: np.ndarray, sites: np.ndarray, *, groups: np.ndarray | None = None, seed: int = 42
+) -> float:
+    y = np.asarray(pd.Categorical(sites).codes, dtype=np.int64)
+    probs = _oos_class_probs(
+        x,
+        y,
+        lambda: RandomForestClassifier(n_estimators=80, max_depth=6, random_state=seed, n_jobs=-1),
+        groups=groups,
+        min_count=3,
+        seed=seed,
+    )
+    return _macro_auc(y, probs)
 
 
 def _site_cov_dispersion(x: np.ndarray, sites: np.ndarray) -> float:
@@ -141,23 +208,20 @@ def _oos_ridge_r2(x: np.ndarray, y: np.ndarray, *, groups: np.ndarray | None = N
     return float(r2_score(y_v, preds))
 
 
-def _oos_logreg_auc(x: np.ndarray, y_raw: np.ndarray, *, seed: int = 42) -> float:
-    valid = pd.notna(y_raw)
-    x_v = x[valid]
-    y = pd.Categorical(y_raw[valid]).codes
-    classes, counts = np.unique(y, return_counts=True)
-    if len(classes) < 2 or int(np.min(counts)) < 5:
-        return float("nan")
-    n_splits = min(5, int(np.min(counts)))
-    cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
-    probs = np.zeros((len(y), len(classes)), dtype=np.float64)
-    for tr, te in cv.split(x_v, y):
-        clf = make_pipeline(StandardScaler(), LogisticRegression(max_iter=500))
-        clf.fit(x_v[tr], y[tr])
-        probs[te] = clf.predict_proba(x_v[te])
-    if len(classes) == 2:
-        return float(roc_auc_score(y, probs[:, 1]))
-    return float(roc_auc_score(y, probs, multi_class="ovr", average="macro"))
+def _oos_logreg_auc(
+    x: np.ndarray, y_raw: np.ndarray, *, groups: np.ndarray | None = None, seed: int = 42
+) -> float:
+    valid = np.asarray(pd.notna(y_raw))
+    y = np.asarray(pd.Categorical(y_raw[valid]).codes, dtype=np.int64)
+    probs = _oos_class_probs(
+        x[valid],
+        y,
+        lambda: make_pipeline(StandardScaler(), LogisticRegression(max_iter=500)),
+        groups=None if groups is None else groups[valid],
+        min_count=5,
+        seed=seed,
+    )
+    return _macro_auc(y, probs)
 
 
 def _fit_eval_toho(
@@ -202,24 +266,25 @@ def _eval_sim_model(
 ) -> dict[str, Any]:
     sites_te = cohort.test_df["site_id"].to_numpy()
     xt_te = cohort.x_true_test
+    groups = cohort.test_df[cohort.subject_col].to_numpy() if cohort.subject_col is not None else None
     row: dict[str, Any] = {
         "preset": cohort.name,
         "model": label,
-        "true_R2": _true_r2(x_harm_te, xt_te),
+        "true_R2": centered_truth_r2(x_harm_te, xt_te),
         "site_eta2": _site_eta2(x_harm_te, sites_te),
-        "site_rf_auc": _site_rf_auc(x_harm_te, sites_te),
+        "site_rf_auc": _site_rf_auc(x_harm_te, sites_te, groups=groups),
         "cov_frob": _cov_frob_vs_true(x_harm_te, xt_te, sites_te),
         "fit_ms": fit_ms,
         "inv_err": inv_err,
     }
     if "age" in cohort.test_df.columns:
-        row["age_R2"] = _oos_ridge_r2(x_harm_te, cohort.test_df["age"].to_numpy())
+        row["age_R2"] = _oos_ridge_r2(x_harm_te, cohort.test_df["age"].to_numpy(), groups=groups)
     if "sex" in cohort.test_df.columns:
-        row["sex_AUC"] = _oos_logreg_auc(x_harm_te, cohort.test_df["sex"].to_numpy())
+        row["sex_AUC"] = _oos_logreg_auc(x_harm_te, cohort.test_df["sex"].to_numpy(), groups=groups)
     if "dx_group" in cohort.test_df.columns:
-        row["dx_AUC"] = _oos_logreg_auc(x_harm_te, cohort.test_df["dx_group"].to_numpy())
+        row["dx_AUC"] = _oos_logreg_auc(x_harm_te, cohort.test_df["dx_group"].to_numpy(), groups=groups)
     elif "dx" in cohort.test_df.columns:
-        row["dx_AUC"] = _oos_logreg_auc(x_harm_te, cohort.test_df["dx"].to_numpy())
+        row["dx_AUC"] = _oos_logreg_auc(x_harm_te, cohort.test_df["dx"].to_numpy(), groups=groups)
 
     # Preset-specific diagnostics
     meta = cohort.metadata
@@ -235,19 +300,21 @@ def _eval_sim_model(
         clean_idx = [cohort.feature_cols.index(c) for c in meta["clean_feature_cols"]]
         aff_idx = [cohort.feature_cols.index(c) for c in meta["affected_feature_cols"]]
         x_raw_te = cohort.test_df[cohort.feature_cols].to_numpy(dtype=np.float64)
+        sd_true = np.maximum(np.std(xt_te[:, clean_idx], axis=0), 1e-8)
         row["clean_drift_rmse"] = float(
-            np.sqrt(np.mean((x_harm_te[:, clean_idx] - x_raw_te[:, clean_idx]) ** 2))
+            np.sqrt(np.mean(((x_harm_te[:, clean_idx] - x_raw_te[:, clean_idx]) / sd_true) ** 2))
         )
-        row["aff_R2"] = _true_r2(x_harm_te[:, aff_idx], xt_te[:, aff_idx])
+        row["aff_R2"] = centered_truth_r2(x_harm_te[:, aff_idx], xt_te[:, aff_idx])
     if "qc_outlier_mask_test" in meta:
         qc_mask = np.asarray(meta["qc_outlier_mask_test"], dtype=bool)
         clean_rows = ~np.any(qc_mask, axis=1) if qc_mask.ndim > 1 else ~qc_mask
         if np.sum(clean_rows) > 10:
-            row["clean_rows_R2"] = _true_r2(x_harm_te[clean_rows], xt_te[clean_rows])
+            row["clean_rows_R2"] = centered_truth_r2(x_harm_te[clean_rows], xt_te[clean_rows])
     if "subtype_test" in meta:
-        row["subtype_AUC"] = _oos_logreg_auc(x_harm_te, meta["subtype_test"])
+        row["subtype_AUC"] = _oos_logreg_auc(x_harm_te, meta["subtype_test"], groups=groups)
     if cohort.unseen_df is not None and cohort.x_true_unseen is not None and x_harm_unseen is not None:
-        row["unseen_R2"] = _true_r2(x_harm_unseen, cohort.x_true_unseen)
+        offset = np.mean(x_harm_te - xt_te, axis=0)
+        row["unseen_R2"] = _anchored_truth_r2(x_harm_unseen, cohort.x_true_unseen, offset)
     if cohort.spec.design == "longitudinal_crossed" and cohort.subject_col is not None:
         # 1-NN cross-scanner subject fingerprinting
         subjs = cohort.test_df[cohort.subject_col].to_numpy()
@@ -465,7 +532,11 @@ def _load_abide_freesurfer(modality: str = "thickness") -> tuple[pd.DataFrame, l
         col_norm = col.upper().strip()
         if col_norm == "CALTEC":
             col_norm = "CALTECH"
-        site_to_vendor[col_norm] = v.split()[0].upper()
+        vendor = v.split()[0].upper()
+        vendor = {"PHILLIPS": "PHILIPS"}.get(vendor, vendor)
+        if vendor not in {"GE", "PHILIPS", "SIEMENS"}:
+            raise ValueError(f"Unknown scanner vendor {v!r} for ABIDE site {col!r}")
+        site_to_vendor[col_norm] = vendor
 
     if modality == "thickness":
         lh = pd.read_csv(
@@ -691,6 +762,62 @@ def _eval_real_cv(
         results.append(row)
 
     return results
+
+
+def _eval_qc_training_impact(
+    df: pd.DataFrame,
+    fcols: list[str],
+    configs: list[tuple[str, dict[str, Any]]],
+    *,
+    n_splits: int = 5,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Train on all scans vs QC-passing scans only, and score both on the same QC-passing test scans."""
+    n_clean = df.loc[df["qc_fail"] == 0, "site_id"].value_counts()
+    df = df.loc[df["site_id"].isin(n_clean[n_clean >= 10].index)].reset_index(drop=True)
+    clean = np.flatnonzero(df["qc_fail"].to_numpy() == 0)
+    failed = np.flatnonzero(df["qc_fail"].to_numpy() != 0)
+    df_clean = df.iloc[clean].reset_index(drop=True)
+    sites = df_clean["site_id"].to_numpy()
+
+    def _score(label: str, trained_on: str, x: np.ndarray) -> dict[str, Any]:
+        return {
+            "model": label,
+            "trained_on": trained_on,
+            "site_eta2": _site_eta2(x, sites),
+            "site_rf_auc": _site_rf_auc(x, sites, seed=seed),
+            "site_cov_disp": _site_cov_dispersion(x, sites),
+            "age_R2": _oos_ridge_r2(x, df_clean["age"].to_numpy(), seed=seed),
+            "sex_AUC": _oos_logreg_auc(x, df_clean["sex"].to_numpy(), seed=seed),
+            "dx_AUC": _oos_logreg_auc(x, df_clean["dx"].to_numpy(), seed=seed),
+        }
+
+    clean_splits = list(
+        StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed).split(df_clean, sites)
+    )
+    # Split failed scans too, so each training fold keeps the QC-fail rate of the full data.
+    failed_splits = list(KFold(n_splits=n_splits, shuffle=True, random_state=seed).split(failed))
+    rows = [_score("raw", "none", df_clean[fcols].to_numpy(dtype=np.float64))]
+    for m_name, kw in configs:
+        for trained_on in ("all", "clean_only"):
+            x_oos = np.zeros((len(df_clean), len(fcols)), dtype=np.float64)
+            for (tr, te), (f_tr, _) in zip(clean_splits, failed_splits, strict=True):
+                tr_idx = clean[tr]
+                if trained_on == "all":
+                    tr_idx = np.sort(np.concatenate([tr_idx, failed[f_tr]]))
+                x_oos[te], _, _ = _fit_eval_toho(
+                    TohoHarmonizer(**kw),
+                    df.iloc[tr_idx].reset_index(drop=True),
+                    df_clean.iloc[te].reset_index(drop=True),
+                    fcols,
+                )
+            rows.append(_score(m_name, trained_on, x_oos))
+    return {
+        "n_clean_rows": len(clean),
+        "n_failed_rows": len(failed),
+        "n_sites": int(df_clean["site_id"].nunique()),
+        "cv_results": rows,
+    }
 
 
 def _eval_abide_unseen_sites(df: pd.DataFrame, fcols: list[str], iqm_cols: list[str]) -> list[dict[str, Any]]:
@@ -1002,18 +1129,9 @@ def run_real_triage() -> dict[str, Any]:
         }
         if mod == "thickness":
             out["abide1_thickness_unseen_sites"] = _eval_abide_unseen_sites(df_ab, fcols_ab, iqm_ab)
-            # Also evaluate impact of ABIDE's real QC-fail scans (train on all vs clean-only, evaluate on clean test)
-            df_clean = df_ab.loc[df_ab["qc_fail"] == 0].reset_index(drop=True)
-            out["abide1_thickness_clean_qc_only"] = {
-                "n_rows": len(df_clean),
-                "cv_results": _eval_real_cv(
-                    df_clean,
-                    fcols_ab,
-                    "site_id",
-                    ab_configs[:3],
-                    bio_targets={"age": "reg", "sex": "clf", "dx": "clf"},
-                ),
-            }
+            out["abide1_thickness_qc_training_impact"] = _eval_qc_training_impact(
+                df_ab, fcols_ab, ab_configs[:3]
+            )
 
     # 2. IXI SynthSeg (3 real hospital scanners, 101 brain volumes)
     df_ixi, fcols_ixi, qc_ixi = _load_ixi_synthseg()
@@ -1215,6 +1333,7 @@ def main() -> None:
     parser.add_argument("--seeds", default="42,101,202")
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
+    out_path = _check_run_paths(args.out, needs_data=args.part in ("real", "all"))
 
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
     payload: dict[str, Any] = {}
@@ -1222,16 +1341,16 @@ def main() -> None:
     if args.part in ("sim", "all"):
         sim_rows = run_simulation_triage(seeds)
         payload["simulation"] = sim_rows
+        _write_json(out_path, payload)
         _print_sim_summary(sim_rows)
 
     if args.part in ("real", "all"):
         real_out = run_real_triage()
         payload["real"] = real_out
+        _write_json(out_path, payload)
         _print_real_summary(real_out)
 
-    if args.out:
-        out_path = pathlib.Path(args.out)
-        out_path.write_text(json.dumps(payload, indent=2, default=str))
+    if out_path is not None:
         print(f"\nSaved full triage JSON to {out_path}")
 
 
