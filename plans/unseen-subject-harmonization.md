@@ -1,6 +1,6 @@
 # Unseen-subject harmonization in longitudinal mode
 
-Status: proposed
+Status: implemented on `plan/unseen-subject-harmonization`, 2026-12-24
 
 ## Problem
 
@@ -43,10 +43,67 @@ mean-only correction gave 0.67. The crossed design and random slopes were not pr
 - Results for one subject do not depend on which other subjects are in the call.
 - Training-subject output does not change.
 
-## Open decisions
+## Decisions
 
-1. A subject's output will depend on which of their visits are in the call. Accept this?
-   The alternative is a second set of maps for total variance, which is row-independent but was
-   not prototyped. Recommended: accept, with a documented requirement to pass all visits together.
-2. Should `ridge_blup` stay the default? Its variance components are approximate, and this change
-   relies on them more. Recommended: decide after comparing both solvers.
+1. Accepted: the output of a new subject depends on which of its visits are in the call. The
+   documentation tells users to pass all visits together.
+2. `ridge_blup` stays the default. Both solvers give the same result in the test above. `reml` is
+   better by up to 0.02 in R² when subjects differ little. `ridge_blup` is better by 0.07 to 0.08 when
+   a new site is calibrated with one visit per subject. A different default would also change the
+   output of training subjects.
+
+## As built
+
+- The effect of a new subject is the same prediction that `fit()` makes for a training subject. It uses
+  the frozen variance ratio, slopes and site effects. Training rows under new subject names thus give
+  the training output.
+- Inverse: with residual `r`, a harmonized row is `h = map(r) + Z u`, and `u` is a function of `r` and
+  `u`. This gives one equation in `u` for each subject. Newton's method solves it. One step is exact
+  without a quantile stage. The inverse raises an error if a subject does not converge. It needs the
+  same visits as the `transform()` call.
+- A visit at an unknown site passes through unchanged. It is not used to predict the effect of the
+  subject, because its site offset is unknown. In a nested model, a new site with a known parent uses
+  the mean site effect of that parent.
+- `adapt_unseen_site()` estimates the site effect and the new subjects' effects together. Residuals of
+  calibration subjects are rescaled to the variance that the training design implies. Without this, one
+  visit per subject gave very small residuals, and the map enlarged the noise.
+- Without subject IDs, each row is a subject with one visit. With random slopes, slope values are now
+  also necessary for new subjects.
+- Files use schema 0.5.0. A model of an earlier version gives its earlier output, and a warning if a
+  subject is new.
+
+## Results
+
+R² against the truth, 15 seeds, before / after. This is a new simulation with the design above and 6
+features, so the values differ from the first table. Results of training subjects are unchanged.
+
+| Design | No `subject_col` | `ridge_blup`, new subjects | `reml`, new subjects |
+| :-- | :-- | :-- | :-- |
+| nested | 0.695 | 0.386 / 0.744 | 0.258 / 0.742 |
+| crossed | 0.758 | 0.718 / 0.777 | 0.719 / 0.777 |
+| nested, random slopes | 0.750 | 0.564 / 0.785 | 0.605 / 0.788 |
+| crossed, random slopes | 0.796 | 0.669 / 0.800 | 0.745 / 0.793 |
+| nested, half of subjects with one visit | 0.674 | 0.619 / 0.729 | 0.468 / 0.727 |
+| nested, new subjects with one visit | 0.697 | 0.393 / 0.690 | 0.266 / 0.691 |
+| crossed, new subjects with one visit | 0.748 | 0.709 / 0.736 | 0.710 / 0.733 |
+
+In the nested design, the variance of new subjects is 1.38 at the quietest site and 1.27 at the
+noisiest (`ridge_blup`). Before, it was 3.94 and 0.63.
+
+R² after calibration of a new site, 20 seeds, before / after:
+
+| Design | Calibration subjects | No `subject_col` | `ridge_blup` | `reml` |
+| :-- | :-- | :-- | :-- | :-- |
+| nested | 5 | 0.673 | 0.643 / 0.795 | 0.612 / 0.791 |
+| nested | 20 | 0.870 | 0.768 / 0.890 | 0.732 / 0.889 |
+| crossed, one visit each | 5 | 0.645 | 0.738 / 0.715 | 0.722 / 0.648 |
+| crossed, one visit each | 20 | 0.736 | 0.702 / 0.811 | 0.684 / 0.727 |
+
+## Limits
+
+- With one visit per new subject, results are 0.01 below the mode without `subject_col`.
+- When subjects differ little (between-subject SD 0.1, within-subject SD 0.5), results are 0.108 without
+  `subject_col`, 0.100 / 0.078 with `ridge_blup` and 0.106 / 0.102 with `reml` (nested, before / after).
+- With 5 calibration subjects of one visit in a crossed design, results are lower than before.
+- One visit cannot separate noise from the subject effect. Such calibration data do not show whether a
+  new site is noisier than the others.
