@@ -264,6 +264,30 @@ class QuantileBarycenterMap:
             out[mask] = inv_mapped
         return out
 
+    def inverse_slope(self, resid_harm: np.ndarray, sites: np.ndarray) -> np.ndarray:
+        """Return the derivative of `inverse_transform()` at each value.
+
+        The slope is that of the knot segment that holds the value. A difference quotient is wrong
+        near tied quantiles, where `_enforce_strictly_increasing()` makes very short segments.
+        """
+        if not self.is_fitted_ or self.target_knots_ is None:
+            raise RuntimeError("QuantileBarycenterMap must be fitted before inverse_slope().")
+        out = np.ones_like(resid_harm, dtype=np.float64)
+        q25, q75 = self._iqr_indices()
+        yk_all = self.target_knots_
+        for s, xk_all in self.site_knots_.items():
+            rows = np.flatnonzero(sites == s)
+            if len(rows) == 0:
+                continue
+            inner = np.diff(xk_all, axis=0) / np.diff(yk_all, axis=0)
+            iqr_src = np.maximum(xk_all[q75] - xk_all[q25], 1e-6)
+            iqr_dst = np.maximum(yk_all[q75] - yk_all[q25], 1e-6)
+            tail = 1.0 / np.clip(iqr_dst / iqr_src, 0.25, 4.0)
+            slopes = np.vstack([tail, inner, tail])
+            for j in range(resid_harm.shape[1]):
+                out[rows, j] = slopes[np.searchsorted(yk_all[:, j], resid_harm[rows, j]), j]
+        return out
+
     def to_state(self) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
         """Serialize fitted quantile map into JSON metadata and float64 arrays."""
         if not self.is_fitted_ or self.target_knots_ is None:

@@ -15,12 +15,15 @@ from typing import Any, Literal
 import numpy as np
 from scipy.optimize import minimize, minimize_scalar
 
+from toho.transport import blas_thread_limit
+
 LMESolverMode = Literal["ridge_blup", "reml"]
 _EPS = 1e-8
 _RECOVERY_TOL = 1e-12  # relative error of a recovered subject effect
 _RECOVERY_STALL_TOL = 1e-9  # accepted when rounding stops further progress
-_RECOVERY_MAX_ITER = 100
+_RECOVERY_MAX_ITER = 200
 _RECOVERY_MAX_HALVINGS = 30
+_RECOVERY_KINK_STEP = 1e-2
 
 
 @dataclass(frozen=True)
@@ -31,7 +34,7 @@ class SubjectRows:
     codes: np.ndarray  # subject number of each of these rows
     n_subjects: int
     basis: np.ndarray  # (n, q): ones, and the standardized slope variable if q = 2
-    informative: np.ndarray  # False at a site whose effect is unknown; such a row is not used
+    informative: np.ndarray  # False for a row that is not used to predict the effect
 
 
 @dataclass(frozen=True)
@@ -583,11 +586,14 @@ class LongitudinalLMEEffects:
         subjects: np.ndarray | None,
         n_rows: int,
         slope_vals: np.ndarray | None,
-        informative: np.ndarray,
+        known: np.ndarray,
+        usable: np.ndarray | None = None,
     ) -> SubjectRows:
         """Group the rows of subjects without a stored effect.
 
-        Without subject IDs, each row is a subject with one visit.
+        `known` is False for a row whose site effect is unknown. `usable` is False for a row that keeps
+        an unknown effect of another batch column. Such a row is used only if the subject has no other
+        rows. Without subject IDs, each row is a subject with one visit.
         """
         if subjects is None:
             rows = np.arange(n_rows)
@@ -605,13 +611,13 @@ class LongitudinalLMEEffects:
                 )
             t_arr = np.asarray(slope_vals, dtype=np.float64).ravel()[rows]
             basis = np.column_stack([basis[:, 0], (t_arr - self.slope_mean_) / self.slope_scale_])
-        return SubjectRows(
-            rows=rows,
-            codes=codes,
-            n_subjects=int(np.max(codes)) + 1 if len(rows) > 0 else 0,
-            basis=basis,
-            informative=informative[rows],
-        )
+        n_subjects = int(np.max(codes)) + 1 if len(rows) > 0 else 0
+        informative = known[rows]
+        if usable is not None:
+            preferred = informative & usable[rows]
+            has_preferred = np.bincount(codes[preferred], minlength=n_subjects) > 0
+            informative = np.where(has_preferred[codes], preferred, informative)
+        return SubjectRows(rows, codes, n_subjects, basis, informative)
 
     def _group_gain(self, group: SubjectRows) -> np.ndarray:
         """Return `(Z^T Z + psi^-1)^-1` of each subject in `group`, from its informative rows."""
@@ -696,8 +702,10 @@ class LongitudinalLMEEffects:
         def error(effects: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             on_rows = self._to_rows(effects, group)
             diff = effects - self._blup(unmap(harmonized - on_rows) + on_rows + offset, group, gain)
-            size = np.max(np.abs(diff), axis=(1, 2)) / (1.0 + np.max(np.abs(effects), axis=(1, 2)))
-            return (diff, size)
+            return (diff, np.max(np.abs(diff), axis=(1, 2)))
+
+        def scale(effects: np.ndarray) -> np.ndarray:
+            return np.asarray(1.0 + np.max(np.abs(effects), axis=(1, 2)))
 
         # weight[r, a, j] is the change in effect a of feature j per unit of row r
         z = group.basis * group.informative[:, None]
@@ -706,41 +714,48 @@ class LongitudinalLMEEffects:
 
         effects = self._blup(harmonized + offset, group, gain)
         diff, size = error(effects)
+        best, best_size = effects.copy(), size.copy()
         for _ in range(_RECOVERY_MAX_ITER):
-            active = size > _RECOVERY_TOL
+            active = size > _RECOVERY_TOL * scale(effects)
             if not np.any(active):
                 break
             slopes = jacobian(harmonized - self._to_rows(effects, group))
             step = np.zeros_like(effects)
-            for i in np.flatnonzero(active):
-                rows = members[i]
-                change = np.eye(n_p) - slopes.of_rows(rows)
-                lhs_i = np.eye(q * n_p) - np.einsum(
-                    "raj,rb,rjk->ajbk", weight[rows], group.basis[rows], change, optimize=True
-                ).reshape(q * n_p, q * n_p)
-                step[i] = np.linalg.solve(lhs_i, diff[i].reshape(-1)).reshape(q, n_p)
+            with blas_thread_limit(q * n_p):  # many small solves; threads would compete for the CPU
+                for i in np.flatnonzero(active):
+                    rows = members[i]
+                    change = np.eye(n_p) - slopes.of_rows(rows)
+                    lhs_i = np.eye(q * n_p) - np.einsum(
+                        "raj,rb,rjk->ajbk", weight[rows], group.basis[rows], change, optimize=True
+                    ).reshape(q * n_p, q * n_p)
+                    step[i] = np.linalg.solve(lhs_i, diff[i].reshape(-1)).reshape(q, n_p)
+            # A Newton step reduces the absolute error, but not always the error relative to the effect
+            length = np.where(active, 1.0, 0.0)
             pending = active.copy()
-            length = 1.0
             for _ in range(_RECOVERY_MAX_HALVINGS):
-                trial = np.where(pending[:, None, None], effects - length * step, effects)
+                trial = effects - length[:, None, None] * step
                 trial_diff, trial_size = error(trial)
-                better = pending & (trial_size < size)
-                effects[better], diff[better], size[better] = (
-                    trial[better],
-                    trial_diff[better],
-                    trial_size[better],
-                )
-                pending &= ~better
+                pending &= trial_size >= size
                 if not np.any(pending):
                     break
-                length *= 0.5
-            if np.array_equal(pending, active):
-                break  # no subject improved
-        n_failed = int(np.sum(size > _RECOVERY_STALL_TOL))
+                length[pending] *= 0.5
+            crossing = active & (length < _RECOVERY_KINK_STEP)
+            if np.any(crossing):
+                # The search stopped just before a knot, where the slope changes. Twice the step passes
+                # the knot. The error can increase a little, and the next step uses the new slope.
+                length[crossing] *= 2.0
+                trial = effects - length[:, None, None] * step
+                trial_diff, trial_size = error(trial)
+            effects, diff, size = trial, trial_diff, trial_size
+            better = size < best_size
+            best[better], best_size[better] = effects[better], size[better]
+        effects, size = best, best_size
+        n_failed = int(np.sum(size > _RECOVERY_STALL_TOL * scale(effects)))
         if n_failed:
             raise RuntimeError(
                 f"inverse_transform() could not recover the effects of {n_failed} subjects that were not "
-                f"in training. Their rows cannot be restored."
+                f"in training. Check that the call has all visits that transform() had. The other subjects can "
+                f"be restored in a separate call."
             )
         return self._to_rows(effects, group)
 

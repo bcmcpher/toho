@@ -2003,6 +2003,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         subjs_arr: np.ndarray | None,
         slopes_arr: np.ndarray | None,
         parent_levels: Sequence[np.ndarray] | None,
+        usable: np.ndarray | None = None,
     ) -> tuple[SubjectRows, np.ndarray] | None:
         """Group the rows of subjects that were not in training, and return their site effects.
 
@@ -2026,7 +2027,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         site_effect, known = self.lme_.lookup_site_effects(
             sites_arr if self.has_site_ else None, n_rows, parent_levels
         )
-        group = self.lme_.new_subject_rows(subjs_arr, n_rows, slopes_arr, known)
+        group = self.lme_.new_subject_rows(subjs_arr, n_rows, slopes_arr, known, usable)
         return (group, site_effect[group.rows]) if len(group.rows) > 0 else None
 
     def _add_new_subject_effects(
@@ -2260,18 +2261,11 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             resid_harm = (resid_harm - self.scale_target_intercept_[None, :]) / scale
         left = scale * self.resid_scale_
         if self.quantile_active_ and self.quantile_map_ is not None:
-            # The quantile map is linear between its knots, so a difference quotient gives its slope
             z_harm = (resid_harm - self.resid_mean_) / self.resid_scale_
-            at = (
-                self.bw_map_.inverse_transform(z_harm, sites_arr, parent_levels=parent_levels)
-                * self.resid_scale_
-                + self.resid_mean_
+            z_rec = self.bw_map_.inverse_transform(z_harm, sites_arr, parent_levels=parent_levels)
+            left = left * self.quantile_map_.inverse_slope(
+                z_rec * self.resid_scale_ + self.resid_mean_, sites_arr
             )
-            h = 1e-6 * self.resid_scale_
-            left = left * (
-                self.quantile_map_.inverse_transform(at + h, sites_arr)
-                - self.quantile_map_.inverse_transform(at, sites_arr)
-            ) / h
         return RowJacobian(left, matrices, index.reshape(-1), 1.0 / (scale * self.resid_scale_))
 
     def _transform_single_site_array(
@@ -2284,12 +2278,15 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         slopes_arr: np.ndarray | None,
         *,
         parent_levels: Sequence[np.ndarray] | None = None,
+        usable: np.ndarray | None = None,
     ) -> np.ndarray:
         """Apply single-pass Stage 1–4 transform (flat, site-free, or Hierarchical BW-OT) returning ndarray."""
         n_rows = x_arr.shape[0]
         effects = self._row_effects(n_rows, cov_input, subjs_arr, slopes_arr)
         nuisance = self._nuisance_effect(n_rows, nuis_input, effects)
-        new_rows = self._new_subject_rows(n_rows, sites_arr, subjs_arr, slopes_arr, parent_levels)
+        new_rows = self._new_subject_rows(
+            n_rows, sites_arr, subjs_arr, slopes_arr, parent_levels, usable
+        )
         effects = self._add_new_subject_effects(x_arr, effects, nuisance, new_rows)
         resid = self._remove_effects(x_arr, effects, nuisance)
         return self._restore_effects(
@@ -2306,18 +2303,71 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         slopes_arr: np.ndarray | None,
         *,
         parent_levels: Sequence[np.ndarray] | None = None,
+        usable: np.ndarray | None = None,
     ) -> np.ndarray:
         """Exact inverse of `_transform_single_site_array`."""
         n_rows = x_harm.shape[0]
         effects = self._row_effects(n_rows, cov_input, subjs_arr, slopes_arr)
         nuisance = self._nuisance_effect(n_rows, nuis_input, effects)
-        new_rows = self._new_subject_rows(n_rows, sites_arr, subjs_arr, slopes_arr, parent_levels)
+        new_rows = self._new_subject_rows(
+            n_rows, sites_arr, subjs_arr, slopes_arr, parent_levels, usable
+        )
         effects = self._recover_new_subject_effects(
             x_harm, effects, nuisance, new_rows, sites_arr, parent_levels
         )
         resid_harm = self._remove_effects(x_harm, effects)
         return self._restore_effects(
             self._unmap_residuals(resid_harm, sites_arr, effects.design, parent_levels), effects, nuisance
+        )
+
+    def _rows_with_known_levels(self, batch_dict: dict[str, np.ndarray]) -> np.ndarray:
+        """Return False for each row with a batch level whose effect the model cannot remove."""
+        usable = np.ones(len(next(iter(batch_dict.values()))), dtype=bool)
+        for col, levels in self._unseen_batch_levels(None, batch_dict).items():
+            usable &= ~np.isin(batch_dict[col], list(levels))
+        return usable
+
+    def _apply_stage(
+        self,
+        x_arr: np.ndarray,
+        sites: np.ndarray | dict[str, np.ndarray] | None,
+        covars: pd.DataFrame | np.ndarray | None,
+        nuisance: pd.DataFrame | np.ndarray | None,
+        subjects: np.ndarray | None,
+        slopes: np.ndarray | None,
+        usable: np.ndarray,
+        *,
+        inverse: bool = False,
+    ) -> np.ndarray:
+        """Run `transform()` or its inverse for this internal stage of a multi-batch model.
+
+        The outer model has checked the input and applied the domain link. `usable` marks the rows that
+        keep no unknown batch effect of another stage.
+        """
+        _, sites_arr, batch_dict, cov_input, nuis_input, subjs_arr, slopes_arr, _ = self._resolve_inputs(
+            x_arr,
+            sites=sites,
+            covars=covars,
+            nuisance=nuisance if self.nuisance_active_ else None,
+            subjects=subjects,
+            random_slopes=slopes,
+            is_fit=False,
+        )
+        parent_levels: list[np.ndarray] | None = None
+        if self.is_multibatch_:
+            assert batch_dict is not None and self.leaf_site_col_ is not None
+            sites_arr = batch_dict[self.leaf_site_col_]
+            parent_levels = [batch_dict[p] for p in self.parent_cols_] or None
+        run = self._inverse_transform_single_site_array if inverse else self._transform_single_site_array
+        return run(
+            x_arr,
+            sites_arr,
+            cov_input,
+            nuis_input,
+            subjs_arr,
+            slopes_arr,
+            parent_levels=parent_levels,
+            usable=usable,
         )
 
     def transform(
@@ -2390,6 +2440,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 )
                 return self._format_output(X, self.domain_link_.inverse(out_work))
 
+            usable = self._rows_with_known_levels(batch_dict)
             x_cur = x_work.copy()
             if self.joint_batch_mean_model_ is not None and self.joint_batch_mean_cols_:
                 c_eval = self.covariate_encoder_.transform(cov_input)
@@ -2408,16 +2459,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     stage_sites = {c: batch_dict[c] for c in [*p_cols, col]}
                 else:
                     stage_sites = batch_dict[col]
-                stage_out = stage.transform(
-                    x_cur,
-                    sites=stage_sites,
-                    covars=cov_input,
-                    nuisance=nuis_input if stage.nuisance_active_ else None,
-                    subjects=subjs_arr,
-                    random_slopes=slopes_arr,
+                x_cur = stage._apply_stage(
+                    x_cur, stage_sites, cov_input, nuis_input, subjs_arr, slopes_arr, usable
                 )
-                assert isinstance(stage_out, np.ndarray)
-                x_cur = stage_out
             return self._format_output(X, self.domain_link_.inverse(x_cur))
 
         out_work = self._transform_single_site_array(
@@ -2517,6 +2561,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 )
                 return self._format_output(X, self.domain_link_.inverse(out_work))
 
+            usable = self._rows_with_known_levels(batch_dict)
             x_cur = y_harm.copy()
             for stage, col, p_cols in reversed(
                 list(
@@ -2534,16 +2579,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     stage_sites = {c: batch_dict[c] for c in [*p_cols, col]}
                 else:
                     stage_sites = batch_dict[col]
-                stage_out = stage.inverse_transform(
-                    x_cur,
-                    sites=stage_sites,
-                    covars=cov_input,
-                    nuisance=nuis_input if stage.nuisance_active_ else None,
-                    subjects=subjs_arr,
-                    random_slopes=slopes_arr,
+                x_cur = stage._apply_stage(
+                    x_cur, stage_sites, cov_input, nuis_input, subjs_arr, slopes_arr, usable, inverse=True
                 )
-                assert isinstance(stage_out, np.ndarray)
-                x_cur = stage_out
 
             if self.joint_batch_mean_model_ is not None and self.joint_batch_mean_cols_:
                 c_eval = self.covariate_encoder_.transform(cov_input)
@@ -2621,6 +2659,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 raise ValueError(
                     f"Multi-batch adapt_unseen_site requires batch columns {target.batch_cols_}."
                 )
+            usable = target._rows_with_known_levels(batch_dict)
             x_cur = target.domain_link_.forward(x_cal)
             if target.joint_batch_mean_model_ is not None and target.joint_batch_mean_cols_:
                 c_eval = target.covariate_encoder_.transform(cov_input)
@@ -2656,16 +2695,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     stage_sites = {c: batch_dict[c] for c in [*p_cols, col]}
                 else:
                     stage_sites = batch_dict[col]
-                out_step = stage.transform(
-                    x_cur,
-                    sites=stage_sites,
-                    covars=cov_input,
-                    nuisance=nuis_input if stage.nuisance_active_ else None,
-                    subjects=subjs_cal,
-                    random_slopes=slopes_cal,
+                x_cur = stage._apply_stage(
+                    x_cur, stage_sites, cov_input, nuis_input, subjs_cal, slopes_cal, usable
                 )
-                assert isinstance(out_step, np.ndarray)
-                x_cur = out_step
             return target
 
         if not target.has_site_ or target.bw_map_ is None:

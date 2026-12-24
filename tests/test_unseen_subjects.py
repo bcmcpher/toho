@@ -147,6 +147,40 @@ def test_unknown_site_passes_through_and_does_not_change_other_visits() -> None:
     np.testing.assert_allclose(out[~at_new], _values(harm.transform(test[~at_new])), atol=1e-10)
 
 
+@pytest.mark.parametrize("strategy", ["auto", "sequential"])
+def test_unknown_site_does_not_change_other_visits_in_a_multi_batch_model(strategy: str) -> None:
+    df, _ = _cohort(crossed=True)
+    df.loc[df["coil"] == "C1", FEATURES] = 1.8 * df.loc[df["coil"] == "C1", FEATURES] + 1.0
+    train = _split(df)
+    settings = {"site_col": ["site_id", "coil"], "multibatch_strategy": strategy}
+    harm = TohoHarmonizer(**{**LONG, **settings}).fit(df[train])
+    test = df[~train].reset_index(drop=True)
+    at_new = test["visit"] == 2
+    test.loc[at_new, "site_id"] = "S_new"
+    test.loc[at_new, FEATURES] += 5.0
+    out = harm.transform(test)
+    np.testing.assert_allclose(_values(out[~at_new]), _values(harm.transform(test[~at_new])), atol=1e-10)
+    np.testing.assert_allclose(_values(harm.inverse_transform(out)), _values(test), atol=1e-8)
+
+
+@pytest.mark.parametrize("solver", ["ridge_blup", "reml"])
+def test_inverse_recovers_new_subjects_with_tied_values(solver: str) -> None:
+    for seed in range(20):  # seeds 2, 3 and 10 failed with ridge_blup when the solver judged relative error
+        df, _ = _cohort(seed)
+        df[FEATURES] = np.where(_values(df) < 1.0, 0.0, _values(df))
+        harm = TohoHarmonizer(**LONG, lme_solver=solver, quantile_pre=True, quantile_shrinkage_n0=0.0)
+        out = harm.fit(df[_split(df)]).transform(df)
+        np.testing.assert_allclose(_values(harm.inverse_transform(out)), _values(df), atol=1e-7)
+
+
+def test_inverse_crosses_quantile_knots() -> None:
+    df, _ = _cohort(37)  # one subject stopped before a knot with this seed
+    df[FEATURES] = np.where(_values(df) < 1.0, 0.0, _values(df))
+    settings = {"quantile_pre": True, "quantile_shrinkage_n0": 0.0, "heteroscedastic": True, "covar_cols": ["age"]}
+    out = (harm := TohoHarmonizer(**LONG, **settings).fit(df[_split(df)])).transform(df)
+    np.testing.assert_allclose(_values(harm.inverse_transform(out)), _values(df), atol=1e-8)
+
+
 def test_rows_without_subject_ids_are_one_visit_subjects() -> None:
     df, _ = _cohort()
     x, sites = _values(df), df["site_id"].to_numpy()
