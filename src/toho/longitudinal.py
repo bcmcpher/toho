@@ -95,6 +95,14 @@ def _woodbury_sufficient_stats(
     return (theta_f, b_hat, logdet_v, float(logdet_ftvf), rss, ftvf_reg, w_blk)
 
 
+def _fixed_effect_part(
+    w_blk: np.ndarray, b_blk: np.ndarray, theta_f: np.ndarray, first: int
+) -> np.ndarray:
+    """Return `W_i B_i theta_f` for the fixed effects from index `first` on, with shape `(M, q)`."""
+    part = np.einsum("mqp,p->mq", b_blk[:, :, first:], theta_f[first:])
+    return np.asarray(np.einsum("mab,mb->ma", w_blk, part), dtype=np.float64)
+
+
 class LongitudinalLMEEffects:
     """Longitudinal linear mixed-effects solver (`ridge_blup` or exact Profile `reml`) for `toho`.
 
@@ -140,6 +148,8 @@ class LongitudinalLMEEffects:
         self.var_u_: np.ndarray | None = None
         self.var_slope_: np.ndarray | None = None
         self.cov_u_slope_: np.ndarray | None = None
+        self._fit_only_part: np.ndarray | None = None
+        self._n_fit_only: int = 0
         self.is_fitted_: bool = False
 
     def fit(
@@ -149,6 +159,7 @@ class LongitudinalLMEEffects:
         subjects_tr: np.ndarray,
         c_tr: np.ndarray | None,
         slope_tr: np.ndarray | None = None,
+        n_fit_only: int = 0,
     ) -> LongitudinalLMEEffects:
         """Fit longitudinal fixed effects and subject random effects strictly on training data.
 
@@ -164,6 +175,8 @@ class LongitudinalLMEEffects:
             Standardized biological covariate matrix.
         slope_tr : ndarray of shape (n_samples,), optional
             Optional numeric time/visit variable enabling `(1 + time | subject)` random slopes.
+        n_fit_only : int, default=0
+            Number of last columns of `c_tr` that `release_fit_only_effects()` later removes.
 
         Returns
         -------
@@ -230,6 +243,9 @@ class LongitudinalLMEEffects:
         beta_hat = np.zeros((n_c, n_p), dtype=np.float64)
         u_int_hat = np.zeros((n_u, n_p), dtype=np.float64)
         u_slp_hat: np.ndarray | None = np.zeros((n_u, n_p), dtype=np.float64) if has_slope else None
+        # Part of each BLUP that comes from subtracting the last `n_fit_only` fixed effects
+        first_fit_only = p_f - n_fit_only
+        fit_only_part = np.zeros((n_u, q, n_p), dtype=np.float64) if n_fit_only > 0 else None
         lambda_u = np.ones(n_p, dtype=np.float64)
         var_e = np.ones(n_p, dtype=np.float64)
         var_u = np.ones(n_p, dtype=np.float64)
@@ -254,6 +270,10 @@ class LongitudinalLMEEffects:
                     if n_c > 0:
                         beta_hat = theta_all[n_s:, :].copy()
                     u_int_hat = d_inv[:, None] * (c_blk[:, 0, :] - utf @ theta_all)
+                    if fit_only_part is not None:
+                        fit_only_part[:, 0, :] = d_inv[:, None] * (
+                            utf[:, first_fit_only:] @ theta_all[first_fit_only:]
+                        )
                 else:
                     for j in range(n_p):
                         if q == 1:
@@ -266,7 +286,7 @@ class LongitudinalLMEEffects:
                                 ],
                                 dtype=np.float64,
                             )
-                        theta_j, b_j, _, _, _, _, _ = _woodbury_sufficient_stats(
+                        theta_j, b_j, _, _, _, _, w_j = _woodbury_sufficient_stats(
                             a_blk, b_blk, c_blk[:, :, j], l_mat, ftf, fty[:, j], float(yty[j]), reg_f
                         )
                         gamma_hat[:, j] = theta_j[:n_s]
@@ -275,6 +295,8 @@ class LongitudinalLMEEffects:
                         u_int_hat[:, j] = b_j[:, 0]
                         if has_slope and u_slp_hat is not None:
                             u_slp_hat[:, j] = b_j[:, 1]
+                        if fit_only_part is not None:
+                            fit_only_part[:, :, j] = _fixed_effect_part(w_j, b_blk, theta_j, first_fit_only)
 
                 g_mean = np.sum(gamma_hat * counts_s, axis=0, keepdims=True) / max(float(n_tr), 1.0)
                 gamma_hat = gamma_hat - g_mean
@@ -314,7 +336,7 @@ class LongitudinalLMEEffects:
                     res_1d = minimize_scalar(_neg_reml_1d, bounds=(-7.0, 4.5), method="bounded")
                     tau_opt = float(np.exp(float(res_1d.x)))
                     l_opt = np.array([[tau_opt]], dtype=np.float64)
-                    theta_j, b_j, _, _, rss_opt, _, _ = _woodbury_sufficient_stats(
+                    theta_j, b_j, _, _, rss_opt, _, w_j = _woodbury_sufficient_stats(
                         a_blk, b_blk, c_j, l_opt, ftf, fty_j, yty_j, reg_f
                     )
                     sig_e2 = max(rss_opt / dof, 1e-8)
@@ -352,7 +374,7 @@ class LongitudinalLMEEffects:
                         ],
                         dtype=np.float64,
                     )
-                    theta_j, b_j, _, _, rss_opt, _, _ = _woodbury_sufficient_stats(
+                    theta_j, b_j, _, _, rss_opt, _, w_j = _woodbury_sufficient_stats(
                         a_blk, b_blk, c_j, l_opt, ftf, fty_j, yty_j, reg_f
                     )
                     sig_e2 = max(rss_opt / dof, 1e-8)
@@ -370,6 +392,8 @@ class LongitudinalLMEEffects:
                 u_int_hat[:, j] = b_j[:, 0]
                 if has_slope and u_slp_hat is not None:
                     u_slp_hat[:, j] = b_j[:, 1]
+                if fit_only_part is not None:
+                    fit_only_part[:, :, j] = _fixed_effect_part(w_j, b_blk, theta_j, first_fit_only)
 
             g_mean = np.sum(gamma_hat * counts_s, axis=0, keepdims=True) / max(float(n_tr), 1.0)
             gamma_hat = gamma_hat - g_mean
@@ -387,8 +411,26 @@ class LongitudinalLMEEffects:
         self.var_u_ = var_u
         self.var_slope_ = var_slope
         self.cov_u_slope_ = cov_u_slope
+        self._fit_only_part = fit_only_part
+        self._n_fit_only = n_fit_only
         self.is_fitted_ = True
         return self
+
+    def release_fit_only_effects(self) -> None:
+        """Make the stored effects independent of the last `n_fit_only` covariates of each subject.
+
+        The BLUP of a subject is `W_i Z_i^T (z - F theta)`. This leaves the fit-only columns out of
+        `F theta` and keeps `W_i`, the variance components and the other fixed effects. The stored
+        effect then does not contain the subject's own fit-only values. `beta_` loses these columns.
+        """
+        if self._fit_only_part is None:
+            return
+        assert self.subject_intercepts_ is not None and self.beta_ is not None
+        self.subject_intercepts_ = self.subject_intercepts_ + self._fit_only_part[:, 0, :]
+        if self.subject_slopes_ is not None:
+            self.subject_slopes_ = self.subject_slopes_ + self._fit_only_part[:, 1, :]
+        self.beta_ = self.beta_[: self.beta_.shape[0] - self._n_fit_only]
+        self._fit_only_part = None
 
     def predict_subject_effects(
         self,

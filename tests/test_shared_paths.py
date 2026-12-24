@@ -52,6 +52,7 @@ NON_DEFAULT: dict[str, Any] = {
     "domain_mode": {"f0": "none"},
     "return_features_only": True,
     "on_confounded": "warn",
+    "fit_only_covar_cols": ["dx"],
 }
 
 # Parameters that an internal stage gets from its caller and not from the outer model
@@ -67,6 +68,7 @@ def _table() -> pd.DataFrame:
     df["subject_id"] = [f"P{i}" for i in rng.integers(0, 40, size=n)]
     df["age"], df["visit"], df["iqm"] = rng.uniform(20, 80, n), rng.uniform(0, 3, n), rng.normal(size=n)
     df["sex"], df["software"] = rng.choice(["F", "M"], n), rng.choice(["v1", "v2"], n)
+    df["dx"] = rng.choice(["HC", "PT"], n)
     return df
 
 

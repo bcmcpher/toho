@@ -14,7 +14,7 @@ It implements **Double-Shrinkage Bures-Wasserstein Optimal Transport (`BW-OT`)**
 1. **Full multivariate covariance alignment with minimum biological distortion:** Aligns every site's mean and $P \times P$ covariance onto the unique Bures-Wasserstein Fréchet barycenter $\mathbf{B}$ (or a user-specified `reference_site`) using the symmetric positive-definite Monge-Brenier optimal transport map $\mathbf{A}_s = \tilde{\Sigma}_s^{-1/2}(\tilde{\Sigma}_s^{1/2}\mathbf{B}\tilde{\Sigma}_s^{1/2})^{1/2}\tilde{\Sigma}_s^{-1/2}$, minimizing $\mathbb{E}\|\mathbf{Z} - T_s(\mathbf{Z})\|_2^2$.
 2. **Small-$N$ out-of-sample stability:** Double covariance shrinkage (per-site Ledoit-Wolf shrinkage blended with pooled global Ledoit-Wolf covariance by $\alpha_s = \min(1, n_s / \max(2P, 12))$) prevents covariance collapse when $n_{\text{site}} \ll P$.
 3. **Automatic non-Gaussian regime guardrail (`quantile_pre="auto"`):** Automatically applies monotone Empirical-Bayes shrunk 1D Wasserstein-1 marginal quantile pre-alignment (`Shrink-Quantile`) when $\min_s n_s \ge 25$, and falls back safely to pure affine `BW-OT` when small sites are present.
-4. **Strict train/test isolation by default:** Native `sklearn` `BaseEstimator` / `TransformerMixin` plugs directly into `Pipeline` and `cross_val_score` with zero test leakage; longitudinal mode restores random intercepts only for returning subjects (`u = 0` for unseen test subjects).
+4. **Strict train/test isolation by default:** Native `sklearn` `BaseEstimator` / `TransformerMixin` plugs directly into `Pipeline` and `cross_val_score`. `transform()` estimates nothing on test rows. A prediction target must be in `fit_only_covar_cols`, not in `covar_cols` (see [Prediction targets](#prediction-targets)). Longitudinal mode restores random intercepts only for returning subjects (`u = 0` for unseen test subjects).
 5. **Exact analytical invertibility & safe serialization:** Supports `.inverse_transform()` and pickle-free `.toho` / `.npz` model serialization (`save()` / `TohoHarmonizer.load()`).
 
 ---
@@ -46,6 +46,7 @@ pipe = Pipeline([
         site_col="site_id",
         covar_cols=["age", "sex"],
         spline_cols=["age"],
+        fit_only_covar_cols=["diagnosis"],  # the target: used in fit(), never in transform()
         quantile_pre="auto",
         return_features_only=True,
     )),
@@ -53,8 +54,32 @@ pipe = Pipeline([
     ("clf", LogisticRegression(max_iter=1000)),
 ])
 
-scores = cross_val_score(pipe, df, y, cv=5)
+scores = cross_val_score(pipe, df, df["diagnosis"], cv=5)
 ```
+
+#### Prediction targets
+
+Do not list a prediction target in `covar_cols` or `spline_cols`. For these columns, `transform()`
+subtracts the covariate effect, applies the site map, and restores the effect. The restored effect
+depends on the row's own value. Each harmonized test row then contains a function of its own label,
+and the test score is wrong in either direction.
+
+Use `fit_only_covar_cols` for the target:
+
+- `fit()` uses these columns to estimate the site effects and the other slopes. A different case mix
+  per site is then not removed as a site effect.
+- `transform()` and `inverse_transform()` do not use these columns, and they can be absent.
+- The site map also rescales the effect of the target, because the effect stays in the data.
+- Numeric columns enter linearly.
+- `fit()` raises an error if `y` holds the same information as a column in `covar_cols` or
+  `spline_cols`. It does not detect a target that is only derived from a covariate, such as an age group.
+- With `subject_col`, the random effect of a training subject does not contain that subject's label. Still
+  put all rows of a subject in one fold, because its rows resemble each other.
+- `adapt_unseen_site()` uses these columns if the calibration data have them. It warns, and uses the
+  training average, if a value is missing or was not seen in `fit()`.
+- A model from `extract_site_harmonizer()` does not contain the effect of these columns.
+- `fit_federated()` does not support `fit_only_covar_cols`.
+
 
 #### Input checks
 
@@ -87,6 +112,9 @@ harm_df, audit = harmonize_table(
 )
 print(audit.summary())
 ```
+
+This example protects `diagnosis` for a group comparison. Do not use its output to predict
+`diagnosis`. See [Prediction targets](#prediction-targets).
 
 ### 3. Stateful Fit / Transform / Save / Load
 

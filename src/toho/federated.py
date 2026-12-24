@@ -1097,6 +1097,10 @@ def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHar
             if s_key in scoped.scale_site_offsets_
             else {}
         )
+    # Pooled effects and category shares of the fit-only covariates. transform() does not need them,
+    # and adapt_unseen_site() warns that they are absent.
+    scoped.fit_only_encoder_ = None
+    scoped.fit_only_beta_ = None
     # Fit warnings describe the pooled cohort: they name other sites and give their sample sizes
     scoped.fit_warnings_ = []
     return scoped

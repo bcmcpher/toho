@@ -31,6 +31,7 @@ _GCV_GRID = np.logspace(-2.0, 5.0, 29, dtype=np.float64)
 _GCV_GAMMA = 1.4  # Standard mgcv/Kim-Gu GCV complexity inflation preventing small-N under-smoothing
 _OOD_QUANTILE = 0.95
 _MAX_LOSO_FOLDS = 12
+_COLLINEAR_TOL = 1e-7
 
 NuisanceAlphaMode = float | Literal["gcv"]
 
@@ -59,6 +60,30 @@ def _fit_orthogonal_projection(
     w_orth = np.linalg.solve(gram + reg, c_aug.T @ m_tr)
     m_orth = m_tr - c_aug @ w_orth
     return (np.asarray(m_orth, dtype=np.float64), np.asarray(w_orth, dtype=np.float64))
+
+
+def _drop_collinear_directions(m_fit: np.ndarray, applied: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Remove the directions of `m_fit` that keep almost none of their variance in `applied`.
+
+    `m_fit` is `applied` after a further projection. A direction that the projection explains
+    completely leaves only rounding error, and a slope fitted on it is arbitrary.
+
+    Returns `m_fit` without these directions, and the largest relative load of each column on them.
+    """
+    loads = np.zeros(applied.shape[1], dtype=np.float64)
+    _, s, vt = np.linalg.svd(applied, full_matrices=False)
+    keep = s > _COLLINEAR_TOL * max(float(np.max(s, initial=0.0)), _EPS)
+    if not np.any(keep):
+        return (m_fit, loads)
+    whiten = vt[keep].T / s[keep]
+    # Squared singular values are the shares of variance that remain after the projection
+    u, share_root, dirs = np.linalg.svd(m_fit @ whiten, full_matrices=False)
+    lost = share_root**2 < _COLLINEAR_TOL
+    if not np.any(lost):
+        return (m_fit, loads)
+    weights = np.abs(whiten @ dirs[lost].T) * np.linalg.norm(applied, axis=0)[:, None]
+    loads = np.max(weights / np.max(weights, axis=0, keepdims=True), axis=1)
+    return (np.asarray((u[:, ~lost] * share_root[~lost]) @ dirs[~lost] @ (s[keep, None] * vt[keep])), loads)
 
 
 def _apply_orthogonal_projection(
@@ -323,6 +348,7 @@ class ContinuousNuisanceModel:
         self.ood_cov_inv_: np.ndarray | None = None
         self.ood_d2_thresh_: float | None = None
         self.n_nuisance_features_: int = 0
+        self.collinear_cols_: list[str] = []
         self.is_fitted_: bool = False
 
     def _fit_and_clip(
@@ -408,9 +434,15 @@ class ContinuousNuisanceModel:
         nuis_data: pd.DataFrame | np.ndarray | None,
         c_tr: np.ndarray | None = None,
         *,
+        fit_only: np.ndarray | None = None,
         groups: np.ndarray | None = None,
     ) -> ContinuousNuisanceModel:
-        """Fit nuisance encoder, biological projection, OOD Mahalanobis guard, and SVD-GCV/LOSO slopes."""
+        """Fit nuisance encoder, biological projection, OOD Mahalanobis guard, and SVD-GCV/LOSO slopes.
+
+        The slopes are also adjusted for the covariates in `fit_only`. `predict_effect()` does not
+        need these.
+        """
+        self.collinear_cols_ = []
         nuis_clipped = self._fit_and_clip(nuis_data)
         self.encoder_ = CovariateDesignEncoder(
             covar_cols=self.nuisance_cols,
@@ -436,8 +468,17 @@ class ContinuousNuisanceModel:
         self.w_orth_ = w_orth
 
         y_centered = resid_tr - np.mean(resid_tr, axis=0, keepdims=True)
+        m_fit = m_orth
+        if fit_only is not None:
+            adjust = fit_only if c_tr is None else np.hstack([c_tr, fit_only])
+            m_fit, _ = _fit_orthogonal_projection(m_tr, adjust)
+            # predict_effect() applies the slopes to columns that are not adjusted for `fit_only`
+            applied = m_orth if self.orthogonalize_bio else m_tr - self.m_mean_
+            m_fit, loads = _drop_collinear_directions(m_fit, applied)
+            src = np.asarray(self.encoder_.output_sources(), dtype=object)
+            self.collinear_cols_ = list(dict.fromkeys(src[loads > 1e-4].tolist()))
         theta, alphas = _fit_ridge_svd_gcv(
-            m_orth,
+            m_fit,
             y_centered,
             ridge_alpha=self.ridge_alpha,
             groups=groups,
