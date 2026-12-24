@@ -1,6 +1,6 @@
 # Backlog
 
-Known issues without a spec, highest priority first. Each was checked on `72a5777`, 2026-12-24. Give
+Known issues, highest priority first. Each was checked on `72a5777`, 2026-12-24. Give
 an item its own branch when work starts. Write a spec first if the item is marked "needs a spec". Tick
 the item on the branch that fixes it.
 
@@ -13,12 +13,15 @@ the item on the branch that fixes it.
 - [x] **`fit_federated` has no `fit_only_covar_cols`.** Fixed 2026-12-24. The pooled and federated fits
   agree within 1e-10. See [the plan](federated-fit-only-covariates.md).
 
+- [ ] **Crossed models keep batch effects at small sites.** Found 2026-12-24. The outlier guard of the joint
+  mean model reduces the correction for all rows of a rare batch level. In a simulation, rows of a site
+  with 1 to 40 rows kept 46% to 92% of the coil effect. Step 1 of
+  [the spec](mean-shrinkage-other-stages.md).
+
 - [ ] **`mean_shrinkage="eb"` is off for some models.** These are models with an active heteroscedastic
-  or quantile stage, and crossed models. An earlier stage has removed the full site means there, so
-  small sites are still over-corrected. For the first two, a warning says so if a site is small. Needs a
-  spec, because the output changes.
-  - Start: `mean_shrinkage` in `estimator.py`, and the notes in
-    [site-moment-estimation](site-moment-estimation.md).
+  or quantile stage, and crossed models. The first two remove the full sample offset of a small site. For
+  these, a warning says so if a site is small. Specified in
+  [mean-shrinkage-other-stages](mean-shrinkage-other-stages.md), not implemented.
   - Done when: small sites keep the expected share of their mean in these models too.
 
 ## Messages and documentation
