@@ -23,14 +23,22 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.linear_model import LogisticRegression, Ridge
-from sklearn.metrics import r2_score, roc_auc_score
-from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, StratifiedKFold
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import r2_score
+from sklearn.model_selection import GroupKFold, KFold, StratifiedKFold
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from benchmarks.metrics import centered_truth_r2
 from toho import TohoHarmonizer, TohoRegimeWarning
+from toho._scoring import (
+    class_probabilities,
+    class_splits,
+    macro_auc,
+    make_folds,
+    numeric_splits,
+    ridge_predictions,
+)
 from toho.simulation import SimulatedCohort, list_simulation_presets, simulate_cohort
 
 _DEFAULT_DATA_ROOT = pathlib.Path(__file__).resolve().parents[2] / "data"
@@ -80,7 +88,7 @@ def _anchored_truth_r2(x_pred: np.ndarray, x_true: np.ndarray, offset: np.ndarra
     return float(np.mean(1.0 - ss_res[valid] / ss_tot[valid]))
 
 
-def _oos_class_probs(
+def _oos_auc(
     x: np.ndarray,
     y: np.ndarray,
     make_clf: Callable[[], Any],
@@ -88,38 +96,12 @@ def _oos_class_probs(
     groups: np.ndarray | None,
     min_count: int,
     seed: int,
-) -> np.ndarray | None:
-    """Out-of-fold class probabilities; `groups` keeps all rows of one subject in the same fold.
-
-    `y` holds codes 0..K-1. Returns None if a class has fewer than `min_count` rows (or groups).
-    """
-    n_classes = int(np.max(y)) + 1
-    if groups is None:
-        smallest = int(np.min(np.bincount(y)))
-    else:
-        smallest = min(len(np.unique(groups[y == k])) for k in range(n_classes))
-    if n_classes < 2 or smallest < min_count:
-        return None
-    n_splits = min(5, smallest)
-    if groups is None:
-        splits = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed).split(x, y)
-    else:
-        splits = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed).split(x, y, groups)
-    probs = np.zeros((len(y), n_classes), dtype=np.float64)
-    for tr, te in splits:
-        clf = make_clf()
-        clf.fit(x[tr], y[tr])
-        # A grouped training fold can lack a class, so align columns by label.
-        probs[np.ix_(te, clf.classes_)] = clf.predict_proba(x[te])
-    return probs
-
-
-def _macro_auc(y: np.ndarray, probs: np.ndarray | None) -> float:
-    if probs is None:
+) -> float:
+    """Out-of-fold macro AUC, or NaN if a class has fewer than `min_count` rows (or groups)."""
+    splits = class_splits(y, groups=groups, min_count=min_count, random_state=seed)
+    if splits is None:
         return float("nan")
-    if probs.shape[1] == 2:
-        return float(roc_auc_score(y, probs[:, 1]))
-    return float(np.mean([roc_auc_score(y == k, probs[:, k]) for k in range(probs.shape[1])]))
+    return macro_auc(y, class_probabilities(make_folds(x, splits), y, make_clf))
 
 
 def _site_eta2(x: np.ndarray, sites: np.ndarray) -> float:
@@ -142,7 +124,7 @@ def _site_rf_auc(
     x: np.ndarray, sites: np.ndarray, *, groups: np.ndarray | None = None, seed: int = 42
 ) -> float:
     y = np.asarray(pd.Categorical(sites).codes, dtype=np.int64)
-    probs = _oos_class_probs(
+    return _oos_auc(
         x,
         y,
         lambda: RandomForestClassifier(n_estimators=80, max_depth=6, random_state=seed, n_jobs=-1),
@@ -150,7 +132,6 @@ def _site_rf_auc(
         min_count=3,
         seed=seed,
     )
-    return _macro_auc(y, probs)
 
 
 def _site_cov_dispersion(x: np.ndarray, sites: np.ndarray) -> float:
@@ -190,22 +171,10 @@ def _oos_ridge_r2(x: np.ndarray, y: np.ndarray, *, groups: np.ndarray | None = N
     x_v, y_v = x[mask], y_arr[mask]
     if len(y_v) < 15:
         return float("nan")
-    preds = np.zeros_like(y_v)
-    if groups is not None:
-        g_v = groups[mask]
-        n_splits = min(5, len(np.unique(g_v)))
-        cv = GroupKFold(n_splits=n_splits)
-        splits = list(cv.split(x_v, y_v, g_v))
-    else:
-        rng = np.random.default_rng(seed)
-        idx = rng.permutation(len(y_v))
-        folds = np.array_split(idx, 5)
-        splits = [(np.concatenate([folds[j] for j in range(5) if j != i]), folds[i]) for i in range(5)]
-    for tr, te in splits:
-        model = make_pipeline(StandardScaler(), Ridge(alpha=10.0))
-        model.fit(x_v[tr], y_v[tr])
-        preds[te] = model.predict(x_v[te])
-    return float(r2_score(y_v, preds))
+    splits = numeric_splits(
+        len(y_v), groups=None if groups is None else groups[mask], random_state=seed
+    )
+    return float(r2_score(y_v, ridge_predictions(make_folds(x_v, splits), y_v)))
 
 
 def _oos_logreg_auc(
@@ -213,7 +182,7 @@ def _oos_logreg_auc(
 ) -> float:
     valid = np.asarray(pd.notna(y_raw))
     y = np.asarray(pd.Categorical(y_raw[valid]).codes, dtype=np.int64)
-    probs = _oos_class_probs(
+    return _oos_auc(
         x[valid],
         y,
         lambda: make_pipeline(StandardScaler(), LogisticRegression(max_iter=500)),
@@ -221,7 +190,6 @@ def _oos_logreg_auc(
         min_count=5,
         seed=seed,
     )
-    return _macro_auc(y, probs)
 
 
 def _fit_eval_toho(

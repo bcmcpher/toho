@@ -11,7 +11,7 @@ import pytest
 
 from toho import TohoHarmonizer, audit_harmonization, harmonize_table, simulate_cohort
 from toho.cli import main as cli_main
-from toho.diagnostics import _mean_site_eta2, _oos_covariate_score
+from toho.diagnostics import _mean_site_eta2
 
 
 def _make_iqm_cohort(
@@ -218,10 +218,16 @@ def test_p31_site_id_free_zero_shot_unseen_sites_and_bio_preservation() -> None:
     assert harm_eta2 < 0.45 * raw_eta2
 
     # Protected biological signals preserved (or improved!) on unseen sites despite strong bio-IQM correlation
-    _, age_raw = _oos_covariate_score(unseen_df[fcols].to_numpy(dtype=np.float64), unseen_df["age"])
-    _, age_harm = _oos_covariate_score(unseen_harm[fcols].to_numpy(dtype=np.float64), unseen_harm["age"])
-    _, sex_raw = _oos_covariate_score(unseen_df[fcols].to_numpy(dtype=np.float64), unseen_df["sex"])
-    _, sex_harm = _oos_covariate_score(unseen_harm[fcols].to_numpy(dtype=np.float64), unseen_harm["sex"])
+    bio = audit_harmonization(
+        unseen_df,
+        unseen_harm,
+        feature_cols=fcols,
+        site_col=None,
+        covar_cols=["age", "sex"],
+        run_classifiers=False,
+    ).covar_preservation
+    age_raw, age_harm = bio["age"]["raw"], bio["age"]["harmonized"]
+    sex_raw, sex_harm = bio["sex"]["raw"], bio["sex"]["harmonized"]
     assert age_raw is not None and age_harm is not None
     assert sex_raw is not None and sex_harm is not None
     assert age_harm >= age_raw - 0.03

@@ -88,6 +88,11 @@ harm_df, audit = harmonize_table(
 print(audit.summary())
 ```
 
+If a subject has more than one row, give `subject_col` to `audit_harmonization` or
+`toho audit --subject-col`. All rows of a subject then stay in one cross-validation fold.
+Without it, the classifiers recognize subjects, and the audit reports this as site signal.
+`harmonize_table` and `toho fit-transform` pass their subject column to the audit.
+
 ### 3. Stateful Fit / Transform / Save / Load
 
 ```python

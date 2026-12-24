@@ -292,7 +292,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ft.add_argument(
         "--no-classifiers",
         action="store_true",
-        help="Skip OOS LR/RF site classifiers during audit for faster execution.",
+        help="Skip cross-validated LR/RF site classifiers during audit for faster execution.",
     )
 
     # transform
@@ -357,6 +357,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Comma-separated nuisance/IQM columns to audit for attenuation.",
     )
+    p_au.add_argument(
+        "--subject-col",
+        type=str,
+        default=None,
+        help="Subject column for repeated measures: keeps all rows of a subject in one fold.",
+    )
     p_au.add_argument("--out-json", type=Path, default=None, help="Optional JSON output path.")
     p_au.add_argument(
         "--plot-out",
@@ -364,7 +370,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path (.png/.pdf/.svg) to write a 2x2 harmonization visual report (requires toho[plot]).",
     )
-    p_au.add_argument("--no-classifiers", action="store_true", help="Skip OOS LR/RF site classifiers.")
+    p_au.add_argument("--no-classifiers", action="store_true", help="Skip cross-validated LR/RF site classifiers.")
 
     return parser
 
@@ -460,6 +466,8 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> i
                 nuisance_cols=all_nuis,
                 run_classifiers=not args.no_classifiers,
                 extra_warnings=harm.fit_warnings_,
+                subject_col=args.subject_col,
+                fit_scope="same_rows",
             )
             if args.audit_json is not None:
                 args.audit_json.parent.mkdir(parents=True, exist_ok=True)
@@ -530,6 +538,7 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> i
             spline_cols=splines,
             nuisance_cols=nuisance_cols,
             run_classifiers=not args.no_classifiers,
+            subject_col=args.subject_col,
         )
         print(audit.summary())
         if args.out_json is not None:
