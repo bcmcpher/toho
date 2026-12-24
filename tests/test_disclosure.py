@@ -29,6 +29,7 @@ from toho.federated import (
     _quantile_probs,
     _round_outward,
 )
+from toho.serialization import model_from_state, model_to_state
 
 FEATURES = [f"f{j}" for j in range(4)]
 SITES = {"Hosp_A": "GE", "Hosp_B": "GE", "Hosp_C": "Philips", "Hosp_D": "Siemens"}
@@ -428,9 +429,9 @@ def test_export_of_an_adapted_nested_site() -> None:
     adapted = harm.adapt_unseen_site(rows)
     scoped = extract_site_harmonizer(adapted, "Hosp_D")
     np.testing.assert_allclose(scoped.transform(rows)[FEATURES], adapted.transform(rows)[FEATURES], atol=1e-12)
-    meta, arrays = scoped._to_state()
+    meta, arrays = model_to_state(scoped)
     assert "GE" not in str(meta) and "Hosp_A" not in str(meta)
-    restored = TohoHarmonizer._from_state(meta, arrays)
+    restored = model_from_state(TohoHarmonizer, meta, arrays)
     np.testing.assert_allclose(restored.transform(rows)[FEATURES], scoped.transform(rows)[FEATURES], atol=1e-12)
 
 

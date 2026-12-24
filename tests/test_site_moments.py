@@ -13,6 +13,7 @@ import pytest
 from toho import TohoHarmonizer
 from toho.estimator import TohoRegimeWarning
 from toho.federated import extract_site_harmonizer, fit_federated
+from toho.serialization import model_from_state, model_to_state
 from toho.transport import (
     BuresWassersteinMap,
     estimate_between_site_variance,
@@ -181,10 +182,10 @@ def test_file_of_an_earlier_version_keeps_its_unshrunk_means(tmp_path: Path) -> 
     rng = np.random.default_rng(7)
     x, s = _sample(rng, rng.normal(0.0, 1.0, size=(6, 3)), [30] * 5 + [3])
     harm = _fit(x, s, robust=False, mean_shrinkage="none")
-    meta, arrays = harm._to_state()
+    meta, arrays = model_to_state(harm)
     del meta["params"]["mean_shrinkage"], meta["bw_map"]["mean_shrinkage"]
     assert not {"bw_tau2", "bw_sigma2", "bw_prior_mean"} & set(arrays)
-    old = TohoHarmonizer._from_state(meta, arrays)
+    old = model_from_state(TohoHarmonizer, meta, arrays)
     assert old.mean_shrinkage == "none" and old.bw_map_ is not None and old.bw_map_.mean_shrinkage == "none"
     np.testing.assert_array_equal(old.transform(x, sites=s), harm.transform(x, sites=s))
 

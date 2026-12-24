@@ -1,6 +1,6 @@
 # Unseen-subject harmonization in longitudinal mode
 
-Status: implemented on `plan/unseen-subject-harmonization`, 2026-12-24
+Status: implemented and merged to `main`, 2026-12-24
 
 ## Problem
 

@@ -1,30 +1,31 @@
-"""Scikit-learn compatible Transport-Optimal Harmonization Operator (`TohoHarmonizer`) and functional API.
+"""Scikit-learn compatible Transport-Optimal Harmonization Operator (`TohoHarmonizer`).
 
 Provides:
 - `TohoHarmonizer` (alias `BWOTHarmonizer`): stateful `BaseEstimator` / `TransformerMixin`
   implementing strictly train-fitted multi-site harmonization with exact analytical
   `inverse_transform()`, unseen-site calibration (`adapt_unseen_site()`), and pickle-free
   `.toho` / `.npz` serialization (`save()` / `load()`).
-- `harmonize_table()`: one-line pooled DataFrame harmonization with optional diagnostic audit.
 - `TohoRegimeWarning`: warning emitted when small-N site counts trigger safety guardrails.
+
+`toho.inputs` resolves the arguments, `toho.serialization` defines the file format, and `toho.table`
+contains `harmonize_table()`.
 """
 
 from __future__ import annotations
 
 import copy
-import json
 import warnings
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
-from scipy import sparse
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.utils.validation import check_is_fitted
 
+from toho._warnings import TohoRegimeWarning
 from toho.covariates import (
     ConfoundedMode,
     CovariateDesignEncoder,
@@ -35,9 +36,17 @@ from toho.covariates import (
     fit_covariate_effects,
     fit_log_scale_effects,
 )
-from toho.diagnostics import HarmonizationAudit, _mean_site_eta2, audit_harmonization
+from toho.diagnostics import _mean_site_eta2
 from toho.domains import DomainLinkTransform, DomainMode, FeatureDomain
-from toho.longitudinal import LMESolverMode, LongitudinalLMEEffects, RowJacobian, SubjectRows
+from toho.inputs import (
+    ResolvedInputs,
+    analyze_batch_topology,
+    check_target,
+    coerce_id_array,
+    normalize_site_col,
+    resolve_inputs,
+)
+from toho.longitudinal import LMESolverMode, LongitudinalLMEEffects, SubjectRows
 from toho.nuisance import ContinuousNuisanceModel, NuisanceAlphaMode
 from toho.quantile import (
     QuantileBarycenterMap,
@@ -45,6 +54,25 @@ from toho.quantile import (
     mean_abs_skewness,
     resolve_quantile_rule,
     skipped_sites_message,
+)
+from toho.serialization import PARAM_SPECS, read_model, write_model
+from toho.steps import (
+    BatchRows,
+    RemoveJointMean,
+    RemoveNuisance,
+    Rows,
+    RunStage,
+    Standardize,
+    batch_steps,
+    effect_step,
+    inverse_jacobian,
+    model_steps,
+    quantile_step,
+    run_forward,
+    run_inverse,
+    scale_step,
+    site_offset_rows,
+    site_steps,
 )
 from toho.transport import (
     MEAN_SHRINKAGE_OFF_MESSAGE,
@@ -59,232 +87,12 @@ if TYPE_CHECKING:
     from toho.federated import FederatedFitReport
 
 _EPS = 1e-8
-_SCHEMA_VERSION = "0.5.0"
-_SUPPORTED_SCHEMA_MAJOR = 0
-_MAX_SUPPORTED_SCHEMA_MINOR = 5
 
 BatchOrderMode = Literal["auto", "given"]
 MultibatchStrategy = Literal["auto", "hierarchical", "sequential"]
 RobustMode = bool | Literal["auto"]
 
-
-def _is_nested_in(child_arr: np.ndarray, parent_arr: np.ndarray) -> bool:
-    """Return True if every unique value in `child_arr` maps to exactly one value in `parent_arr`."""
-    mapping: dict[str, str] = {}
-    for c_val, p_val in zip(child_arr, parent_arr, strict=True):
-        cs = str(c_val)
-        ps = str(p_val)
-        prev = mapping.get(cs)
-        if prev is None:
-            mapping[cs] = ps
-        elif prev != ps:
-            return False
-    return True
-
-
-def _analyze_batch_topology(
-    batch_dict: dict[str, np.ndarray],
-) -> tuple[bool, list[list[str]]]:
-    """Detect nested chains vs. crossed factors across batch columns in O(N * B^2).
-
-    Returns
-    -------
-    tuple[bool, list[list[str]]]
-        `(is_purely_nested, chains)` where each chain is ordered coarsest -> finest
-        (strictly increasing cardinality). If `is_purely_nested` is True, `len(chains) == 1`
-        and every column belongs to a single nested hierarchy (e.g., `["vendor", "site_id"]`).
-    """
-    cols = list(batch_dict.keys())
-    n_uniq = {c: int(len(np.unique(batch_dict[c]))) for c in cols}
-    ordered = sorted(cols, key=lambda c: (n_uniq[c], cols.index(c)))
-
-    # Purely nested check along cardinality-sorted order
-    if all(_is_nested_in(batch_dict[ordered[i + 1]], batch_dict[ordered[i]]) for i in range(len(ordered) - 1)):
-        # Drop exact 1-to-1 alias parents with identical cardinality (keep finest label)
-        dedup: list[str] = []
-        for c in ordered:
-            if dedup and n_uniq[c] == n_uniq[dedup[-1]] and _is_nested_in(batch_dict[dedup[-1]], batch_dict[c]):
-                dedup[-1] = c
-            else:
-                dedup.append(c)
-        return (True, [dedup])
-
-    # Partially nested / crossed: group any strictly nested parent -> child pairs into chains
-    # For each column c, find its finest strict parent p (largest n_uniq[p] < n_uniq[c] with c nested in p)
-    direct_parent: dict[str, str | None] = {}
-    children_of: dict[str, list[str]] = {c: [] for c in ordered}
-    for idx, c in enumerate(ordered):
-        best_p: str | None = None
-        for p in reversed(ordered[:idx]):
-            if n_uniq[p] < n_uniq[c] and _is_nested_in(batch_dict[c], batch_dict[p]):
-                best_p = p
-                break
-        direct_parent[c] = best_p
-        if best_p is not None:
-            children_of[best_p].append(c)
-
-    # Leaves are columns with no children; each leaf traces its unique chain up to its root
-    leaves = [c for c in ordered if not children_of[c]]
-    chains: list[list[str]] = []
-    for leaf in leaves:
-        chain = [leaf]
-        cur = direct_parent[leaf]
-        while cur is not None:
-            chain.append(cur)
-            cur = direct_parent[cur]
-        chain.reverse()
-        chains.append(chain)
-    return (False, chains)
-
-
-def _normalize_site_col(
-    site_col: str | Sequence[str] | None,
-) -> tuple[str | None, list[str] | None]:
-    """Normalize `site_col` into `(single_site_col, multi_batch_cols)`.
-
-    Returns:
-      - `(None, None)` for site-ID-free mode (`site_col=None`).
-      - `(col, None)` for single-batch mode (`str` or length-1 sequence).
-      - `(None, cols)` for multi-batch sequential mode (sequence of >= 2 unique column names).
-    """
-    if site_col is None:
-        return (None, None)
-    if isinstance(site_col, str):
-        return (site_col, None)
-    if isinstance(site_col, Sequence):
-        cols = list(dict.fromkeys(str(c) for c in site_col))
-        if len(cols) == 0:
-            raise ValueError(
-                "site_col sequence must not be empty; pass site_col=None for site-ID-free mode."
-            )
-        if len(cols) == 1:
-            return (cols[0], None)
-        return (None, cols)
-    raise TypeError(
-        f"site_col must be a str, a sequence of str, or None; got {type(site_col)!r}."
-    )
-
-
-def _coerce_id_array(
-    values: pd.Series | Sequence[Any] | np.ndarray,
-    name: str,
-) -> np.ndarray:
-    """Validate that an identifier column/array has no missing values and return a string ndarray."""
-    if isinstance(values, pd.Series):
-        if bool(values.isna().any()):
-            raise ValueError(f"{name} contains missing (NaN/None) values.")
-        return values.astype(str).to_numpy()
-    arr_obj = np.asarray(values, dtype=object)
-    if bool(np.any(pd.isna(arr_obj))):
-        raise ValueError(f"{name} contains missing (NaN/None) values.")
-    return arr_obj.astype(str)
-
-
-def _validate_schema_version(raw_version: Any) -> tuple[int, int, int]:
-    """Parse and validate `.toho` archive schema version for compatibility."""
-    if not isinstance(raw_version, str):
-        raise ValueError(
-            f"Invalid or missing schema_version in toho model archive: {raw_version!r}."
-        )
-    parts = raw_version.strip().split(".")
-    if len(parts) != 3 or not all(p.isdigit() for p in parts):
-        raise ValueError(f"Malformed schema_version in toho model archive: {raw_version!r}.")
-    major, minor, patch = int(parts[0]), int(parts[1]), int(parts[2])
-    if major != _SUPPORTED_SCHEMA_MAJOR or minor > _MAX_SUPPORTED_SCHEMA_MINOR:
-        raise ValueError(
-            f"Unsupported toho model schema_version {raw_version!r}; "
-            f"this version of toho supports schema versions "
-            f"{_SUPPORTED_SCHEMA_MAJOR}.0.x–{_SUPPORTED_SCHEMA_MAJOR}.{_MAX_SUPPORTED_SCHEMA_MINOR}.x."
-        )
-    return (major, minor, patch)
-
-
-def _names(value: Sequence[str] | None) -> list[str] | None:
-    return None if value is None else list(value)
-
-
-def _write_site_col(value: str | Sequence[str] | None) -> str | list[str] | None:
-    return value if value is None or isinstance(value, str) else [str(c) for c in value]
-
-
-def _write_str_or_mapping(value: Any) -> Any:
-    return {str(k): str(v) for k, v in value.items()} if isinstance(value, Mapping) else value
-
-
-def _read_ridge_alpha(value: Any) -> NuisanceAlphaMode:
-    return "gcv" if value == "gcv" else float(value)
-
-
-def _read_quantile_pair(value: Any) -> tuple[float, float] | None:
-    return None if value is None else (float(value[0]), float(value[1]))
-
-
-def _same(value: Any) -> Any:
-    return value
-
-
-_REQUIRED: Any = object()
-
-
-@dataclass(frozen=True)
-class _ParamSpec:
-    """How a `.toho` file stores one constructor parameter."""
-
-    write: Callable[[Any], Any] = _same
-    read: Callable[[Any], Any] = _same
-    # The value for a file that an earlier version wrote without this parameter. It reproduces the
-    # behavior of that version, so it can differ from the constructor default.
-    if_missing: Any = _REQUIRED
-
-
-# One entry per constructor parameter, in file order. Add a new parameter here with `if_missing` set.
-_PARAM_SPECS: dict[str, _ParamSpec] = {
-    "feature_cols": _ParamSpec(write=_names),
-    "site_col": _ParamSpec(write=_write_site_col),
-    "covar_cols": _ParamSpec(write=_names),
-    "spline_cols": _ParamSpec(write=_names),
-    "nuisance_cols": _ParamSpec(write=_names, if_missing=None),
-    "nuisance_spline_cols": _ParamSpec(write=_names, if_missing=None),
-    "nuisance_ridge_alpha": _ParamSpec(read=_read_ridge_alpha, if_missing="gcv"),
-    "orthogonalize_nuisance": _ParamSpec(read=bool, if_missing=True),
-    "nuisance_clip_quantiles": _ParamSpec(write=_names, read=_read_quantile_pair, if_missing=None),
-    "nuisance_cv_groups": _ParamSpec(if_missing=None),
-    "batch_order": _ParamSpec(if_missing="auto"),
-    "batch_min_eta2": _ParamSpec(read=float, if_missing=0.005),
-    "multibatch_strategy": _ParamSpec(if_missing="auto"),
-    "batch_min_cov_relevance": _ParamSpec(read=float, if_missing=0.15),
-    "subject_col": _ParamSpec(),
-    "random_slope_col": _ParamSpec(if_missing=None),
-    "lme_solver": _ParamSpec(if_missing="ridge_blup"),
-    "quantile_pre": _ParamSpec(),
-    "quantile_auto_min_n": _ParamSpec(read=int),
-    "quantile_auto_min_skew": _ParamSpec(read=float, if_missing=0.0),
-    "n_quantiles": _ParamSpec(read=int),
-    "quantile_shrinkage_n0": _ParamSpec(read=float),
-    "cov_shrinkage": _ParamSpec(),
-    "mean_shrinkage": _ParamSpec(if_missing="none"),
-    "reference_site": _ParamSpec(write=_write_str_or_mapping),
-    "n_knots": _ParamSpec(read=int),
-    "ridge_alpha": _ParamSpec(read=float),
-    "barycenter_iter": _ParamSpec(read=int),
-    "heteroscedastic": _ParamSpec(read=bool, if_missing=False),
-    "scale_ridge_alpha": _ParamSpec(read=float, if_missing=1.0),
-    "scale_log_clip": _ParamSpec(read=float, if_missing=2.0),
-    "robust": _ParamSpec(if_missing=False),
-    "robust_huber_k": _ParamSpec(read=float, if_missing=1.5),
-    "domain_mode": _ParamSpec(write=_write_str_or_mapping, if_missing="none"),
-    "return_features_only": _ParamSpec(read=bool),
-    "on_confounded": _ParamSpec(if_missing="error"),
-    "fit_only_covar_cols": _ParamSpec(write=_names, if_missing=None),
-}
-
-
-def _read_params(params: Mapping[str, Any]) -> dict[str, Any]:
-    """Return constructor arguments from the `params` metadata of a `.toho` file."""
-    return {
-        name: spec.read(params[name] if spec.if_missing is _REQUIRED else params.get(name, spec.if_missing))
-        for name, spec in _PARAM_SPECS.items()
-    }
+__all__ = ["BWOTHarmonizer", "BatchOrderMode", "MultibatchStrategy", "RobustMode", "TohoHarmonizer", "TohoRegimeWarning"]
 
 
 def _hstack(*blocks: np.ndarray | None) -> np.ndarray | None:
@@ -293,41 +101,7 @@ def _hstack(*blocks: np.ndarray | None) -> np.ndarray | None:
     return (np.hstack(present) if len(present) > 1 else present[0]) if present else None
 
 
-def _same_information(target: np.ndarray, column: np.ndarray) -> bool:
-    """Return True if `target` equals `column`, apart from a relabeling or a linear rescaling."""
-    known = ~(pd.isna(target) | pd.isna(column))
-    a, b = target[known], column[known]
-    codes_a, levels_a = pd.factorize(a)
-    codes_b, _ = pd.factorize(b)
-    if len(a) < 3 or len(levels_a) < 2:
-        return False
-    # Codes follow the order of appearance, so they are equal exactly if the values map one to one.
-    # That is always so when no value repeats, and then it says nothing.
-    if len(levels_a) <= len(a) / 2 and np.array_equal(codes_a, codes_b):
-        return True
-    try:
-        a_num, b_num = a.astype(np.float64), b.astype(np.float64)
-    except (TypeError, ValueError):
-        return False
-    if np.ptp(b_num) == 0.0 or not (np.all(np.isfinite(a_num)) and np.all(np.isfinite(b_num))):
-        return False
-    return bool(abs(np.corrcoef(a_num, b_num)[0, 1]) > 1.0 - 1e-10)
-
-
-@dataclass(frozen=True)
-class _RowEffects:
-    """Covariate and subject effects of each row, in the units of the residuals."""
-
-    design: np.ndarray | None
-    covariate: np.ndarray
-    subject: np.ndarray | None  # None when the model is not longitudinal
-
-
-class TohoRegimeWarning(UserWarning):
-    """Warning emitted when small-N site counts trigger a harmonization regime guardrail."""
-
-
-class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
+class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
     """Transport-Optimal Harmonization Operator (`toho`) via Regularized Bures-Wasserstein OT.
 
     Implements a strictly train-fitted, leakage-free multi-stage harmonization pipeline:
@@ -550,12 +324,12 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
     feature_domains_: list[FeatureDomain]
     is_fitted_: bool
 
+    # Effect of `fit_only_covar_cols`. Only adapt_unseen_site() uses it after fit().
+    fit_only_encoder_: CovariateDesignEncoder | None
+    fit_only_beta_: np.ndarray | None
+
     # True on the internal stages of a multi-batch model. The outer model runs the input checks.
     _is_stage: bool = False
-
-    # Fitted effect of `fit_only_covar_cols`. Only adapt_unseen_site() uses it after fit().
-    fit_only_encoder_: CovariateDesignEncoder | None = None
-    fit_only_beta_: np.ndarray | None = None
 
     def __init__(
         self,
@@ -644,10 +418,77 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 "This pickled or .joblib model was saved by an earlier version of toho and cannot be "
                 "used. Refit the model, and save it as .toho to keep it readable by later versions."
             )
-        for name, spec in _PARAM_SPECS.items():
+        for name, spec in PARAM_SPECS.items():
             if name not in state:  # a parameter that is newer than the pickle
                 state[name] = spec.if_missing
+        if state.get("is_fitted_", False):  # attributes that a loaded or federated model did not set
+            state.setdefault("fit_only_encoder_", None)
+            state.setdefault("fit_only_beta_", None)
         super().__setstate__(state)
+
+    def _reset_fitted(self, feature_cols: list[str]) -> None:
+        """Set every fitted attribute to the value of a model that changes nothing.
+
+        `fit()`, `fit_federated()` and the loader call this first, then set only what differs. Add a
+        new fitted attribute here.
+        """
+        n_features = len(feature_cols)
+        self.is_fitted_ = False
+        self.feature_cols_ = feature_cols
+        self.n_features_in_ = n_features
+        self.fit_warnings_ = []
+        self.domain_link_ = DomainLinkTransform(domain_mode="none").fit(
+            np.zeros((1, n_features), dtype=np.float64), feature_names=feature_cols
+        )
+        self.domain_active_ = False
+        self.feature_domains_ = list(self.domain_link_.feature_domains_)
+        self.robust_active_ = False
+        self.robust_outlier_frac_ = 0.0
+        self.robust_max_z_ = 0.0
+        # Covariate, subject and nuisance effects
+        self.covariate_encoder_ = CovariateDesignEncoder(
+            covar_cols=self.covar_cols, spline_cols=self.spline_cols, n_knots=self.n_knots
+        ).fit(None)
+        self.beta_ = None
+        self.fit_only_encoder_ = None
+        self.fit_only_beta_ = None
+        self.use_longitudinal_ = False
+        self.lme_ = None
+        self.long_mu_ = None
+        self.long_sd_ = None
+        self.nuisance_active_ = False
+        self.nuisance_model_ = None
+        self.nuisance_alphas_ = None
+        # Site maps
+        self.has_site_ = True
+        self.site_counts_ = {}
+        self.heteroscedastic_active_ = False
+        self.scale_beta_ = None
+        self.scale_target_intercept_ = None
+        self.scale_site_offsets_ = {}
+        self.quantile_active_ = False
+        self.quantile_skew_excess_ = 0.0
+        self.quantile_map_ = None
+        self.resid_mean_ = np.zeros(n_features, dtype=np.float64)
+        self.resid_scale_ = np.ones(n_features, dtype=np.float64)
+        self.bw_map_ = None
+        # Batch columns
+        self.is_multibatch_ = False
+        self.multibatch_topology_ = "single"
+        self.batch_cols_ = []
+        self.parent_cols_ = []
+        self.leaf_site_col_ = None
+        self.parent_cov_weights_ = {}
+        self.batch_cov_relevances_ = {}
+        self.joint_batch_mean_model_ = None
+        self.joint_batch_mean_cols_ = []
+        self.batch_order_ = []
+        self.batch_skipped_ = []
+        self.batch_skipped_levels_ = {}
+        self.batch_stages_ = []
+        self.batch_stage_cols_ = []
+        self.batch_stage_parent_cols_ = []
+        self.batch_variance_history_ = []
 
     def _encode_covariates(
         self, cov_input: pd.DataFrame | np.ndarray | None
@@ -666,33 +507,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             )
         fit_only_enc = CovariateDesignEncoder(covar_cols=self.fit_only_covar_cols)
         return (enc, c_arr, fit_only_enc, fit_only_enc.fit_transform(cov_input))
-
-    def _check_target(self, y: Any, cov_input: pd.DataFrame | np.ndarray | None, n_rows: int) -> None:
-        """Raise if the prediction target `y` is also a protected covariate."""
-        targets: Any = y if sparse.issparse(y) else np.asarray(y)
-        if targets.ndim == 0 or targets.shape[0] != n_rows:
-            raise ValueError(f"y must have one value per row of X ({n_rows}); got shape {targets.shape}.")
-        columns: dict[str, np.ndarray] = {}
-        if isinstance(cov_input, pd.DataFrame):
-            names = dict.fromkeys([*(self.covar_cols or []), *(self.spline_cols or [])])
-            columns = {c: np.asarray(cov_input[c]) for c in names if c in cov_input.columns}
-        elif cov_input is not None:
-            arr = np.asarray(cov_input).reshape(n_rows, -1)
-            columns = {f"covars[:, {j}]": arr[:, j] for j in range(arr.shape[1])}
-        if sparse.issparse(targets):
-            matrix: Any = targets
-            by_column = matrix.reshape((n_rows, -1)).tocsc()  # one dense column at a time
-            per_target = (by_column[:, [j]].toarray().ravel() for j in range(by_column.shape[1]))
-        else:
-            per_target = iter(targets.reshape(n_rows, -1).T)
-        matches = {name for t in per_target for name, col in columns.items() if _same_information(t, col)}
-        found = [name for name in columns if name in matches]
-        if found:
-            raise ValueError(
-                f"The prediction target y is also a protected covariate: {found}. transform() restores "
-                f"covariate effects from the covariate values of each row, so every harmonized row would "
-                f"contain a function of its own label. Move these columns to fit_only_covar_cols."
-            )
 
     def _check_confounding(
         self,
@@ -817,193 +631,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 f"They are treated as the reference category."
             )
         if parts:
-            # Level 4 is the caller: scikit-learn wraps transform() in one more frame
-            warnings.warn(" ".join(parts), TohoRegimeWarning, stacklevel=4)
-
-    def _validate_nuisance_overlap(self) -> None:
-        bio_cols = set(self.covar_cols or []) | set(self.spline_cols or [])
-        nuis_cols = set(self.nuisance_cols or []) | set(self.nuisance_spline_cols or [])
-        overlap = sorted(bio_cols & nuis_cols)
-        if overlap:
-            raise ValueError(
-                f"Columns cannot appear in both protected covariates (covar_cols/spline_cols) "
-                f"and nuisance_cols/nuisance_spline_cols: {overlap}."
-            )
-        overlap = sorted((bio_cols | nuis_cols) & set(self.fit_only_covar_cols or []))
-        if overlap:
-            raise ValueError(
-                f"Columns in fit_only_covar_cols cannot also be in covar_cols, spline_cols, nuisance_cols "
-                f"or nuisance_spline_cols: {overlap}."
-            )
-
-    def _resolve_inputs(
-        self,
-        X: pd.DataFrame | np.ndarray,
-        *,
-        sites: Sequence[Any] | np.ndarray | Mapping[str, Sequence[Any] | np.ndarray] | None,
-        covars: pd.DataFrame | np.ndarray | None,
-        nuisance: pd.DataFrame | np.ndarray | None,
-        subjects: Sequence[Any] | np.ndarray | None,
-        random_slopes: Sequence[Any] | np.ndarray | None,
-        is_fit: bool,
-    ) -> tuple[
-        np.ndarray,
-        np.ndarray | None,
-        dict[str, np.ndarray] | None,
-        pd.DataFrame | np.ndarray | None,
-        pd.DataFrame | np.ndarray | None,
-        np.ndarray | None,
-        np.ndarray | None,
-        list[str] | None,
-    ]:
-        self._validate_nuisance_overlap()
-        single_site_col, multi_batch_cols = _normalize_site_col(self.site_col)
-        has_df_nuis = bool(self.nuisance_cols) or bool(self.nuisance_spline_cols)
-
-        if isinstance(X, pd.DataFrame):
-            if is_fit:
-                if self.feature_cols is not None:
-                    fcols = list(self.feature_cols)
-                    missing = [c for c in fcols if c not in X.columns]
-                    if missing:
-                        raise ValueError(f"Missing feature_cols in DataFrame: {missing}")
-                else:
-                    raise ValueError(
-                        "feature_cols is required when X is a DataFrame. Every listed column is "
-                        "changed, so the features are not guessed from the numeric columns."
-                    )
-            else:
-                fcols = list(self.feature_cols_)
-                missing = [c for c in fcols if c not in X.columns]
-                if missing:
-                    raise ValueError(f"Missing feature_cols in DataFrame: {missing}")
-
-            x_arr = X[fcols].to_numpy(dtype=np.float64)
-            s_arr: np.ndarray | None = None
-            batch_dict: dict[str, np.ndarray] | None = None
-            if sites is not None:
-                if isinstance(sites, Mapping):
-                    batch_dict = {}
-                    for bcol, bvals in sites.items():
-                        arr = _coerce_id_array(bvals, f"sites[{bcol!r}]")
-                        if len(arr) != x_arr.shape[0]:
-                            raise ValueError(
-                                f"Length of sites[{bcol!r}] ({len(arr)}) does not match X rows ({x_arr.shape[0]})."
-                            )
-                        batch_dict[str(bcol)] = arr
-                else:
-                    s_arr = _coerce_id_array(sites, "sites")
-                    if len(s_arr) != x_arr.shape[0]:
-                        raise ValueError(
-                            f"Length of sites ({len(s_arr)}) does not match X rows ({x_arr.shape[0]})."
-                        )
-            elif multi_batch_cols is not None:
-                batch_dict = {}
-                for bcol in multi_batch_cols:
-                    if bcol not in X.columns:
-                        raise ValueError(f"site_col batch column {bcol!r} not found in DataFrame.")
-                    batch_dict[bcol] = _coerce_id_array(X[bcol], f"site_col={bcol!r}")
-            elif single_site_col is not None:
-                if single_site_col not in X.columns:
-                    raise ValueError(f"site_col={single_site_col!r} not found in DataFrame.")
-                s_arr = _coerce_id_array(X[single_site_col], f"site_col={single_site_col!r}")
-
-            cov_obj: pd.DataFrame | np.ndarray | None = covars if covars is not None else X
-            nuis_obj: pd.DataFrame | np.ndarray | None = (
-                nuisance if nuisance is not None else (X if has_df_nuis else None)
-            )
-
-            subj_arr: np.ndarray | None = None
-            if subjects is not None:
-                subj_arr = _coerce_id_array(subjects, "subjects")
-                if len(subj_arr) != x_arr.shape[0]:
-                    raise ValueError(
-                        f"Length of subjects ({len(subj_arr)}) does not match X rows ({x_arr.shape[0]})."
-                    )
-            elif self.subject_col is not None:
-                if self.subject_col in X.columns:
-                    subj_arr = _coerce_id_array(X[self.subject_col], f"subject_col={self.subject_col!r}")
-                elif is_fit:
-                    raise ValueError(f"subject_col={self.subject_col!r} not found in DataFrame.")
-
-            slope_arr: np.ndarray | None = None
-            if random_slopes is not None:
-                slope_arr = np.asarray(random_slopes, dtype=np.float64).ravel()
-                if len(slope_arr) != x_arr.shape[0]:
-                    raise ValueError(
-                        f"Length of random_slopes ({len(slope_arr)}) does not match X rows ({x_arr.shape[0]})."
-                    )
-            elif self.random_slope_col is not None:
-                if self.random_slope_col in X.columns:
-                    slope_arr = X[self.random_slope_col].to_numpy(dtype=np.float64).ravel()
-                elif is_fit:
-                    raise ValueError(
-                        f"random_slope_col={self.random_slope_col!r} not found in DataFrame."
-                    )
-            if slope_arr is not None and not np.all(np.isfinite(slope_arr)):
-                raise ValueError("random_slope_col / random_slopes contains NaN or Inf values.")
-
-            return (x_arr, s_arr, batch_dict, cov_obj, nuis_obj, subj_arr, slope_arr, fcols)
-
-        x_arr = np.asarray(X, dtype=np.float64)
-        if x_arr.ndim != 2:
-            raise ValueError(f"Expected 2D feature array; got shape {x_arr.shape}.")
-
-        s_arr = None
-        batch_dict = None
-        if sites is not None:
-            if isinstance(sites, Mapping):
-                batch_dict = {}
-                for bcol, bvals in sites.items():
-                    arr = _coerce_id_array(bvals, f"sites[{bcol!r}]")
-                    if len(arr) != x_arr.shape[0]:
-                        raise ValueError(
-                            f"Length of sites[{bcol!r}] ({len(arr)}) does not match X rows ({x_arr.shape[0]})."
-                        )
-                    batch_dict[str(bcol)] = arr
-            else:
-                sites_obj = np.asarray(sites, dtype=object)
-                if sites_obj.ndim == 2:
-                    if sites_obj.shape[0] != x_arr.shape[0]:
-                        raise ValueError(
-                            f"Rows of 2D sites ({sites_obj.shape[0]}) do not match X rows ({x_arr.shape[0]})."
-                        )
-                    if multi_batch_cols is not None and len(multi_batch_cols) == sites_obj.shape[1]:
-                        bnames = multi_batch_cols
-                    else:
-                        bnames = [f"batch_{j}" for j in range(sites_obj.shape[1])]
-                    batch_dict = {
-                        bnames[j]: _coerce_id_array(sites_obj[:, j], f"sites[:, {j}]")
-                        for j in range(sites_obj.shape[1])
-                    }
-                else:
-                    s_arr = _coerce_id_array(sites, "sites")
-                    if len(s_arr) != x_arr.shape[0]:
-                        raise ValueError(
-                            f"Length of sites ({len(s_arr)}) does not match X rows ({x_arr.shape[0]})."
-                        )
-        elif single_site_col is not None or multi_batch_cols is not None:
-            raise ValueError(
-                "`sites` must be provided when passing a NumPy array to TohoHarmonizer "
-                "(or set site_col=None with nuisance=... for site-ID-free mode)."
-            )
-
-        subj_arr = _coerce_id_array(subjects, "subjects") if subjects is not None else None
-        if subj_arr is not None and len(subj_arr) != x_arr.shape[0]:
-            raise ValueError(
-                f"Length of subjects ({len(subj_arr)}) does not match X rows ({x_arr.shape[0]})."
-            )
-        slope_arr = (
-            np.asarray(random_slopes, dtype=np.float64).ravel() if random_slopes is not None else None
-        )
-        if slope_arr is not None:
-            if len(slope_arr) != x_arr.shape[0]:
-                raise ValueError(
-                    f"Length of random_slopes ({len(slope_arr)}) does not match X rows ({x_arr.shape[0]})."
-                )
-            if not np.all(np.isfinite(slope_arr)):
-                raise ValueError("random_slopes contains NaN or Inf values.")
-        return (x_arr, s_arr, batch_dict, covars, nuisance, subj_arr, slope_arr, None)
+            # Level 5 is the caller: scikit-learn wraps transform() in one more frame
+            warnings.warn(" ".join(parts), TohoRegimeWarning, stacklevel=5)
 
     def _fit_effects(
         self,
@@ -1028,9 +657,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         n_c = c_tr.shape[1] if c_tr is not None else 0
 
         self.use_longitudinal_ = subjs_tr is not None
-        self.lme_ = None
-        self.long_mu_ = None
-        self.long_sd_ = None
         if subjs_tr is None:
             resid_tr, beta, site_intercepts = fit_covariate_and_site_effects(
                 x_tr if nuisance is None else x_tr - nuisance,
@@ -1059,26 +685,70 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             )
             self.lme_.nuisance_removed_ = nuisance is not None
             beta = self.lme_.beta_
-            effects = _RowEffects(
+            rows = Rows(
+                sites=sites_tr,
+                parents=None,
                 design=design,
                 covariate=(
                     design @ beta if (design is not None and beta is not None) else np.zeros_like(z0_tr)
                 ),
                 subject=self.lme_.predict_subject_effects(subjs_tr, x_tr.shape[1], slope_vals=slopes_tr),
+                nuisance=nuisance,
             )
-            resid_tr = self._remove_effects(x_tr, effects, nuisance)
+            resid_tr = run_forward([effect_step(self), RemoveNuisance()], x_tr, rows)
             site_intercepts = self.lme_.site_effects_
             # The site statistics need the subject effects adjusted for the fit-only covariates.
             # transform() must not, or a training row would contain its subject's own label.
             self.lme_.release_fit_only_effects()
 
         self.beta_ = beta[:n_c] if (beta is not None and n_c > 0) else None
-        self.fit_only_beta_ = None
         if self.fit_only_encoder_ is not None:
             self.fit_only_beta_ = (
                 beta[n_c:] if (beta is not None and d_tr is not None) else np.zeros((0, x_tr.shape[1]))
             )
         return (resid_tr, c_tr, d_tr, site_intercepts)
+
+    def _resolve_robust(self, x_tr: np.ndarray, sites_tr: np.ndarray | None) -> bool:
+        """Decide whether to use robust estimates, and store the outlier statistics of the decision."""
+        if self.robust != "auto" and not isinstance(self.robust, bool):
+            raise ValueError(f"robust must be True, False, or 'auto'; got {self.robust!r}.")
+        frac, max_z = compute_robust_outlier_stats(x_tr, sites_tr)
+        self.robust_outlier_frac_ = frac
+        self.robust_max_z_ = max_z
+        self.robust_active_ = (frac >= 0.002 or max_z >= 10.0) if self.robust == "auto" else self.robust
+        return self.robust_active_
+
+    def _fit_nuisance_model(
+        self,
+        resid_tr: np.ndarray,
+        nuis_input: pd.DataFrame | np.ndarray,
+        c_tr: np.ndarray | None,
+        d_tr: np.ndarray | None,
+        groups: np.ndarray | None,
+    ) -> bool:
+        """Fit the nuisance model on residuals. Return False, and store nothing, if it has no columns."""
+        model = ContinuousNuisanceModel(
+            nuisance_cols=self.nuisance_cols,
+            nuisance_spline_cols=self.nuisance_spline_cols,
+            n_knots=self.n_knots,
+            ridge_alpha=self.nuisance_ridge_alpha,
+            orthogonalize_bio=self.orthogonalize_nuisance,
+            clip_quantiles=self.nuisance_clip_quantiles,
+        ).fit(resid_tr, nuis_input, c_tr, fit_only=d_tr, groups=groups)
+        if model.collinear_cols_:
+            msg = (
+                f"Nuisance columns {model.collinear_cols_} are collinear with the covariates, including "
+                f"fit_only_covar_cols {list(self.fit_only_covar_cols or [])}. Their separate effect cannot "
+                f"be estimated, so it is not removed."
+            )
+            self.fit_warnings_.append(msg)
+            warnings.warn(msg, TohoRegimeWarning, stacklevel=4)
+        if model.n_nuisance_features_ == 0:
+            return False
+        self.nuisance_model_ = model
+        self.nuisance_active_ = True
+        self.nuisance_alphas_ = model.alphas_
+        return True
 
     def _fit_single_site_core(
         self,
@@ -1096,13 +766,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         nuis_groups_tr: np.ndarray | None = None,
     ) -> TohoHarmonizer:
         """Fit the unified single-pass Stage 1–4 pipeline (flat or Hierarchical BW-OT)."""
-        self.has_site_ = True
         self.parent_cols_ = list(parent_cols) if parent_cols is not None else []
         self.leaf_site_col_ = leaf_col
-        self.joint_batch_mean_model_ = None
-        self.joint_batch_mean_cols_ = []
-        self.batch_cov_relevances_ = {}
-        self.batch_stage_parent_cols_ = []
 
         uniq_sites, counts_arr = np.unique(sites_tr, return_counts=True)
         self.site_counts_ = {
@@ -1114,16 +779,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             warnings.warn(small_msg, TohoRegimeWarning, stacklevel=2)
 
         # Resolve robust estimation regime (auto-gated on gross training outlier rate/magnitude)
-        out_frac, max_rz = compute_robust_outlier_stats(x_tr, sites_tr)
-        self.robust_outlier_frac_ = out_frac
-        self.robust_max_z_ = max_rz
-        if self.robust == "auto":
-            use_robust = (out_frac >= 0.002) or (max_rz >= 10.0)
-        elif isinstance(self.robust, bool):
-            use_robust = self.robust
-        else:
-            raise ValueError(f"robust must be True, False, or 'auto'; got {self.robust!r}.")
-        self.robust_active_ = use_robust
+        use_robust = self._resolve_robust(x_tr, sites_tr)
 
         # Resolve quantile_pre sample-size regime guardrail (skewness check runs after Stage 1/1b/1c)
         q_rule = resolve_quantile_rule(
@@ -1136,7 +792,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             self.fit_warnings_.append(q_rule.message)
             warnings.warn(q_rule.message, TohoRegimeWarning, stacklevel=2)
         use_quantile = q_rule.active
-        self.quantile_skew_excess_ = 0.0
 
         # Stage 1a: Biological covariate encoding (+ optional longitudinal LME random intercepts)
         resid_tr, c_tr, d_tr, site_intercepts = self._fit_effects(
@@ -1144,30 +799,11 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         )
 
         # Stage 1c (P3.1): Optional continuous nuisance / IQM removal before site-level OT
-        self.nuisance_active_ = False
-        self.nuisance_model_ = None
-        self.nuisance_alphas_ = None
         if nuis_input is not None:
-            nuis_mod = ContinuousNuisanceModel(
-                nuisance_cols=self.nuisance_cols,
-                nuisance_spline_cols=self.nuisance_spline_cols,
-                n_knots=self.n_knots,
-                ridge_alpha=self.nuisance_ridge_alpha,
-                orthogonalize_bio=self.orthogonalize_nuisance,
-                clip_quantiles=self.nuisance_clip_quantiles,
-            ).fit(
-                resid_tr,
-                nuis_input,
-                c_tr,
-                fit_only=d_tr,
-                groups=nuis_groups_tr if nuis_groups_tr is not None else sites_tr,
-            )
-            self._warn_collinear_nuisance(nuis_mod)
-            if nuis_mod.n_nuisance_features_ > 0:
-                self.nuisance_model_ = nuis_mod
-                self.nuisance_active_ = True
-                self.nuisance_alphas_ = nuis_mod.alphas_
-                nuis_eff_tr = nuis_mod.predict_effect(nuis_input, c_tr, x_tr.shape[0], x_tr.shape[1])
+            groups = nuis_groups_tr if nuis_groups_tr is not None else sites_tr
+            if self._fit_nuisance_model(resid_tr, nuis_input, c_tr, d_tr, groups):
+                assert self.nuisance_model_ is not None
+                nuis_eff_tr = self.nuisance_model_.predict_effect(nuis_input, c_tr, *x_tr.shape)
                 if d_tr is None:
                     resid_tr = resid_tr - nuis_eff_tr
                 else:
@@ -1189,10 +825,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             self.lme_.set_parent_effects(sites_tr, parent_levels)
 
         # Stage 1b: Optional heteroscedastic biological log-scale whitening (BW-OT-LS)
-        self.heteroscedastic_active_ = False
-        self.scale_beta_ = None
-        self.scale_target_intercept_ = None
-        self.scale_site_offsets_ = {}
         if self.heteroscedastic and c_tr is not None and c_tr.shape[1] > 0:
             if ref_site_str is not None:
                 if ref_site_str not in site_intercepts:
@@ -1208,7 +840,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     target_int += (float(self.site_counts_[s]) / n_tot_f) * g_s
 
             site_offsets = {s: g_s - target_int for s, g_s in site_intercepts.items()}
-            offset_mat = self._lookup_scale_offsets(sites_tr, site_offsets, x_tr.shape[1])
+            offset_mat = site_offset_rows(sites_tr, site_offsets, x_tr.shape[1])
             e_tr = resid_tr - offset_mat - target_int[None, :]
             scale_beta = fit_log_scale_effects(
                 e_tr,
@@ -1222,8 +854,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 self.scale_beta_ = scale_beta[: c_tr.shape[1]]
                 self.scale_target_intercept_ = target_int
                 self.scale_site_offsets_ = site_offsets
-                sigma_bio_tr = self._predict_bio_scale(c_tr)
-                resid_tr = e_tr / sigma_bio_tr
+                scale = scale_step(self)
+                assert scale is not None
+                resid_tr = e_tr / scale.predicted_scale(c_tr)
 
         # Stage 2: Optional 1D Wasserstein / Empirical-Bayes Shrink-Quantile marginal alignment
         if q_rule.check_skew:
@@ -1246,8 +879,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     skipped_sites_message(self.quantile_map_.skipped_sites_, q_rule.min_site_n)
                 )
             resid_tr = self.quantile_map_.transform(resid_tr, sites_tr)
-        else:
-            self.quantile_map_ = None
 
         # Both stages remove the sample offset of each site, so the variance between the remaining site
         # means is not that of the true offsets
@@ -1278,14 +909,11 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             reference_site=ref_site_str,
             robust=use_robust,
         ).fit(z_tr, sites_tr, parent_levels=parent_levels)
-        self.parent_cov_weights_ = (
-            {
+        if self.parent_cols_:
+            self.parent_cov_weights_ = {
                 pcol: float(g)
                 for pcol, g in zip(self.parent_cols_, self.bw_map_.parent_gammas_, strict=True)
             }
-            if self.parent_cols_
-            else {}
-        )
 
         self.is_fitted_ = True
         return self
@@ -1310,6 +938,44 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         stage = TohoHarmonizer(**params)
         stage._is_stage = True
         return stage
+
+    def _fit_stage(
+        self,
+        x_cur: np.ndarray,
+        col: str | None,
+        parent_cols: list[str],
+        rows: BatchRows,
+        nuis_groups_tr: np.ndarray | None,
+        **overrides: Any,
+    ) -> np.ndarray:
+        """Fit and store one internal harmonizer, and return the harmonized training values.
+
+        The first stage also removes the nuisance effect.
+        """
+        nuisance = rows.nuisance if not self.batch_stages_ else None
+        stage = self._new_stage(
+            [*parent_cols, col] if col is not None and parent_cols else col,
+            nuisance=nuisance is not None,
+            **overrides,
+        )
+        step = RunStage(stage, col, parent_cols)
+        stage.fit(
+            x_cur,
+            sites=step.sites(rows.batches),
+            covars=rows.covars,
+            nuisance=nuisance,
+            nuisance_cv_groups=nuis_groups_tr if nuisance is not None else None,
+            subjects=rows.subjects,
+            random_slopes=rows.slopes,
+        )
+        stage.feature_cols_ = list(self.feature_cols_)
+        self.batch_stages_.append(stage)
+        self.batch_stage_cols_.append(col)
+        self.batch_stage_parent_cols_.append(parent_cols)
+        if col is not None:
+            self.batch_order_.append(col)
+            self.fit_warnings_.extend([f"[{col}] {w}" for w in stage.fit_warnings_])
+        return step.forward(x_cur, rows)
 
     def _fit_multibatch(
         self,
@@ -1368,7 +1034,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     out[col] = _mean_site_eta2(x_cur, b_arr)
             return out
 
-        is_purely_nested, chains = _analyze_batch_topology(batch_dict)
+        is_purely_nested, chains = analyze_batch_topology(batch_dict)
 
         if self.multibatch_strategy == "hierarchical" and not is_purely_nested:
             raise ValueError(
@@ -1392,9 +1058,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             self.multibatch_topology_ = "nested_hierarchical"
             self.batch_cols_ = list(batch_cols)
             self.batch_order_ = [leaf_col]
-            self.batch_skipped_ = []
-            self.batch_stages_ = []
-            self.batch_stage_cols_ = []
             self.batch_variance_history_ = [init_eta2]
 
             self._fit_single_site_core(
@@ -1411,14 +1074,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 nuis_groups_tr=nuis_groups_tr,
             )
             # Record post-harmonization variance across all hierarchy levels
-            x_harm_tr = self._transform_single_site_array(
-                x_tr,
-                batch_dict[leaf_col],
-                cov_input,
-                nuis_input,
-                subjs_tr,
-                slopes_tr,
-                parent_levels=parent_arrays if parent_arrays else None,
+            x_harm_tr = self._run_steps(
+                ResolvedInputs(x_tr, None, batch_dict, cov_input, nuis_input, subjs_tr, slopes_tr, None)
             )
             self.batch_variance_history_.append(_measure_all_eta2(x_harm_tr))
             return self
@@ -1431,23 +1088,14 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         )
 
         self.is_multibatch_ = True
-        self.has_site_ = True
         self.batch_cols_ = list(batch_cols)
-        self.parent_cols_ = []
-        self.leaf_site_col_ = None
-        self.parent_cov_weights_ = {}
-        self.batch_cov_relevances_ = {}
-        self.batch_order_ = []
-        self.batch_skipped_ = []
-        self.batch_stages_ = []
-        self.batch_stage_cols_ = []
-        self.batch_stage_parent_cols_ = []
-        self.joint_batch_mean_model_ = None
-        self.joint_batch_mean_cols_ = []
         self.batch_variance_history_ = [_measure_all_eta2(x_tr)]
 
-        x_cur = x_tr.copy()
-        nuis_applied = False
+        x_cur = x_tr.copy()  # row-major, also if X was a table; the order changes the rounding
+        # Every level is a training level, so the effect of each row is known
+        rows = BatchRows(
+            batch_dict, cov_input, nuis_input, subjs_tr, slopes_tr, usable=np.ones(len(x_tr), dtype=bool)
+        )
         min_eta2 = float(self.batch_min_eta2)
 
         if use_crossed_joint:
@@ -1455,18 +1103,19 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             self.multibatch_topology_ = "crossed_joint_mean"
             # Use the finest (leaf) column of every chain in the joint mean solve so design is full-rank
             joint_cols = [ch[-1] for ch in chains]
-            batch_df_tr = pd.DataFrame({col: batch_dict[col] for col in joint_cols})
             joint_mean_mod = ContinuousNuisanceModel(
                 nuisance_cols=joint_cols,
                 ridge_alpha=1e-4,
                 orthogonalize_bio=False,
-            ).fit(x_cur, batch_df_tr, c_protected, fit_only=c_fit_only)
-            mean_eff_tr = joint_mean_mod.predict_effect(
-                batch_df_tr, c_protected, x_tr.shape[0], x_tr.shape[1]
+            ).fit(
+                x_cur,
+                pd.DataFrame({col: batch_dict[col] for col in joint_cols}),
+                c_protected,
+                fit_only=c_fit_only,
             )
-            x_cur = x_cur - mean_eff_tr
+            x_cur = RemoveJointMean(joint_mean_mod, joint_cols, c_eval_enc).forward(x_cur, rows)
             self.joint_batch_mean_model_ = joint_mean_mod
-            self.joint_batch_mean_cols_ = list(joint_cols)
+            self.joint_batch_mean_cols_ = joint_cols
             self.batch_variance_history_.append(_measure_all_eta2(x_cur))
 
             # Dynamically evaluate Empirical-Bayes Wishart covariance relevance gamma on current
@@ -1499,7 +1148,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 remaining_chains.remove(ch)
 
                 leaf = ch[-1]
-                p_cols = ch[:-1]
                 self.batch_cov_relevances_[leaf] = gamma_c
                 if gamma_c < min_gamma and rem_eta2 < min_eta2:
                     self.batch_skipped_.append(leaf)
@@ -1509,45 +1157,15 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     )
                     continue
 
-                apply_nuis_here = (not nuis_applied) and (nuis_input is not None)
-                stage_site_col: str | list[str] = ch if len(ch) > 1 else leaf
-                stage = self._new_stage(
-                    stage_site_col,
-                    nuisance=apply_nuis_here,
+                x_cur = self._fit_stage(
+                    x_cur,
+                    leaf,
+                    ch[:-1],
+                    rows,
+                    nuis_groups_tr,
                     multibatch_strategy="hierarchical" if len(ch) > 1 else "auto",
                     mean_shrinkage="none",  # the joint mean model has removed the site means
                 )
-                stage_sites_in: np.ndarray | dict[str, np.ndarray] = (
-                    {c: batch_dict[c] for c in ch} if len(ch) > 1 else batch_dict[leaf]
-                )
-                stage.fit(
-                    x_cur,
-                    sites=stage_sites_in,
-                    covars=cov_input,
-                    nuisance=nuis_input if apply_nuis_here else None,
-                    nuisance_cv_groups=nuis_groups_tr if apply_nuis_here else None,
-                    subjects=subjs_tr,
-                    random_slopes=slopes_tr,
-                )
-                stage.feature_cols_ = list(self.feature_cols_)
-                x_cur_out = stage.transform(
-                    x_cur,
-                    sites=stage_sites_in,
-                    covars=cov_input,
-                    nuisance=nuis_input if apply_nuis_here else None,
-                    subjects=subjs_tr,
-                    random_slopes=slopes_tr,
-                )
-                assert isinstance(x_cur_out, np.ndarray)
-                x_cur = x_cur_out
-                if apply_nuis_here:
-                    nuis_applied = True
-
-                self.batch_stages_.append(stage)
-                self.batch_stage_cols_.append(leaf)
-                self.batch_stage_parent_cols_.append(p_cols)
-                self.batch_order_.append(leaf)
-                self.fit_warnings_.extend([f"[{leaf}] {w}" for w in stage.fit_warnings_])
                 self.batch_variance_history_.append(_measure_all_eta2(x_cur))
         else:
             # --- Case C: Explicit Sequential Multi-Batch (OPNested-style) ---
@@ -1572,96 +1190,31 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     )
                     continue
 
-                apply_nuis_here = (not nuis_applied) and (nuis_input is not None)
-                stage = self._new_stage(
-                    chosen, nuisance=apply_nuis_here, reference_site=ref_map.get(chosen)
+                x_cur = self._fit_stage(
+                    x_cur, chosen, [], rows, nuis_groups_tr, reference_site=ref_map.get(chosen)
                 )
-                stage.fit(
-                    x_cur,
-                    sites=batch_dict[chosen],
-                    covars=cov_input,
-                    nuisance=nuis_input if apply_nuis_here else None,
-                    nuisance_cv_groups=nuis_groups_tr if apply_nuis_here else None,
-                    subjects=subjs_tr,
-                    random_slopes=slopes_tr,
-                )
-                stage.feature_cols_ = list(self.feature_cols_)
-                x_cur_out = stage.transform(
-                    x_cur,
-                    sites=batch_dict[chosen],
-                    covars=cov_input,
-                    nuisance=nuis_input if apply_nuis_here else None,
-                    subjects=subjs_tr,
-                    random_slopes=slopes_tr,
-                )
-                assert isinstance(x_cur_out, np.ndarray)
-                x_cur = x_cur_out
-                if apply_nuis_here:
-                    nuis_applied = True
-
-                self.batch_stages_.append(stage)
-                self.batch_stage_cols_.append(chosen)
-                self.batch_stage_parent_cols_.append([])
-                self.batch_order_.append(chosen)
-                self.fit_warnings_.extend([f"[{chosen}] {w}" for w in stage.fit_warnings_])
                 self.batch_variance_history_.append(_measure_all_eta2(x_cur))
 
-        # If every batch covariance stage was skipped but continuous nuisance was requested, run site-ID-free nuisance
-        if (not nuis_applied) and (nuis_input is not None):
-            stage = self._new_stage(None, nuisance=True)
-            stage.fit(
-                x_cur,
-                covars=cov_input,
-                nuisance=nuis_input,
-                nuisance_cv_groups=nuis_groups_tr,
-                subjects=subjs_tr,
-                random_slopes=slopes_tr,
-            )
-            stage.feature_cols_ = list(self.feature_cols_)
-            self.batch_stages_.append(stage)
-            self.batch_stage_cols_.append(None)
-            self.batch_stage_parent_cols_.append([])
-            nuis_applied = True
+        # If every batch column was skipped, a stage without sites removes the nuisance effect
+        if nuis_input is not None and not self.batch_stages_:
+            self._fit_stage(x_cur, None, [], rows, nuis_groups_tr)
 
         # Summary fitted attributes for API uniformity
-        self.site_counts_ = (
-            dict(self.batch_stages_[0].site_counts_) if self.batch_stages_ else {}
-        )
-        self.quantile_active_ = any(st.quantile_active_ for st in self.batch_stages_)
-        self.quantile_skew_excess_ = (
-            max(st.quantile_skew_excess_ for st in self.batch_stages_)
-            if self.batch_stages_
-            else 0.0
-        )
         self.use_longitudinal_ = subjs_tr is not None
-        self.heteroscedastic_active_ = any(st.heteroscedastic_active_ for st in self.batch_stages_)
-        self.nuisance_active_ = any(st.nuisance_active_ for st in self.batch_stages_)
-        self.robust_active_ = any(st.robust_active_ for st in self.batch_stages_)
-        self.robust_outlier_frac_ = (
-            max(st.robust_outlier_frac_ for st in self.batch_stages_)
-            if self.batch_stages_
-            else 0.0
-        )
-        self.robust_max_z_ = (
-            max(st.robust_max_z_ for st in self.batch_stages_) if self.batch_stages_ else 0.0
-        )
+        if self.batch_stages_:
+            self.site_counts_ = dict(self.batch_stages_[0].site_counts_)
+            self.quantile_active_ = any(st.quantile_active_ for st in self.batch_stages_)
+            self.quantile_skew_excess_ = max(st.quantile_skew_excess_ for st in self.batch_stages_)
+            self.heteroscedastic_active_ = any(st.heteroscedastic_active_ for st in self.batch_stages_)
+            self.nuisance_active_ = any(st.nuisance_active_ for st in self.batch_stages_)
+            self.robust_active_ = any(st.robust_active_ for st in self.batch_stages_)
+            self.robust_outlier_frac_ = max(st.robust_outlier_frac_ for st in self.batch_stages_)
+            self.robust_max_z_ = max(st.robust_max_z_ for st in self.batch_stages_)
         nuis_stages = [st for st in self.batch_stages_ if st.nuisance_active_]
         self.nuisance_alphas_ = nuis_stages[0].nuisance_alphas_ if nuis_stages else None
 
-        # Retain covariate encoder for joint_batch_mean_model_ transform/inverse_transform
+        # The joint mean model needs the covariate design in transform() and inverse_transform()
         self.covariate_encoder_ = c_eval_enc
-        self.nuisance_model_ = None
-        self.lme_ = None
-        self.long_mu_ = None
-        self.long_sd_ = None
-        self.beta_ = None
-        self.scale_beta_ = None
-        self.scale_target_intercept_ = None
-        self.scale_site_offsets_ = {}
-        self.quantile_map_ = None
-        self.resid_mean_ = np.zeros(self.n_features_in_, dtype=np.float64)
-        self.resid_scale_ = np.ones(self.n_features_in_, dtype=np.float64)
-        self.bw_map_ = None
         self.is_fitted_ = True
         return self
 
@@ -1712,41 +1265,40 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             missing/non-finite values, missing column names, empty rows, or invalid parameter
             combinations. If `y` holds the same information as a protected covariate.
         """
-        x_tr, sites_tr, batch_dict, cov_input, nuis_input, subjs_tr, slopes_tr, fcols = (
-            self._resolve_inputs(
-                X,
-                sites=sites,
-                covars=covars,
-                nuisance=nuisance,
-                subjects=subjects,
-                random_slopes=random_slopes,
-                is_fit=True,
-            )
+        inputs = resolve_inputs(
+            self,
+            X,
+            sites=sites,
+            covars=covars,
+            nuisance=nuisance,
+            subjects=subjects,
+            random_slopes=random_slopes,
+            is_fit=True,
         )
-        if x_tr.shape[0] == 0:
+        if inputs.x.shape[0] == 0:
             raise ValueError("Input feature matrix X must contain at least one sample.")
-        if not np.all(np.isfinite(x_tr)):
+        if not np.all(np.isfinite(inputs.x)):
             raise ValueError("Input feature matrix contains NaN or Inf values.")
         if y is not None:
-            self._check_target(y, cov_input, x_tr.shape[0])
-        if slopes_tr is not None and subjs_tr is None:
+            check_target(y, inputs.covars, [*(self.covar_cols or []), *(self.spline_cols or [])], inputs.x.shape[0])
+        if inputs.slopes is not None and inputs.subjects is None:
             raise ValueError(
                 "random_slope_col / random_slopes requires subject_col (or subjects=...) for longitudinal mode."
             )
 
         nuis_groups_tr: np.ndarray | None = None
         if nuisance_cv_groups is not None:
-            nuis_groups_tr = _coerce_id_array(nuisance_cv_groups, "nuisance_cv_groups")
-            if len(nuis_groups_tr) != x_tr.shape[0]:
+            nuis_groups_tr = coerce_id_array(nuisance_cv_groups, "nuisance_cv_groups")
+            if len(nuis_groups_tr) != inputs.x.shape[0]:
                 raise ValueError(
-                    f"Length of nuisance_cv_groups ({len(nuis_groups_tr)}) does not match X rows ({x_tr.shape[0]})."
+                    f"Length of nuisance_cv_groups ({len(nuis_groups_tr)}) does not match X rows ({inputs.x.shape[0]})."
                 )
         elif self.nuisance_cv_groups is not None and isinstance(X, pd.DataFrame):
             if self.nuisance_cv_groups not in X.columns:
                 raise ValueError(
                     f"nuisance_cv_groups={self.nuisance_cv_groups!r} not found in DataFrame."
                 )
-            nuis_groups_tr = _coerce_id_array(
+            nuis_groups_tr = coerce_id_array(
                 X[self.nuisance_cv_groups], f"nuisance_cv_groups={self.nuisance_cv_groups!r}"
             )
 
@@ -1754,111 +1306,60 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             raise ValueError(f"on_confounded must be 'error' or 'warn'; got {self.on_confounded!r}.")
 
         # A refit that fails from here on would leave a mix of old and new fitted state
-        self.is_fitted_ = False
-        self.feature_cols_: list[str] = (
-            fcols if fcols is not None else [f"x{j}" for j in range(x_tr.shape[1])]
+        self._reset_fitted(
+            inputs.feature_cols if inputs.feature_cols is not None else [f"x{j}" for j in range(inputs.x.shape[1])]
         )
-        self.n_features_in_: int = int(x_tr.shape[1])
-        self.fit_warnings_: list[str] = []
 
         # Outer domain-preserving link warp (maps constrained domains into unconstrained space once)
         self.domain_link_ = DomainLinkTransform(domain_mode=self.domain_mode).fit(
-            x_tr, feature_names=self.feature_cols_
+            inputs.x, feature_names=self.feature_cols_
         )
         self.domain_active_ = self.domain_link_.active_
         self.feature_domains_ = list(self.domain_link_.feature_domains_)
-        x_work = self.domain_link_.forward(x_tr)
-        self.batch_skipped_levels_ = {}
-        self.fit_only_encoder_ = None
-        self.fit_only_beta_ = None
+        x_work = self.domain_link_.forward(inputs.x)
 
         if not self._is_stage:
-            if batch_dict is not None:
-                self._check_confounding(cov_input, batch_dict)
-            elif sites_tr is not None:
-                self._check_confounding(cov_input, {"site": sites_tr})
+            if inputs.batches is not None:
+                self._check_confounding(inputs.covars, inputs.batches)
+            elif inputs.sites is not None:
+                self._check_confounding(inputs.covars, {"site": inputs.sites})
 
         # P3.2 Multi-batch mode
-        if batch_dict is not None:
+        if inputs.batches is not None:
             return self._fit_multibatch(
                 x_work,
-                batch_dict,
-                cov_input,
-                nuis_input,
-                subjs_tr,
-                slopes_tr,
+                inputs.batches,
+                inputs.covars,
+                inputs.nuisance,
+                inputs.subjects,
+                inputs.slopes,
                 nuis_groups_tr=nuis_groups_tr,
             )
 
         # Single-site or site-ID-free mode
-        single_site_col, _ = _normalize_site_col(self.site_col)
-        self.is_multibatch_ = False
+        single_site_col, _ = normalize_site_col(self.site_col)
         self.batch_cols_ = [single_site_col] if single_site_col is not None else []
-        self.batch_stages_ = []
-        self.batch_stage_cols_ = []
-        self.batch_stage_parent_cols_ = []
-        self.batch_skipped_ = []
-        self.batch_variance_history_ = []
-        self.parent_cols_ = []
         self.leaf_site_col_ = single_site_col
-        self.parent_cov_weights_ = {}
-        self.batch_cov_relevances_ = {}
-        self.joint_batch_mean_model_ = None
-        self.joint_batch_mean_cols_ = []
 
-        if sites_tr is None:
-            if nuis_input is None:
+        if inputs.sites is None:
+            if inputs.nuisance is None:
                 raise ValueError(
                     "Site-ID-free mode (site_col=None) requires nuisance_cols, nuisance_spline_cols, "
                     "or explicit nuisance=... array."
                 )
             self.multibatch_topology_ = "site_free"
             self.has_site_ = False
-            self.batch_order_ = []
-            self.site_counts_ = {}
-            self.quantile_skew_excess_ = 0.0
-            self.quantile_active_ = False
-            self.quantile_map_ = None
-            self.heteroscedastic_active_ = False
-            self.scale_beta_ = None
-            self.scale_target_intercept_ = None
-            self.scale_site_offsets_ = {}
-            self.bw_map_ = None
-            self.resid_mean_ = np.zeros(self.n_features_in_, dtype=np.float64)
-            self.resid_scale_ = np.ones(self.n_features_in_, dtype=np.float64)
 
             dummy_sites = np.full(x_work.shape[0], "__global__", dtype=object).astype(str)
-            out_frac_sf, max_rz_sf = compute_robust_outlier_stats(x_work, None)
-            self.robust_outlier_frac_ = out_frac_sf
-            self.robust_max_z_ = max_rz_sf
-            if self.robust == "auto":
-                use_robust_sf = (out_frac_sf >= 0.002) or (max_rz_sf >= 10.0)
-            elif isinstance(self.robust, bool):
-                use_robust_sf = self.robust
-            else:
-                raise ValueError(f"robust must be True, False, or 'auto'; got {self.robust!r}.")
-            self.robust_active_ = use_robust_sf
-
+            use_robust_sf = self._resolve_robust(x_work, None)
             resid_tr, c_tr, d_tr, _ = self._fit_effects(
-                x_work, dummy_sites, cov_input, subjs_tr, slopes_tr, robust=use_robust_sf
+                x_work, dummy_sites, inputs.covars, inputs.subjects, inputs.slopes, robust=use_robust_sf
             )
 
-            nuis_only = ContinuousNuisanceModel(
-                nuisance_cols=self.nuisance_cols,
-                nuisance_spline_cols=self.nuisance_spline_cols,
-                n_knots=self.n_knots,
-                ridge_alpha=self.nuisance_ridge_alpha,
-                orthogonalize_bio=self.orthogonalize_nuisance,
-                clip_quantiles=self.nuisance_clip_quantiles,
-            ).fit(resid_tr, nuis_input, c_tr, fit_only=d_tr, groups=nuis_groups_tr)
-            self._warn_collinear_nuisance(nuis_only)
-            if nuis_only.n_nuisance_features_ == 0:
+            if not self._fit_nuisance_model(resid_tr, inputs.nuisance, c_tr, d_tr, nuis_groups_tr):
                 raise ValueError(
                     "Site-ID-free mode (site_col=None) encoded 0 nuisance features; check nuisance_cols / nuisance."
                 )
-            self.nuisance_model_ = nuis_only
-            self.nuisance_active_ = True
-            self.nuisance_alphas_ = nuis_only.alphas_
             self.is_fitted_ = True
             return self
 
@@ -1866,15 +1367,14 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             raise ValueError(
                 f"For single-site harmonization, reference_site must be a str or None; got {type(self.reference_site)!r}."
             )
-        self.multibatch_topology_ = "single"
         self.batch_order_ = [single_site_col if single_site_col is not None else "site_id"]
         return self._fit_single_site_core(
             x_work,
-            sites_tr,
-            cov_input,
-            nuis_input,
-            subjs_tr,
-            slopes_tr,
+            inputs.sites,
+            inputs.covars,
+            inputs.nuisance,
+            inputs.subjects,
+            inputs.slopes,
             ref_site_str=self.reference_site,
             parent_levels=None,
             parent_cols=None,
@@ -1888,24 +1388,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
     def _check_is_fitted(self) -> None:
         check_is_fitted(self)
 
-    @staticmethod
-    def _lookup_scale_offsets(
-        sites: np.ndarray,
-        site_offsets: dict[str, np.ndarray],
-        n_features: int,
-    ) -> np.ndarray:
-        out = np.zeros((len(sites), n_features), dtype=np.float64)
-        for s, off in site_offsets.items():
-            mask = sites == s
-            if np.any(mask):
-                out[mask] = off
-        return out
-
-    def _predict_bio_scale(self, c_arr: np.ndarray | None) -> np.ndarray:
-        assert self.scale_beta_ is not None and c_arr is not None
-        log_var = np.clip(c_arr @ self.scale_beta_, -2.0 * self.scale_log_clip, 2.0 * self.scale_log_clip)
-        return np.asarray(np.exp(0.5 * log_var), dtype=np.float64)
-
     def _format_output(
         self,
         X: pd.DataFrame | np.ndarray,
@@ -1917,40 +1399,43 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             return out_df
         return np.asarray(arr, dtype=np.float64)
 
-    def _row_effects(
-        self,
-        n_rows: int,
-        cov_input: pd.DataFrame | np.ndarray | None,
-        subjs_arr: np.ndarray | None,
-        slopes_arr: np.ndarray | None,
-    ) -> _RowEffects:
-        """Predict the covariate effect of each row, and look up the stored subject effect.
+    def _rows(self, inputs: ResolvedInputs) -> Rows:
+        """Predict the covariate and nuisance effects of each row, and look up the stored subject effect.
 
         The rows of a subject that was not in training get a subject effect of zero here.
         """
-        shape = (n_rows, self.n_features_in_)
-        design = self.covariate_encoder_.transform(cov_input)
-        covariate = (
-            design @ self.beta_ if (design is not None and self.beta_ is not None) else np.zeros(shape)
-        )
+        sites, parents = inputs.sites, None
+        if self.is_multibatch_:
+            assert inputs.batches is not None and self.leaf_site_col_ is not None
+            sites = inputs.batches[self.leaf_site_col_]
+            parents = [inputs.batches[p] for p in self.parent_cols_] or None
+        shape = (len(inputs.x), self.n_features_in_)
+        design = self.covariate_encoder_.transform(inputs.covars)
         subject: np.ndarray | None = None
         if self.use_longitudinal_:
             assert self.lme_ is not None
             subject = (
-                self.lme_.predict_subject_effects(subjs_arr, self.n_features_in_, slope_vals=slopes_arr)
-                if subjs_arr is not None
+                self.lme_.predict_subject_effects(inputs.subjects, shape[1], slope_vals=inputs.slopes)
+                if inputs.subjects is not None
                 else np.zeros(shape)
             )
-        return _RowEffects(design=design, covariate=covariate, subject=subject)
+        return Rows(
+            sites=sites,
+            parents=parents,
+            design=design,
+            covariate=(
+                design @ self.beta_ if (design is not None and self.beta_ is not None) else np.zeros(shape)
+            ),
+            subject=subject,
+            nuisance=(
+                self.nuisance_model_.predict_effect(inputs.nuisance, design, *shape)
+                if self.nuisance_active_ and self.nuisance_model_ is not None
+                else None
+            ),
+        )
 
     def _new_subject_rows(
-        self,
-        n_rows: int,
-        sites_arr: np.ndarray | None,
-        subjs_arr: np.ndarray | None,
-        slopes_arr: np.ndarray | None,
-        parent_levels: Sequence[np.ndarray] | None,
-        usable: np.ndarray | None = None,
+        self, inputs: ResolvedInputs, rows: Rows, usable: np.ndarray | None = None
     ) -> tuple[SubjectRows, np.ndarray] | None:
         """Group the rows of subjects that were not in training, and return their site effects.
 
@@ -1960,81 +1445,58 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             return None
         if not self.lme_.predicts_new_subjects:
             stored = self.lme_.subject_to_idx_
-            if subjs_arr is None or any(str(u) not in stored for u in subjs_arr):
+            if inputs.subjects is None or any(str(u) not in stored for u in inputs.subjects):
                 warnings.warn(
                     "An earlier version of toho fitted this model, so it cannot predict the effects of "
                     "subjects that were not in training. Their effects are zero, which distorts their "
                     "harmonized values. Refit the model.",
                     TohoRegimeWarning,
-                    stacklevel=4,
+                    stacklevel=5,
                 )
             return None
         # A row at an unknown site passes through unchanged. Its unknown site effect must not change
         # the other rows of the subject.
+        n_rows = len(inputs.x)
         site_effect, known = self.lme_.lookup_site_effects(
-            sites_arr if self.has_site_ else None, n_rows, parent_levels
+            rows.sites if self.has_site_ else None, n_rows, rows.parents
         )
-        group = self.lme_.new_subject_rows(subjs_arr, n_rows, slopes_arr, known, usable)
+        group = self.lme_.new_subject_rows(inputs.subjects, n_rows, inputs.slopes, known, usable)
         return (group, site_effect[group.rows]) if len(group.rows) > 0 else None
 
+    def _subject_model_residuals(self, x_arr: np.ndarray, rows: Rows) -> np.ndarray:
+        """Return the residuals from which the longitudinal model predicts subject effects."""
+        assert self.lme_ is not None
+        nuisance = [RemoveNuisance()] if self.lme_.nuisance_removed_ else []
+        return run_forward([effect_step(self), *nuisance], x_arr, rows)
+
     def _add_new_subject_effects(
-        self,
-        x_arr: np.ndarray,
-        effects: _RowEffects,
-        nuisance: np.ndarray | None,
-        new_rows: tuple[SubjectRows, np.ndarray] | None,
-    ) -> _RowEffects:
-        """Predict the effects of the subjects in `new_rows` from their own rows of `x_arr`."""
-        if new_rows is None:
-            return effects
-        assert self.lme_ is not None and effects.subject is not None
-        group, site_effect = new_rows
-        fixed = self._remove_effects(x_arr, effects, nuisance if self.lme_.nuisance_removed_ else None)
-        subject = effects.subject.copy()
+        self, x_arr: np.ndarray, rows: Rows, group: SubjectRows, site_effect: np.ndarray
+    ) -> Rows:
+        """Predict the effects of the subjects in `group` from their own rows of `x_arr`."""
+        assert self.lme_ is not None and rows.subject is not None
+        fixed = self._subject_model_residuals(x_arr, rows)
+        subject = rows.subject.copy()
         subject[group.rows] = self.lme_.predict_new_subject_effects(fixed[group.rows] - site_effect, group)
-        return replace(effects, subject=subject)
+        return replace(rows, subject=subject)
 
     def _recover_new_subject_effects(
-        self,
-        x_harm: np.ndarray,
-        effects: _RowEffects,
-        nuisance: np.ndarray | None,
-        new_rows: tuple[SubjectRows, np.ndarray] | None,
-        sites_arr: np.ndarray | None,
-        parent_levels: Sequence[np.ndarray] | None,
-    ) -> _RowEffects:
+        self, x_harm: np.ndarray, rows: Rows, group: SubjectRows, site_effect: np.ndarray
+    ) -> Rows:
         """Find the effects that `_add_new_subject_effects()` gave, from the harmonized rows."""
-        if new_rows is None:
-            return effects
-        assert self.lme_ is not None and effects.subject is not None
-        group, site_effect = new_rows
-        rows = group.rows
+        assert self.lme_ is not None and rows.subject is not None
+        steps, part = site_steps(self), rows.take(group.rows)
         offset = -site_effect
-        if nuisance is not None and not self.lme_.nuisance_removed_:
-            offset = offset + nuisance[rows]
-        sites = sites_arr[rows] if sites_arr is not None else None
-        design = effects.design[rows] if effects.design is not None else None
-        parents = [p_arr[rows] for p_arr in parent_levels] if parent_levels else None
-        subject = effects.subject.copy()
-        subject[rows] = self.lme_.recover_new_subject_effects(
-            self._remove_effects(x_harm, effects)[rows],
+        if part.nuisance is not None and not self.lme_.nuisance_removed_:
+            offset = offset + part.nuisance
+        subject = rows.subject.copy()
+        subject[group.rows] = self.lme_.recover_new_subject_effects(
+            effect_step(self).forward(x_harm[group.rows], part),
             offset,
             group,
-            unmap=lambda r: self._unmap_residuals(r, sites, design, parents),
-            jacobian=lambda r: self._unmap_jacobian(r, sites, design, parents),
+            unmap=lambda r: run_inverse(steps, r, part),
+            jacobian=lambda r: inverse_jacobian(self, r, part),
         )
-        return replace(effects, subject=subject)
-
-    def _warn_collinear_nuisance(self, model: ContinuousNuisanceModel) -> None:
-        """Warn that a nuisance effect was left in the data, because covariates explain its column."""
-        if model.collinear_cols_:
-            msg = (
-                f"Nuisance columns {model.collinear_cols_} are collinear with the covariates, including "
-                f"fit_only_covar_cols {list(self.fit_only_covar_cols or [])}. Their separate effect cannot "
-                f"be estimated, so it is not removed."
-            )
-            self.fit_warnings_.append(msg)
-            warnings.warn(msg, TohoRegimeWarning, stacklevel=4)
+        return replace(rows, subject=subject)
 
     def _fit_only_effect(
         self, cov_input: pd.DataFrame | np.ndarray | None, n_rows: int
@@ -2080,242 +1542,83 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             )
         return effect
 
-    def _nuisance_effect(
-        self,
-        n_rows: int,
-        nuis_input: pd.DataFrame | np.ndarray | None,
-        effects: _RowEffects,
-    ) -> np.ndarray | None:
-        """Predict the nuisance effect of each row, or return None if the model has none."""
-        if not self.nuisance_active_ or self.nuisance_model_ is None:
-            return None
-        return self.nuisance_model_.predict_effect(
-            nuis_input, effects.design, n_rows, self.n_features_in_
+    @property
+    def _has_batch_steps(self) -> bool:
+        """True for crossed or sequential batch columns, where each step is an internal harmonizer."""
+        return self.is_multibatch_ and self.multibatch_topology_ != "nested_hierarchical"
+
+    def _batch_rows(self, inputs: ResolvedInputs) -> BatchRows:
+        """Return the context of the outer steps of a model with crossed or sequential batch columns."""
+        assert inputs.batches is not None
+        usable = np.ones(len(inputs.x), dtype=bool)
+        for col, levels in self._unseen_batch_levels(None, inputs.batches).items():
+            usable &= ~np.isin(inputs.batches[col], list(levels))
+        return BatchRows(
+            inputs.batches, inputs.covars, inputs.nuisance, inputs.subjects, inputs.slopes, usable
         )
 
-    def _remove_effects(
-        self, x_arr: np.ndarray, effects: _RowEffects, nuisance: np.ndarray | None = None
+    def _run_steps(
+        self, inputs: ResolvedInputs, *, usable: np.ndarray | None = None, inverse: bool = False
     ) -> np.ndarray:
-        """Return residuals: `x_arr` without the covariate, subject and (if given) nuisance effects."""
-        if effects.subject is not None:
-            assert self.long_mu_ is not None and self.long_sd_ is not None
-            resid = (x_arr - self.long_mu_) / self.long_sd_ - effects.covariate - effects.subject
-        else:
-            resid = x_arr - effects.covariate
-        if nuisance is not None:
-            resid = resid - nuisance
-        return np.asarray(resid, dtype=np.float64)
+        """Run the fitted steps on `inputs.x`, on the scale of the domain link.
 
-    def _restore_effects(
-        self, resid: np.ndarray, effects: _RowEffects, nuisance: np.ndarray | None = None
-    ) -> np.ndarray:
-        """Exact inverse of `_remove_effects()` for the same arguments."""
-        if nuisance is not None:
-            resid = resid + nuisance
-        out = resid + effects.covariate
-        if effects.subject is not None:
-            assert self.long_mu_ is not None and self.long_sd_ is not None
-            out = (out + effects.subject) * self.long_sd_ + self.long_mu_
-        return np.asarray(out, dtype=np.float64)
+        `usable` is for an internal harmonizer. It is False for a row that keeps an unknown batch effect
+        of another stage.
+        """
+        if self._has_batch_steps:
+            outer, batch_rows = batch_steps(self), self._batch_rows(inputs)
+            run_outer = run_inverse if inverse else run_forward
+            return run_outer(outer, inputs.x.copy(), batch_rows)
 
-    def _map_residuals(
-        self,
-        resid: np.ndarray,
-        sites_arr: np.ndarray | None,
-        design: np.ndarray | None,
-        parent_levels: Sequence[np.ndarray] | None,
-    ) -> np.ndarray:
-        """Apply Stages 1b to 4 to the residuals of each row."""
-        if not self.has_site_ or self.bw_map_ is None:
-            return resid
-        if sites_arr is None:
+        rows = self._rows(inputs)
+        if rows.sites is None and site_steps(self):
             raise ValueError("`sites` must be provided for site-conditioned TohoHarmonizer.")
-        sigma_bio: np.ndarray | None = None
-        if self.heteroscedastic_active_ and self.scale_target_intercept_ is not None:
-            sigma_bio = self._predict_bio_scale(design)
-            offset_mat = self._lookup_scale_offsets(sites_arr, self.scale_site_offsets_, resid.shape[1])
-            resid = (resid - offset_mat - self.scale_target_intercept_[None, :]) / sigma_bio
+        new_subjects = self._new_subject_rows(inputs, rows, usable)
+        if new_subjects is not None:
+            predict = self._recover_new_subject_effects if inverse else self._add_new_subject_effects
+            rows = predict(inputs.x, rows, *new_subjects)
+        run = run_inverse if inverse else run_forward
+        return run(model_steps(self), inputs.x, rows)
 
-        if self.quantile_active_ and self.quantile_map_ is not None:
-            resid = self.quantile_map_.transform(resid, sites_arr)
-
-        z = (resid - self.resid_mean_) / self.resid_scale_
-        z_harm = self.bw_map_.transform(z, sites_arr, parent_levels=parent_levels)
-        resid_harm = z_harm * self.resid_scale_ + self.resid_mean_
-
-        if sigma_bio is not None:
-            assert self.scale_target_intercept_ is not None
-            resid_harm = resid_harm * sigma_bio + self.scale_target_intercept_[None, :]
-        return np.asarray(resid_harm, dtype=np.float64)
-
-    def _unmap_residuals(
+    def _harmonize(
         self,
-        resid_harm: np.ndarray,
-        sites_arr: np.ndarray | None,
-        design: np.ndarray | None,
-        parent_levels: Sequence[np.ndarray] | None,
-    ) -> np.ndarray:
-        """Exact inverse of `_map_residuals()`."""
-        if not self.has_site_ or self.bw_map_ is None:
-            return resid_harm
-        if sites_arr is None:
-            raise ValueError("`sites` must be provided for site-conditioned TohoHarmonizer.")
-        sigma_bio: np.ndarray | None = None
-        if self.heteroscedastic_active_ and self.scale_target_intercept_ is not None:
-            sigma_bio = self._predict_bio_scale(design)
-            resid_harm = (resid_harm - self.scale_target_intercept_[None, :]) / sigma_bio
-
-        z_harm = (resid_harm - self.resid_mean_) / self.resid_scale_
-        z_rec = self.bw_map_.inverse_transform(z_harm, sites_arr, parent_levels=parent_levels)
-        resid_rec = z_rec * self.resid_scale_ + self.resid_mean_
-
-        if self.quantile_active_ and self.quantile_map_ is not None:
-            resid_rec = self.quantile_map_.inverse_transform(resid_rec, sites_arr)
-
-        if sigma_bio is not None:
-            assert self.scale_target_intercept_ is not None
-            offset_mat = self._lookup_scale_offsets(
-                sites_arr, self.scale_site_offsets_, resid_harm.shape[1]
-            )
-            resid_rec = resid_rec * sigma_bio + offset_mat + self.scale_target_intercept_[None, :]
-        return np.asarray(resid_rec, dtype=np.float64)
-
-    def _unmap_jacobian(
-        self,
-        resid_harm: np.ndarray,
-        sites_arr: np.ndarray | None,
-        design: np.ndarray | None,
-        parent_levels: Sequence[np.ndarray] | None,
-    ) -> RowJacobian:
-        """Return the derivative of `_unmap_residuals()` at `resid_harm`."""
-        n_rows, n_p = resid_harm.shape
-        if not self.has_site_ or self.bw_map_ is None:
-            ones = np.ones((n_rows, n_p), dtype=np.float64)
-            return RowJacobian(ones, [np.eye(n_p)], np.zeros(n_rows, dtype=np.intp), ones)
-        assert sites_arr is not None
-        keys = np.column_stack([sites_arr.astype(str), *[p.astype(str) for p in parent_levels or ()]])
-        combos, index = np.unique(keys, axis=0, return_inverse=True)
-        probe = np.vstack([np.eye(n_p), np.zeros((1, n_p))])
-        matrices = []
-        for combo in combos:
-            labels = [np.full(n_p + 1, name) for name in combo]
-            out = self.bw_map_.inverse_transform(probe, labels[0], parent_levels=labels[1:] or None)
-            matrices.append((out[:-1] - out[-1]).T)
-
-        scale = np.ones((n_rows, n_p), dtype=np.float64)
-        if self.heteroscedastic_active_ and self.scale_target_intercept_ is not None:
-            scale = self._predict_bio_scale(design)
-            resid_harm = (resid_harm - self.scale_target_intercept_[None, :]) / scale
-        left = scale * self.resid_scale_
-        if self.quantile_active_ and self.quantile_map_ is not None:
-            z_harm = (resid_harm - self.resid_mean_) / self.resid_scale_
-            z_rec = self.bw_map_.inverse_transform(z_harm, sites_arr, parent_levels=parent_levels)
-            left = left * self.quantile_map_.inverse_slope(
-                z_rec * self.resid_scale_ + self.resid_mean_, sites_arr
-            )
-        return RowJacobian(left, matrices, index.reshape(-1), 1.0 / (scale * self.resid_scale_))
-
-    def _transform_single_site_array(
-        self,
-        x_arr: np.ndarray,
-        sites_arr: np.ndarray | None,
-        cov_input: pd.DataFrame | np.ndarray | None,
-        nuis_input: pd.DataFrame | np.ndarray | None,
-        subjs_arr: np.ndarray | None,
-        slopes_arr: np.ndarray | None,
+        X: pd.DataFrame | np.ndarray,
         *,
-        parent_levels: Sequence[np.ndarray] | None = None,
-        usable: np.ndarray | None = None,
-    ) -> np.ndarray:
-        """Apply single-pass Stage 1–4 transform (flat, site-free, or Hierarchical BW-OT) returning ndarray."""
-        n_rows = x_arr.shape[0]
-        effects = self._row_effects(n_rows, cov_input, subjs_arr, slopes_arr)
-        nuisance = self._nuisance_effect(n_rows, nuis_input, effects)
-        new_rows = self._new_subject_rows(
-            n_rows, sites_arr, subjs_arr, slopes_arr, parent_levels, usable
-        )
-        effects = self._add_new_subject_effects(x_arr, effects, nuisance, new_rows)
-        resid = self._remove_effects(x_arr, effects, nuisance)
-        return self._restore_effects(
-            self._map_residuals(resid, sites_arr, effects.design, parent_levels), effects
-        )
-
-    def _inverse_transform_single_site_array(
-        self,
-        x_harm: np.ndarray,
-        sites_arr: np.ndarray | None,
-        cov_input: pd.DataFrame | np.ndarray | None,
-        nuis_input: pd.DataFrame | np.ndarray | None,
-        subjs_arr: np.ndarray | None,
-        slopes_arr: np.ndarray | None,
-        *,
-        parent_levels: Sequence[np.ndarray] | None = None,
-        usable: np.ndarray | None = None,
-    ) -> np.ndarray:
-        """Exact inverse of `_transform_single_site_array`."""
-        n_rows = x_harm.shape[0]
-        effects = self._row_effects(n_rows, cov_input, subjs_arr, slopes_arr)
-        nuisance = self._nuisance_effect(n_rows, nuis_input, effects)
-        new_rows = self._new_subject_rows(
-            n_rows, sites_arr, subjs_arr, slopes_arr, parent_levels, usable
-        )
-        effects = self._recover_new_subject_effects(
-            x_harm, effects, nuisance, new_rows, sites_arr, parent_levels
-        )
-        resid_harm = self._remove_effects(x_harm, effects)
-        return self._restore_effects(
-            self._unmap_residuals(resid_harm, sites_arr, effects.design, parent_levels), effects, nuisance
-        )
-
-    def _rows_with_known_levels(self, batch_dict: dict[str, np.ndarray]) -> np.ndarray:
-        """Return False for each row with a batch level whose effect the model cannot remove."""
-        usable = np.ones(len(next(iter(batch_dict.values()))), dtype=bool)
-        for col, levels in self._unseen_batch_levels(None, batch_dict).items():
-            usable &= ~np.isin(batch_dict[col], list(levels))
-        return usable
-
-    def _apply_stage(
-        self,
-        x_arr: np.ndarray,
-        sites: np.ndarray | dict[str, np.ndarray] | None,
+        sites: Sequence[Any] | np.ndarray | Mapping[str, Sequence[Any] | np.ndarray] | None,
         covars: pd.DataFrame | np.ndarray | None,
         nuisance: pd.DataFrame | np.ndarray | None,
-        subjects: np.ndarray | None,
-        slopes: np.ndarray | None,
-        usable: np.ndarray,
-        *,
-        inverse: bool = False,
-    ) -> np.ndarray:
-        """Run `transform()` or its inverse for this internal stage of a multi-batch model.
-
-        The outer model has checked the input and applied the domain link. `usable` marks the rows that
-        keep no unknown batch effect of another stage.
-        """
-        _, sites_arr, batch_dict, cov_input, nuis_input, subjs_arr, slopes_arr, _ = self._resolve_inputs(
-            x_arr,
+        subjects: Sequence[Any] | np.ndarray | None,
+        random_slopes: Sequence[Any] | np.ndarray | None,
+        inverse: bool,
+    ) -> pd.DataFrame | np.ndarray:
+        """Check the input, run the steps in one direction, and return the form of `X`."""
+        self._check_is_fitted()
+        inputs = resolve_inputs(
+            self,
+            X,
             sites=sites,
             covars=covars,
-            nuisance=nuisance if self.nuisance_active_ else None,
+            nuisance=nuisance,
             subjects=subjects,
-            random_slopes=slopes,
+            random_slopes=random_slopes,
             is_fit=False,
         )
-        parent_levels: list[np.ndarray] | None = None
-        if self.is_multibatch_:
-            assert batch_dict is not None and self.leaf_site_col_ is not None
-            sites_arr = batch_dict[self.leaf_site_col_]
-            parent_levels = [batch_dict[p] for p in self.parent_cols_] or None
-        run = self._inverse_transform_single_site_array if inverse else self._transform_single_site_array
-        return run(
-            x_arr,
-            sites_arr,
-            cov_input,
-            nuis_input,
-            subjs_arr,
-            slopes_arr,
-            parent_levels=parent_levels,
-            usable=usable,
-        )
+        if inputs.x.shape[1] != self.n_features_in_:
+            raise ValueError(f"Expected {self.n_features_in_} features, got {inputs.x.shape[1]}.")
+        if not np.all(np.isfinite(inputs.x)):
+            raise ValueError("Input feature matrix contains NaN or Inf values.")
+        if inputs.x.shape[0] == 0:
+            return self._format_output(X, np.empty((0, self.n_features_in_), dtype=np.float64))
+
+        inputs = replace(inputs, x=self.domain_link_.forward(inputs.x))
+        if not inverse and not self._is_stage:
+            self._warn_unseen_levels(inputs.sites, inputs.batches, inputs.covars, inputs.nuisance)
+        if self.is_multibatch_ and inputs.batches is None:
+            raise ValueError(
+                f"Multi-batch model requires batch columns {self.batch_cols_} at "
+                f"{'inverse_transform' if inverse else 'transform'}()."
+            )
+        return self._format_output(X, self.domain_link_.inverse(self._run_steps(inputs, inverse=inverse)))
 
     def transform(
         self,
@@ -2343,84 +1646,15 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         subjects. Pass all visits of such a subject in one call. Without subject IDs, each row is a
         subject with one visit.
         """
-        self._check_is_fitted()
-        x_arr, sites_arr, batch_dict, cov_input, nuis_input, subjs_arr, slopes_arr, _ = (
-            self._resolve_inputs(
-                X,
-                sites=sites,
-                covars=covars,
-                nuisance=nuisance,
-                subjects=subjects,
-                random_slopes=random_slopes,
-                is_fit=False,
-            )
+        return self._harmonize(
+            X,
+            sites=sites,
+            covars=covars,
+            nuisance=nuisance,
+            subjects=subjects,
+            random_slopes=random_slopes,
+            inverse=False,
         )
-        if x_arr.shape[1] != self.n_features_in_:
-            raise ValueError(
-                f"Expected {self.n_features_in_} features, got {x_arr.shape[1]}."
-            )
-        if not np.all(np.isfinite(x_arr)):
-            raise ValueError("Input feature matrix contains NaN or Inf values.")
-        if x_arr.shape[0] == 0:
-            return self._format_output(X, np.empty((0, self.n_features_in_), dtype=np.float64))
-
-        x_work = self.domain_link_.forward(x_arr)
-        if not self._is_stage:
-            self._warn_unseen_levels(sites_arr, batch_dict, cov_input, nuis_input)
-
-        if self.is_multibatch_:
-            if batch_dict is None:
-                raise ValueError(
-                    f"Multi-batch model requires batch columns {self.batch_cols_} at transform()."
-                )
-            if self.multibatch_topology_ == "nested_hierarchical":
-                assert self.leaf_site_col_ is not None
-                parent_arrays = [batch_dict[p] for p in self.parent_cols_]
-                out_work = self._transform_single_site_array(
-                    x_work,
-                    batch_dict[self.leaf_site_col_],
-                    cov_input,
-                    nuis_input,
-                    subjs_arr,
-                    slopes_arr,
-                    parent_levels=parent_arrays if parent_arrays else None,
-                )
-                return self._format_output(X, self.domain_link_.inverse(out_work))
-
-            usable = self._rows_with_known_levels(batch_dict)
-            x_cur = x_work.copy()
-            if self.joint_batch_mean_model_ is not None and self.joint_batch_mean_cols_:
-                c_eval = self.covariate_encoder_.transform(cov_input)
-                batch_df = pd.DataFrame({col: batch_dict[col] for col in self.joint_batch_mean_cols_})
-                mean_eff = self.joint_batch_mean_model_.predict_effect(
-                    batch_df, c_eval, x_cur.shape[0], x_cur.shape[1]
-                )
-                x_cur = x_cur - mean_eff
-
-            for stage, col, p_cols in zip(
-                self.batch_stages_, self.batch_stage_cols_, self.batch_stage_parent_cols_, strict=True
-            ):
-                if col is None:
-                    stage_sites: np.ndarray | dict[str, np.ndarray] | None = None
-                elif p_cols:
-                    stage_sites = {c: batch_dict[c] for c in [*p_cols, col]}
-                else:
-                    stage_sites = batch_dict[col]
-                x_cur = stage._apply_stage(
-                    x_cur, stage_sites, cov_input, nuis_input, subjs_arr, slopes_arr, usable
-                )
-            return self._format_output(X, self.domain_link_.inverse(x_cur))
-
-        out_work = self._transform_single_site_array(
-            x_work,
-            sites_arr,
-            cov_input,
-            nuis_input,
-            subjs_arr,
-            slopes_arr,
-            parent_levels=None,
-        )
-        return self._format_output(X, self.domain_link_.inverse(out_work))
 
     def fit_transform(
         self,
@@ -2466,89 +1700,15 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         For a subject that was not in training, pass the same visits as in the `transform()` call. The
         effect of such a subject depends on all of these rows, and the inverse is wrong without them.
         """
-        self._check_is_fitted()
-        x_harm, sites_arr, batch_dict, cov_input, nuis_input, subjs_arr, slopes_arr, _ = (
-            self._resolve_inputs(
-                X,
-                sites=sites,
-                covars=covars,
-                nuisance=nuisance,
-                subjects=subjects,
-                random_slopes=random_slopes,
-                is_fit=False,
-            )
+        return self._harmonize(
+            X,
+            sites=sites,
+            covars=covars,
+            nuisance=nuisance,
+            subjects=subjects,
+            random_slopes=random_slopes,
+            inverse=True,
         )
-        if x_harm.shape[1] != self.n_features_in_:
-            raise ValueError(
-                f"Expected {self.n_features_in_} features, got {x_harm.shape[1]}."
-            )
-        if not np.all(np.isfinite(x_harm)):
-            raise ValueError("Input feature matrix contains NaN or Inf values.")
-        if x_harm.shape[0] == 0:
-            return self._format_output(X, np.empty((0, self.n_features_in_), dtype=np.float64))
-
-        y_harm = self.domain_link_.forward(x_harm)
-
-        if self.is_multibatch_:
-            if batch_dict is None:
-                raise ValueError(
-                    f"Multi-batch model requires batch columns {self.batch_cols_} at inverse_transform()."
-                )
-            if self.multibatch_topology_ == "nested_hierarchical":
-                assert self.leaf_site_col_ is not None
-                parent_arrays = [batch_dict[p] for p in self.parent_cols_]
-                out_work = self._inverse_transform_single_site_array(
-                    y_harm,
-                    batch_dict[self.leaf_site_col_],
-                    cov_input,
-                    nuis_input,
-                    subjs_arr,
-                    slopes_arr,
-                    parent_levels=parent_arrays if parent_arrays else None,
-                )
-                return self._format_output(X, self.domain_link_.inverse(out_work))
-
-            usable = self._rows_with_known_levels(batch_dict)
-            x_cur = y_harm.copy()
-            for stage, col, p_cols in reversed(
-                list(
-                    zip(
-                        self.batch_stages_,
-                        self.batch_stage_cols_,
-                        self.batch_stage_parent_cols_,
-                        strict=True,
-                    )
-                )
-            ):
-                if col is None:
-                    stage_sites: np.ndarray | dict[str, np.ndarray] | None = None
-                elif p_cols:
-                    stage_sites = {c: batch_dict[c] for c in [*p_cols, col]}
-                else:
-                    stage_sites = batch_dict[col]
-                x_cur = stage._apply_stage(
-                    x_cur, stage_sites, cov_input, nuis_input, subjs_arr, slopes_arr, usable, inverse=True
-                )
-
-            if self.joint_batch_mean_model_ is not None and self.joint_batch_mean_cols_:
-                c_eval = self.covariate_encoder_.transform(cov_input)
-                batch_df = pd.DataFrame({col: batch_dict[col] for col in self.joint_batch_mean_cols_})
-                mean_eff = self.joint_batch_mean_model_.predict_effect(
-                    batch_df, c_eval, x_cur.shape[0], x_cur.shape[1]
-                )
-                x_cur = x_cur + mean_eff
-            return self._format_output(X, self.domain_link_.inverse(x_cur))
-
-        out_work = self._inverse_transform_single_site_array(
-            y_harm,
-            sites_arr,
-            cov_input,
-            nuis_input,
-            subjs_arr,
-            slopes_arr,
-            parent_levels=None,
-        )
-        return self._format_output(X, self.domain_link_.inverse(out_work))
 
     def get_feature_names_out(self, input_features: Sequence[str] | None = None) -> np.ndarray:
         """Return output feature names following the scikit-learn convention."""
@@ -2581,70 +1741,52 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         different mix of these covariates is not taken for a site effect. The training average is used
         for a row with a missing or unseen value, or for all rows if a column is absent, and a
         `TohoRegimeWarning` is raised.
+
+        `overwrite=True` replaces all that the model holds for a site. The site gets no quantile
+        stage if `allow_quantile=False` or if it has fewer than `quantile_auto_min_n` rows.
         """
         self._check_is_fitted()
         target = self if inplace else copy.deepcopy(self)
 
-        if target.is_multibatch_ and target.multibatch_topology_ != "nested_hierarchical":
+        if target._has_batch_steps:
             if batch_col is None or batch_col not in target.batch_order_:
                 raise ValueError(
                     f"For multi-batch models, batch_col must be one of the executed stages "
                     f"{target.batch_order_}; got {batch_col!r}."
                 )
-            x_cal, _, batch_dict, cov_input, nuis_input, subjs_cal, slopes_cal, _ = (
-                target._resolve_inputs(
-                    X_cal,
-                    sites=sites,
-                    covars=covars,
-                    nuisance=nuisance,
-                    subjects=subjects,
-                    random_slopes=random_slopes,
-                    is_fit=False,
-                )
+            inputs = resolve_inputs(
+                target,
+                X_cal,
+                sites=sites,
+                covars=covars,
+                nuisance=nuisance,
+                subjects=subjects,
+                random_slopes=random_slopes,
+                is_fit=False,
             )
-            if batch_dict is None:
+            if inputs.batches is None:
                 raise ValueError(
                     f"Multi-batch adapt_unseen_site requires batch columns {target.batch_cols_}."
                 )
-            usable = target._rows_with_known_levels(batch_dict)
-            x_cur = target.domain_link_.forward(x_cal)
-            if target.joint_batch_mean_model_ is not None and target.joint_batch_mean_cols_:
-                c_eval = target.covariate_encoder_.transform(cov_input)
-                batch_df = pd.DataFrame({col: batch_dict[col] for col in target.joint_batch_mean_cols_})
-                x_cur = x_cur - target.joint_batch_mean_model_.predict_effect(
-                    batch_df, c_eval, x_cur.shape[0], x_cur.shape[1]
-                )
-            for stage, col, p_cols in zip(
-                target.batch_stages_, target.batch_stage_cols_, target.batch_stage_parent_cols_, strict=True
-            ):
-                if col == batch_col:
-                    st_sites: np.ndarray | dict[str, np.ndarray] | None
-                    if p_cols:
-                        st_sites = {c: batch_dict[c] for c in [*p_cols, col]}
-                    else:
-                        st_sites = batch_dict[col] if site_name is None else None
-                    stage.adapt_unseen_site(
+            batch_rows = target._batch_rows(inputs)
+            x_cur = target.domain_link_.forward(inputs.x)
+            for step in batch_steps(target):
+                if isinstance(step, RunStage) and step.col == batch_col:
+                    use_name = site_name is not None and not step.parent_cols
+                    step.stage.adapt_unseen_site(
                         x_cur,
                         site_name=site_name,
-                        sites=st_sites,
-                        covars=cov_input,
-                        nuisance=nuis_input if stage.nuisance_active_ else None,
-                        subjects=subjs_cal,
-                        random_slopes=slopes_cal,
+                        sites=None if use_name else step.sites(inputs.batches),
+                        covars=inputs.covars,
+                        nuisance=inputs.nuisance if step.stage.nuisance_active_ else None,
+                        subjects=inputs.subjects,
+                        random_slopes=inputs.slopes,
                         allow_quantile=allow_quantile,
                         overwrite=overwrite,
                         inplace=True,
                     )
                     break
-                if col is None:
-                    stage_sites: np.ndarray | dict[str, np.ndarray] | None = None
-                elif p_cols:
-                    stage_sites = {c: batch_dict[c] for c in [*p_cols, col]}
-                else:
-                    stage_sites = batch_dict[col]
-                x_cur = stage._apply_stage(
-                    x_cur, stage_sites, cov_input, nuis_input, subjs_cal, slopes_cal, usable
-                )
+                x_cur = step.forward(x_cur, batch_rows)
             return target
 
         if not target.has_site_ or target.bw_map_ is None:
@@ -2658,52 +1800,38 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             n_rows = len(X_cal)
             eff_sites = np.full(n_rows, str(site_name), dtype=object)
 
-        x_cal, sites_cal, batch_dict_cal, cov_input, nuis_input, subjs_cal, slopes_cal, _ = (
-            target._resolve_inputs(
-                X_cal,
-                sites=eff_sites,
-                covars=covars,
-                nuisance=nuisance,
-                subjects=subjects,
-                random_slopes=random_slopes,
-                is_fit=False,
-            )
+        inputs = resolve_inputs(
+            target,
+            X_cal,
+            sites=eff_sites,
+            covars=covars,
+            nuisance=nuisance,
+            subjects=subjects,
+            random_slopes=random_slopes,
+            is_fit=False,
         )
-        parent_arrays_cal: list[np.ndarray] | None = None
         if target.multibatch_topology_ == "nested_hierarchical":
-            if batch_dict_cal is None or target.leaf_site_col_ is None:
+            if inputs.batches is None or target.leaf_site_col_ is None:
                 raise ValueError(
                     f"Hierarchical adapt_unseen_site requires batch columns {target.batch_cols_}."
                 )
-            sites_cal = (
-                np.full(len(x_cal), str(site_name), dtype=str)
-                if site_name is not None
-                else batch_dict_cal[target.leaf_site_col_]
-            )
-            parent_arrays_cal = [batch_dict_cal[p] for p in target.parent_cols_]
-
-        if sites_cal is None:
+            if site_name is not None:
+                named = np.full(len(inputs.x), str(site_name), dtype=str)
+                inputs = replace(inputs, batches={**inputs.batches, target.leaf_site_col_: named})
+        elif inputs.sites is None:
             raise ValueError("`sites` or `site_name` must be provided for adapt_unseen_site().")
-        if x_cal.shape[0] == 0:
+        if inputs.x.shape[0] == 0:
             raise ValueError("Calibration batch X_cal must contain at least one sample.")
-        if x_cal.shape[1] != target.n_features_in_:
-            raise ValueError(
-                f"Expected {target.n_features_in_} features, got {x_cal.shape[1]}."
-            )
-        if not np.all(np.isfinite(x_cal)):
+        if inputs.x.shape[1] != target.n_features_in_:
+            raise ValueError(f"Expected {target.n_features_in_} features, got {inputs.x.shape[1]}.")
+        if not np.all(np.isfinite(inputs.x)):
             raise ValueError("Calibration feature matrix contains NaN or Inf values.")
 
-        x_cal = target.domain_link_.forward(x_cal)
-        n_cal = x_cal.shape[0]
-        effects = target._row_effects(n_cal, cov_input, subjs_cal, slopes_cal)
-        nuisance_cal = target._nuisance_effect(n_cal, nuis_input, effects)
-        fit_only_effect = target._fit_only_effect(cov_input, n_cal)
-
-        sigma_bio_all: np.ndarray | None = (
-            target._predict_bio_scale(effects.design)
-            if (target.heteroscedastic_active_ and target.scale_target_intercept_ is not None)
-            else None
-        )
+        inputs = replace(inputs, x=target.domain_link_.forward(inputs.x))
+        rows = target._rows(inputs)
+        sites_cal = rows.sites
+        assert sites_cal is not None
+        fit_only_effect = target._fit_only_effect(inputs.covars, len(inputs.x))
 
         uniq_cal_sites = sorted(np.unique(sites_cal).tolist())
         for s in uniq_cal_sites:
@@ -2714,10 +1842,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
 
         new_subjects: SubjectRows | None = None
         if target.lme_ is not None and target.lme_.predicts_new_subjects:
-            effects, new_subjects = target._calibrate_longitudinal_effects(
-                x_cal, sites_cal, subjs_cal, slopes_cal, effects, nuisance_cal, fit_only_effect
-            )
-        resid_all = target._remove_effects(x_cal, effects, nuisance_cal)
+            rows, new_subjects = target._calibrate_longitudinal_effects(inputs, rows, fit_only_effect)
+        resid_all = run_forward([effect_step(target), RemoveNuisance()], inputs.x, rows)
         if fit_only_effect is not None:
             resid_all = resid_all - fit_only_effect
         if new_subjects is not None and target.lme_ is not None:
@@ -2729,35 +1855,30 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 deviation = (resid_all[mask] - center) * factor[mask]
                 resid_all[mask] = center + deviation - np.mean(deviation, axis=0)
 
+        # Register the site in one step, then run that step before the next one is calibrated
+        scale, quantile = scale_step(target), quantile_step(target)
+        standardize = Standardize(target.resid_mean_, target.resid_scale_)
         for s in uniq_cal_sites:
             mask = sites_cal == s
-            resid_s = resid_all[mask]
-            n_s = int(resid_s.shape[0])
-
-            if target.heteroscedastic_active_ and target.scale_target_intercept_ is not None:
-                assert sigma_bio_all is not None
-                offset_s = np.mean(resid_s, axis=0) - target.scale_target_intercept_
-                target.scale_site_offsets_[s] = offset_s
-                resid_s = (
-                    resid_s - offset_s[None, :] - target.scale_target_intercept_[None, :]
-                ) / sigma_bio_all[mask]
-
-            if allow_quantile and target.quantile_active_ and target.quantile_map_ is not None:
-                registered = target.quantile_map_.adapt_site(
-                    resid_s,
-                    s,
-                    min_n=target.quantile_auto_min_n,
-                    overwrite=overwrite,
+            resid_s, rows_s = resid_all[mask], rows.take(mask)
+            if scale is not None:
+                target.scale_site_offsets_[s] = np.mean(resid_s, axis=0) - scale.intercept
+                resid_s = scale.forward(resid_s, rows_s)
+            if quantile is not None and not allow_quantile:
+                quantile.quantile_map.remove_site(s)
+            elif quantile is not None:
+                quantile.quantile_map.adapt_site(
+                    resid_s, s, min_n=target.quantile_auto_min_n, overwrite=overwrite
                 )
-                if registered:
-                    resid_s = target.quantile_map_.transform(resid_s, np.full(n_s, s))
-
-            z_s = (resid_s - target.resid_mean_) / target.resid_scale_
-            p_keys: list[str | None] | None = None
-            if parent_arrays_cal is not None:
-                p_keys = [str(p_arr[mask][0]) for p_arr in parent_arrays_cal]
-            target.bw_map_.adapt_site(z_s, s, parent_keys=p_keys, overwrite=overwrite)
-            target.site_counts_[s] = n_s
+                # Without knots, the step leaves the rows as they are
+                resid_s = quantile.forward(resid_s, rows_s)
+            parent_keys: list[str | None] | None = None
+            if rows_s.parents is not None:
+                parent_keys = [str(labels[0]) for labels in rows_s.parents]
+            target.bw_map_.adapt_site(
+                standardize.forward(resid_s, rows_s), s, parent_keys=parent_keys, overwrite=overwrite
+            )
+            target.site_counts_[s] = len(resid_s)
 
         small_msg = small_site_message({s: target.site_counts_[s] for s in uniq_cal_sites})
         if small_msg is not None:
@@ -2765,365 +1886,36 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         return target
 
     def _calibrate_longitudinal_effects(
-        self,
-        x_cal: np.ndarray,
-        sites_cal: np.ndarray,
-        subjs_cal: np.ndarray | None,
-        slopes_cal: np.ndarray | None,
-        effects: _RowEffects,
-        nuisance: np.ndarray | None,
-        fit_only_effect: np.ndarray | None,
-    ) -> tuple[_RowEffects, SubjectRows | None]:
+        self, inputs: ResolvedInputs, rows: Rows, fit_only_effect: np.ndarray | None
+    ) -> tuple[Rows, SubjectRows | None]:
         """Store the site effects of new sites, then predict the effects of the new subjects there.
 
         The map of a new site then describes residuals without subject effects, as in training.
         """
         lme = self.lme_
         assert lme is not None and lme.intercept_ is not None
-        fixed = self._remove_effects(x_cal, effects, nuisance if lme.nuisance_removed_ else None)
+        assert rows.sites is not None and rows.subject is not None
+        fixed = self._subject_model_residuals(inputs.x, rows)
         if fit_only_effect is not None:
             fixed = fixed - fit_only_effect
-        for s in np.unique(sites_cal).tolist():
-            at_site = np.flatnonzero(sites_cal == s)
+        for s in np.unique(rows.sites).tolist():
+            at_site = np.flatnonzero(rows.sites == s)
             group = lme.new_subject_rows(
-                subjs_cal[at_site] if subjs_cal is not None else None,
+                inputs.subjects[at_site] if inputs.subjects is not None else None,
                 len(at_site),
-                slopes_cal[at_site] if slopes_cal is not None else None,
+                inputs.slopes[at_site] if inputs.slopes is not None else None,
                 np.ones(len(at_site), dtype=bool),
             )
             lme.site_effects_[str(s)] = lme.estimate_site_effect(fixed[at_site], group) - lme.intercept_
-            if subjs_cal is not None:
-                lme.add_subject_site(np.unique(subjs_cal[at_site]).tolist(), str(s))
-        new_rows = self._new_subject_rows(len(x_cal), sites_cal, subjs_cal, slopes_cal, None)
+            if inputs.subjects is not None:
+                lme.add_subject_site(np.unique(inputs.subjects[at_site]).tolist(), str(s))
+        new_rows = self._new_subject_rows(inputs, rows)
         if new_rows is None:
-            return (effects, None)
+            return (rows, None)
         group, site_effect = new_rows
-        assert effects.subject is not None
-        subject = effects.subject.copy()
+        subject = rows.subject.copy()
         subject[group.rows] = lme.predict_new_subject_effects(fixed[group.rows] - site_effect, group)
-        return (replace(effects, subject=subject), group)
-
-    def _to_state(self, prefix: str = "") -> tuple[dict[str, Any], dict[str, np.ndarray]]:
-        """Serialize a fitted `TohoHarmonizer` (single-stage or multi-batch) into metadata + arrays."""
-        params_meta: dict[str, Any] = {
-            name: spec.write(getattr(self, name)) for name, spec in _PARAM_SPECS.items()
-        }
-        fitted_meta: dict[str, Any] = {
-            "feature_cols_": self.feature_cols_,
-            "n_features_in_": self.n_features_in_,
-            "site_counts_": self.site_counts_,
-            "quantile_active_": self.quantile_active_,
-            "quantile_skew_excess_": self.quantile_skew_excess_,
-            "use_longitudinal_": self.use_longitudinal_,
-            "heteroscedastic_active_": self.heteroscedastic_active_,
-            "nuisance_active_": self.nuisance_active_,
-            "robust_active_": self.robust_active_,
-            "robust_outlier_frac_": self.robust_outlier_frac_,
-            "robust_max_z_": self.robust_max_z_,
-            "domain_active_": self.domain_active_,
-            "feature_domains_": list(self.feature_domains_),
-            "has_site_": self.has_site_,
-            "is_multibatch_": self.is_multibatch_,
-            "multibatch_topology_": self.multibatch_topology_,
-            "parent_cols_": self.parent_cols_,
-            "leaf_site_col_": self.leaf_site_col_,
-            "parent_cov_weights_": self.parent_cov_weights_,
-            "batch_cov_relevances_": self.batch_cov_relevances_,
-            "joint_batch_mean_cols_": self.joint_batch_mean_cols_,
-            "batch_cols_": self.batch_cols_,
-            "batch_order_": self.batch_order_,
-            "batch_skipped_": self.batch_skipped_,
-            "batch_skipped_levels_": self.batch_skipped_levels_,
-            "batch_stage_cols_": self.batch_stage_cols_,
-            "batch_stage_parent_cols_": self.batch_stage_parent_cols_,
-            "batch_variance_history_": self.batch_variance_history_,
-            "fit_warnings_": self.fit_warnings_,
-            "has_beta": self.beta_ is not None,
-        }
-
-        dom_meta, dom_arrays = self.domain_link_.to_state()
-        arrays: dict[str, np.ndarray] = {f"{prefix}{k}": v for k, v in dom_arrays.items()}
-        if self.is_multibatch_ and self.multibatch_topology_ != "nested_hierarchical":
-            stage_metas: list[dict[str, Any]] = []
-            for idx, st in enumerate(self.batch_stages_):
-                st_prefix = f"{prefix}stage_{idx}__"
-                st_meta, st_arrays = st._to_state(prefix=st_prefix)
-                stage_metas.append(st_meta)
-                arrays.update(st_arrays)
-
-            cov_meta_mb, cov_arrays_mb = self.covariate_encoder_.to_state()
-            arrays.update({f"{prefix}mb_cov__{k}": v for k, v in cov_arrays_mb.items()})
-
-            jbm_meta: dict[str, Any] | None = None
-            if self.joint_batch_mean_model_ is not None:
-                jbm_meta, jbm_arrays = self.joint_batch_mean_model_.to_state(
-                    prefix=f"{prefix}jbm__"
-                )
-                arrays.update(jbm_arrays)
-
-            meta: dict[str, Any] = {
-                "schema_version": _SCHEMA_VERSION,
-                "params": params_meta,
-                "fitted": fitted_meta,
-                "domain_link": dom_meta,
-                "batch_stages": stage_metas,
-                "mb_covariate_encoder": cov_meta_mb,
-                "joint_batch_mean_model": jbm_meta,
-            }
-            return (meta, arrays)
-
-        cov_meta, cov_arrays = self.covariate_encoder_.to_state()
-        bw_meta: dict[str, Any] | None = None
-        bw_arrays: dict[str, np.ndarray] = {}
-        if self.bw_map_ is not None:
-            bw_meta, bw_arrays = self.bw_map_.to_state()
-
-        raw_arrays: dict[str, np.ndarray] = {
-            "resid_mean": self.resid_mean_,
-            "resid_scale": self.resid_scale_,
-        }
-        raw_arrays.update(cov_arrays)
-        raw_arrays.update(bw_arrays)
-
-        if self.beta_ is not None:
-            raw_arrays["beta"] = self.beta_
-
-        fit_only_meta: dict[str, Any] | None = None
-        if self.fit_only_encoder_ is not None and self.fit_only_beta_ is not None:
-            fit_only_meta, fit_only_arrays = self.fit_only_encoder_.to_state()
-            raw_arrays.update({f"fit_only__{k}": v for k, v in fit_only_arrays.items()})
-            raw_arrays["fit_only__beta"] = self.fit_only_beta_
-
-        nuis_meta: dict[str, Any] | None = None
-        if self.nuisance_active_ and self.nuisance_model_ is not None:
-            nuis_meta, nuis_arrays = self.nuisance_model_.to_state(prefix="nuis_")
-            raw_arrays.update(nuis_arrays)
-
-        q_meta: dict[str, Any] | None = None
-        if self.quantile_active_ and self.quantile_map_ is not None:
-            q_meta, q_arrays = self.quantile_map_.to_state()
-            raw_arrays.update(q_arrays)
-
-        lme_meta: dict[str, Any] | None = None
-        if self.use_longitudinal_ and self.lme_ is not None:
-            assert self.long_mu_ is not None and self.long_sd_ is not None
-            lme_meta, lme_arrays = self.lme_.to_state()
-            raw_arrays.update(lme_arrays)
-            raw_arrays["long_mu"] = self.long_mu_
-            raw_arrays["long_sd"] = self.long_sd_
-
-        scale_meta: dict[str, Any] | None = None
-        if (
-            self.heteroscedastic_active_
-            and self.scale_beta_ is not None
-            and self.scale_target_intercept_ is not None
-        ):
-            scale_sites = sorted(self.scale_site_offsets_.keys())
-            scale_meta = {"site_names": scale_sites}
-            raw_arrays["scale_beta"] = self.scale_beta_
-            raw_arrays["scale_target_intercept"] = self.scale_target_intercept_
-            raw_arrays["scale_site_offsets"] = np.stack(
-                [self.scale_site_offsets_[s] for s in scale_sites], axis=0
-            )
-
-        arrays.update({f"{prefix}{k}": v for k, v in raw_arrays.items()})
-        meta = {
-            "schema_version": _SCHEMA_VERSION,
-            "params": params_meta,
-            "fitted": fitted_meta,
-            "domain_link": dom_meta,
-            "covariate_encoder": cov_meta,
-            "fit_only_encoder": fit_only_meta,
-            "nuisance_model": nuis_meta,
-            "bw_map": bw_meta,
-            "quantile_map": q_meta,
-            "lme": lme_meta,
-            "scale_model": scale_meta,
-        }
-        return (meta, arrays)
-
-    @classmethod
-    def _from_state(
-        cls,
-        meta: dict[str, Any],
-        arrays: dict[str, np.ndarray],
-        prefix: str = "",
-    ) -> TohoHarmonizer:
-        """Reconstruct a fitted `TohoHarmonizer` from deserialized metadata + arrays."""
-        obj = cls(**_read_params(meta["params"]))
-        fitted = meta["fitted"]
-        obj.feature_cols_ = list(fitted["feature_cols_"])
-        obj.n_features_in_ = int(fitted["n_features_in_"])
-        obj.site_counts_ = {str(k): int(v) for k, v in fitted["site_counts_"].items()}
-        obj.quantile_active_ = bool(fitted["quantile_active_"])
-        obj.quantile_skew_excess_ = float(fitted.get("quantile_skew_excess_", 0.0))
-        obj.use_longitudinal_ = bool(fitted["use_longitudinal_"])
-        obj.heteroscedastic_active_ = bool(fitted.get("heteroscedastic_active_", False))
-        obj.nuisance_active_ = bool(fitted.get("nuisance_active_", False))
-        obj.robust_active_ = bool(fitted.get("robust_active_", False))
-        obj.robust_outlier_frac_ = float(fitted.get("robust_outlier_frac_", 0.0))
-        obj.robust_max_z_ = float(fitted.get("robust_max_z_", 0.0))
-        dom_meta_in = meta.get("domain_link")
-        local_arrays_all = (
-            {k[len(prefix) :]: v for k, v in arrays.items() if k.startswith(prefix)}
-            if prefix
-            else arrays
-        )
-        if dom_meta_in is not None:
-            obj.domain_link_ = DomainLinkTransform.from_state(dom_meta_in, local_arrays_all)
-        else:
-            obj.domain_link_ = DomainLinkTransform(domain_mode="none").fit(
-                np.zeros((1, obj.n_features_in_), dtype=np.float64),
-                feature_names=obj.feature_cols_,
-            )
-        obj.domain_active_ = obj.domain_link_.active_
-        obj.feature_domains_ = list(obj.domain_link_.feature_domains_)
-        obj.has_site_ = bool(fitted.get("has_site_", True))
-        obj.is_multibatch_ = bool(fitted.get("is_multibatch_", False))
-        obj.multibatch_topology_ = str(
-            fitted.get(
-                "multibatch_topology_",
-                "sequential" if obj.is_multibatch_ else ("single" if obj.has_site_ else "site_free"),
-            )
-        )
-        obj.parent_cols_ = list(fitted.get("parent_cols_", []))
-        obj.leaf_site_col_ = fitted.get("leaf_site_col_")
-        obj.parent_cov_weights_ = {
-            str(k): float(v) for k, v in fitted.get("parent_cov_weights_", {}).items()
-        }
-        obj.batch_cov_relevances_ = {
-            str(k): float(v) for k, v in fitted.get("batch_cov_relevances_", {}).items()
-        }
-        obj.joint_batch_mean_cols_ = list(fitted.get("joint_batch_mean_cols_", []))
-        obj.batch_cols_ = list(fitted.get("batch_cols_", []))
-        obj.batch_order_ = list(fitted.get("batch_order_", []))
-        obj.batch_skipped_ = list(fitted.get("batch_skipped_", []))
-        obj.batch_skipped_levels_ = {
-            str(k): list(v) for k, v in fitted.get("batch_skipped_levels_", {}).items()
-        }
-        obj.batch_stage_cols_ = list(fitted.get("batch_stage_cols_", []))
-        raw_pcols = fitted.get("batch_stage_parent_cols_")
-        obj.batch_stage_parent_cols_ = (
-            [list(pc) for pc in raw_pcols]
-            if raw_pcols is not None
-            else [[] for _ in obj.batch_stage_cols_]
-        )
-        obj.batch_variance_history_ = [
-            {str(k): float(v) for k, v in rec.items()}
-            for rec in fitted.get("batch_variance_history_", [])
-        ]
-        obj.fit_warnings_ = list(fitted["fit_warnings_"])
-
-        if obj.is_multibatch_ and obj.multibatch_topology_ != "nested_hierarchical":
-            stage_metas = meta.get("batch_stages", [])
-            obj.batch_stages_ = [
-                cls._from_state(st_meta, arrays, prefix=f"{prefix}stage_{idx}__")
-                for idx, st_meta in enumerate(stage_metas)
-            ]
-            for st in obj.batch_stages_:
-                st._is_stage = True
-            nuis_stages = [st for st in obj.batch_stages_ if st.nuisance_active_]
-            obj.nuisance_alphas_ = nuis_stages[0].nuisance_alphas_ if nuis_stages else None
-            mb_cov_meta = meta.get("mb_covariate_encoder")
-            if mb_cov_meta is not None:
-                cov_prefix = f"{prefix}mb_cov__"
-                cov_arrs = {
-                    k[len(cov_prefix) :]: v for k, v in arrays.items() if k.startswith(cov_prefix)
-                }
-                obj.covariate_encoder_ = CovariateDesignEncoder.from_state(mb_cov_meta, cov_arrs)
-            else:
-                obj.covariate_encoder_ = CovariateDesignEncoder(
-                    covar_cols=obj.covar_cols,
-                    spline_cols=obj.spline_cols,
-                    n_knots=obj.n_knots,
-                ).fit(None)
-            jbm_meta = meta.get("joint_batch_mean_model")
-            obj.joint_batch_mean_model_ = (
-                ContinuousNuisanceModel.from_state(jbm_meta, arrays)
-                if jbm_meta is not None
-                else None
-            )
-            obj.nuisance_model_ = None
-            obj.lme_ = None
-            obj.long_mu_ = None
-            obj.long_sd_ = None
-            obj.beta_ = None
-            obj.scale_beta_ = None
-            obj.scale_target_intercept_ = None
-            obj.scale_site_offsets_ = {}
-            obj.quantile_map_ = None
-            obj.resid_mean_ = np.zeros(obj.n_features_in_, dtype=np.float64)
-            obj.resid_scale_ = np.ones(obj.n_features_in_, dtype=np.float64)
-            obj.bw_map_ = None
-            obj.is_fitted_ = True
-            return obj
-
-        obj.joint_batch_mean_model_ = None
-
-        local_arrays = (
-            {k[len(prefix) :]: v for k, v in arrays.items() if k.startswith(prefix)}
-            if prefix
-            else arrays
-        )
-        obj.batch_stages_ = []
-        obj.resid_mean_ = np.asarray(local_arrays["resid_mean"], dtype=np.float64)
-        obj.resid_scale_ = np.asarray(local_arrays["resid_scale"], dtype=np.float64)
-        obj.beta_ = (
-            np.asarray(local_arrays["beta"], dtype=np.float64) if fitted["has_beta"] else None
-        )
-
-        obj.covariate_encoder_ = CovariateDesignEncoder.from_state(
-            meta["covariate_encoder"], local_arrays
-        )
-        fit_only_meta = meta.get("fit_only_encoder")
-        if fit_only_meta is not None:
-            fo_prefix = "fit_only__"
-            fo_arrays = {k[len(fo_prefix) :]: v for k, v in local_arrays.items() if k.startswith(fo_prefix)}
-            obj.fit_only_encoder_ = CovariateDesignEncoder.from_state(fit_only_meta, fo_arrays)
-            obj.fit_only_beta_ = np.asarray(fo_arrays["beta"], dtype=np.float64)
-        nuis_meta = meta.get("nuisance_model")
-        if nuis_meta is not None:
-            obj.nuisance_model_ = ContinuousNuisanceModel.from_state(nuis_meta, local_arrays)
-            obj.nuisance_alphas_ = obj.nuisance_model_.alphas_
-        else:
-            obj.nuisance_model_ = None
-            obj.nuisance_alphas_ = None
-
-        if meta.get("bw_map") is not None:
-            obj.bw_map_ = BuresWassersteinMap.from_state(meta["bw_map"], local_arrays)
-        else:
-            obj.bw_map_ = None
-
-        if meta.get("quantile_map") is not None:
-            obj.quantile_map_ = QuantileBarycenterMap.from_state(meta["quantile_map"], local_arrays)
-        else:
-            obj.quantile_map_ = None
-
-        if meta.get("lme") is not None:
-            obj.lme_ = LongitudinalLMEEffects.from_state(meta["lme"], local_arrays)
-            obj.long_mu_ = np.asarray(local_arrays["long_mu"], dtype=np.float64)
-            obj.long_sd_ = np.asarray(local_arrays["long_sd"], dtype=np.float64)
-        else:
-            obj.lme_ = None
-            obj.long_mu_ = None
-            obj.long_sd_ = None
-
-        scale_meta = meta.get("scale_model")
-        if scale_meta is not None:
-            scale_sites = list(scale_meta["site_names"])
-            offs = np.asarray(local_arrays["scale_site_offsets"], dtype=np.float64)
-            obj.scale_beta_ = np.asarray(local_arrays["scale_beta"], dtype=np.float64)
-            obj.scale_target_intercept_ = np.asarray(
-                local_arrays["scale_target_intercept"], dtype=np.float64
-            )
-            obj.scale_site_offsets_ = {s: offs[i] for i, s in enumerate(scale_sites)}
-        else:
-            obj.scale_beta_ = None
-            obj.scale_target_intercept_ = None
-            obj.scale_site_offsets_ = {}
-
-        obj.is_fitted_ = True
-        return obj
+        return (replace(rows, subject=subject), group)
 
     def _longitudinal_models(self) -> list[LongitudinalLMEEffects]:
         """Return the longitudinal model of this harmonizer and of each internal stage."""
@@ -3175,13 +1967,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             joblib.dump(model, out_path)
             return out_path
 
-        meta, arrays = model._to_state(prefix="")
-        meta_bytes = np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8)
-        arrays["__toho_meta_json__"] = meta_bytes
-
-        # Write via binary handle so numpy does not auto-append `.npz` to `.toho` filenames
-        with out_path.open("wb") as fh:
-            np.savez_compressed(fh, **arrays)  # type: ignore[arg-type]
+        write_model(model, out_path)
         return out_path
 
     @classmethod
@@ -3217,14 +2003,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             loaded._warn_subjects_removed()
             return loaded
 
-        with np.load(in_path, allow_pickle=False) as data:
-            arrays = {k: np.asarray(data[k]) for k in data.files}
-
-        if "__toho_meta_json__" not in arrays:
-            raise ValueError(f"Invalid or corrupted toho model archive {in_path}: missing metadata.")
-        meta = json.loads(bytes(arrays["__toho_meta_json__"].tolist()).decode("utf-8"))
-        _validate_schema_version(meta.get("schema_version"))
-        model = cls._from_state(meta, arrays, prefix="")
+        model = read_model(cls, in_path)
         model._warn_subjects_removed()
         return model
 
@@ -3322,166 +2101,3 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
 
 # Descriptive alias for callers expecting the method name
 BWOTHarmonizer = TohoHarmonizer
-
-
-@overload
-def harmonize_table(
-    df: pd.DataFrame,
-    feature_cols: Sequence[str],
-    site_col: str | Sequence[str] | None = "site_id",
-    covar_cols: Sequence[str] | None = None,
-    spline_cols: Sequence[str] | None = None,
-    *,
-    nuisance_cols: Sequence[str] | None = None,
-    nuisance_spline_cols: Sequence[str] | None = None,
-    nuisance_ridge_alpha: NuisanceAlphaMode = "gcv",
-    orthogonalize_nuisance: bool = True,
-    nuisance_cv_groups: str | None = None,
-    batch_order: BatchOrderMode = "auto",
-    batch_min_eta2: float = 0.005,
-    multibatch_strategy: MultibatchStrategy = "auto",
-    batch_min_cov_relevance: float = 0.15,
-    subject_col: str | None = None,
-    random_slope_col: str | None = None,
-    lme_solver: LMESolverMode = "ridge_blup",
-    quantile_pre: bool | Literal["auto"] = "auto",
-    quantile_shrinkage_n0: float = 25.0,
-    cov_shrinkage: CovShrinkageMode = "double",
-    mean_shrinkage: MeanShrinkageMode = "eb",
-    reference_site: str | Mapping[str, str] | None = None,
-    heteroscedastic: bool = False,
-    scale_ridge_alpha: float = 1.0,
-    robust: RobustMode = "auto",
-    domain_mode: DomainMode = "none",
-    on_confounded: ConfoundedMode = "error",
-    fit_only_covar_cols: Sequence[str] | None = None,
-    return_diagnostics: Literal[False] = False,
-    run_audit_classifiers: bool = True,
-) -> pd.DataFrame: ...
-
-
-@overload
-def harmonize_table(
-    df: pd.DataFrame,
-    feature_cols: Sequence[str],
-    site_col: str | Sequence[str] | None = "site_id",
-    covar_cols: Sequence[str] | None = None,
-    spline_cols: Sequence[str] | None = None,
-    *,
-    nuisance_cols: Sequence[str] | None = None,
-    nuisance_spline_cols: Sequence[str] | None = None,
-    nuisance_ridge_alpha: NuisanceAlphaMode = "gcv",
-    orthogonalize_nuisance: bool = True,
-    nuisance_cv_groups: str | None = None,
-    batch_order: BatchOrderMode = "auto",
-    batch_min_eta2: float = 0.005,
-    multibatch_strategy: MultibatchStrategy = "auto",
-    batch_min_cov_relevance: float = 0.15,
-    subject_col: str | None = None,
-    random_slope_col: str | None = None,
-    lme_solver: LMESolverMode = "ridge_blup",
-    quantile_pre: bool | Literal["auto"] = "auto",
-    quantile_shrinkage_n0: float = 25.0,
-    cov_shrinkage: CovShrinkageMode = "double",
-    mean_shrinkage: MeanShrinkageMode = "eb",
-    reference_site: str | Mapping[str, str] | None = None,
-    heteroscedastic: bool = False,
-    scale_ridge_alpha: float = 1.0,
-    robust: RobustMode = "auto",
-    domain_mode: DomainMode = "none",
-    on_confounded: ConfoundedMode = "error",
-    fit_only_covar_cols: Sequence[str] | None = None,
-    return_diagnostics: Literal[True],
-    run_audit_classifiers: bool = True,
-) -> tuple[pd.DataFrame, HarmonizationAudit]: ...
-
-
-def harmonize_table(
-    df: pd.DataFrame,
-    feature_cols: Sequence[str],
-    site_col: str | Sequence[str] | None = "site_id",
-    covar_cols: Sequence[str] | None = None,
-    spline_cols: Sequence[str] | None = None,
-    *,
-    nuisance_cols: Sequence[str] | None = None,
-    nuisance_spline_cols: Sequence[str] | None = None,
-    nuisance_ridge_alpha: NuisanceAlphaMode = "gcv",
-    orthogonalize_nuisance: bool = True,
-    nuisance_cv_groups: str | None = None,
-    batch_order: BatchOrderMode = "auto",
-    batch_min_eta2: float = 0.005,
-    multibatch_strategy: MultibatchStrategy = "auto",
-    batch_min_cov_relevance: float = 0.15,
-    subject_col: str | None = None,
-    random_slope_col: str | None = None,
-    lme_solver: LMESolverMode = "ridge_blup",
-    quantile_pre: bool | Literal["auto"] = "auto",
-    quantile_shrinkage_n0: float = 25.0,
-    cov_shrinkage: CovShrinkageMode = "double",
-    mean_shrinkage: MeanShrinkageMode = "eb",
-    reference_site: str | Mapping[str, str] | None = None,
-    heteroscedastic: bool = False,
-    scale_ridge_alpha: float = 1.0,
-    robust: RobustMode = "auto",
-    domain_mode: DomainMode = "none",
-    on_confounded: ConfoundedMode = "error",
-    fit_only_covar_cols: Sequence[str] | None = None,
-    return_diagnostics: bool = False,
-    run_audit_classifiers: bool = True,
-) -> pd.DataFrame | tuple[pd.DataFrame, HarmonizationAudit]:
-    """One-line pooled table harmonization with optional diagnostic audit report.
-
-    Fits a `TohoHarmonizer` on `df` and returns the harmonized `DataFrame` (or a
-    `(harmonized_df, HarmonizationAudit)` tuple when `return_diagnostics=True`).
-    Supports single-site (`str`), site-ID-free continuous nuisance (`site_col=None`),
-    hybrid (`site_col` + `nuisance_cols`), and sequential multi-batch (`site_col=[...]`).
-    """
-    harm = TohoHarmonizer(
-        feature_cols=feature_cols,
-        site_col=site_col,
-        covar_cols=covar_cols,
-        spline_cols=spline_cols,
-        nuisance_cols=nuisance_cols,
-        nuisance_spline_cols=nuisance_spline_cols,
-        nuisance_ridge_alpha=nuisance_ridge_alpha,
-        orthogonalize_nuisance=orthogonalize_nuisance,
-        nuisance_cv_groups=nuisance_cv_groups,
-        batch_order=batch_order,
-        batch_min_eta2=batch_min_eta2,
-        multibatch_strategy=multibatch_strategy,
-        batch_min_cov_relevance=batch_min_cov_relevance,
-        subject_col=subject_col,
-        random_slope_col=random_slope_col,
-        lme_solver=lme_solver,
-        quantile_pre=quantile_pre,
-        quantile_shrinkage_n0=quantile_shrinkage_n0,
-        cov_shrinkage=cov_shrinkage,
-        mean_shrinkage=mean_shrinkage,
-        reference_site=reference_site,
-        heteroscedastic=heteroscedastic,
-        scale_ridge_alpha=scale_ridge_alpha,
-        robust=robust,
-        domain_mode=domain_mode,
-        on_confounded=on_confounded,
-        fit_only_covar_cols=fit_only_covar_cols,
-    )
-    harm_out = harm.fit_transform(df)
-    assert isinstance(harm_out, pd.DataFrame)
-    if not return_diagnostics:
-        return harm_out
-
-    audit = audit_harmonization(
-        df,
-        harm_out,
-        feature_cols=harm.feature_cols_,
-        site_col=site_col,
-        covar_cols=[*(covar_cols or []), *(fit_only_covar_cols or [])] or None,
-        spline_cols=spline_cols,
-        nuisance_cols=list(dict.fromkeys(list(nuisance_cols or []) + list(nuisance_spline_cols or [])))
-        or None,
-        run_classifiers=run_audit_classifiers,
-        extra_warnings=harm.fit_warnings_,
-        subject_col=subject_col,
-        fit_scope="same_rows",
-    )
-    return (harm_out, audit)

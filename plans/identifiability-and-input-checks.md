@@ -1,6 +1,6 @@
 # Identifiability and input checks
 
-Status: implemented on `plan/identifiability-and-input-checks`, not merged
+Status: implemented and merged to `main`
 
 ## Problem
 
