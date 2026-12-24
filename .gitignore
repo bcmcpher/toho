@@ -26,6 +26,7 @@ htmlcov/
 # Local scratch & benchmark outputs
 scratch/
 benchmark_output/
+benchmarks/*.json
 *.toho
 *.joblib
 
