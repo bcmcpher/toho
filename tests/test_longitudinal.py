@@ -1,4 +1,4 @@
-"""Unit tests for Longitudinal BW-OT (crossed & nested designs, strict OOS subject isolation)."""
+"""Unit tests for Longitudinal BW-OT (crossed & nested designs, new subjects)."""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ def test_longitudinal_crossed_oos_isolation_and_save_load(tmp_path: Path) -> Non
     harm_eta2 = _mean_site_eta2(te_h[fcols].to_numpy(), te_h["site_id"].to_numpy())
     assert harm_eta2 < raw_eta2 * 0.15
 
-    # Strict OOS subject isolation: renaming unseen subjects must yield identical output (u = 0)
+    # The name of a new subject has no influence
     test_renamed = test_df.copy()
     test_renamed["subject_id"] = "brand_new_" + test_renamed["subject_id"]
     te_h_renamed = harm.transform(test_renamed)
@@ -461,12 +461,14 @@ def test_toho_reml_random_slopes_oos_isolation_inverse_and_serialization(tmp_pat
     te_h = harm.transform(te_df)
     assert isinstance(tr_h, pd.DataFrame) and isinstance(te_h, pd.DataFrame)
 
-    # Site shift drops sharply on unseen test subjects
-    raw_eta2 = _mean_site_eta2(te_df[fcols].to_numpy(), te_df["site_id"].to_numpy())
-    harm_eta2 = _mean_site_eta2(te_h[fcols].to_numpy(), te_h["site_id"].to_numpy())
-    assert harm_eta2 < raw_eta2 * 0.25
+    # The site shifts are removed for new subjects. With four subjects per site, their own means also
+    # differ between sites, so compare the shift that is left with the simulated one.
+    shift = te_df["site_id"].map({"Site_0": -1.8, "Site_1": 0.0, "Site_2": 1.8}).to_numpy()[:, None]
+    left = (te_h[fcols].to_numpy() - (te_df[fcols].to_numpy() - shift))
+    left_by_site = np.stack([left[te_df["site_id"] == s].mean(axis=0) for s in ("Site_0", "Site_1", "Site_2")])
+    assert np.max(np.ptp(left_by_site, axis=0)) < 0.35 * 3.6
 
-    # Strict OOS subject isolation: unseen subjects receive u_int = u_slope = 0
+    # The name of a new subject has no influence
     te_renamed = te_df.copy()
     te_renamed["subject_id"] = "unseen_" + te_renamed["subject_id"]
     te_h_renamed = harm.transform(te_renamed)

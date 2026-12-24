@@ -2,12 +2,14 @@
 
 Implements `LongitudinalLMEEffects`, a pure-NumPy/SciPy block-diagonal Woodbury mixed-effects
 solver supporting both random intercepts `(1 | subject)` and correlated random intercepts +
-random slopes `(1 + time | subject)` with zero dense `N × N_subj` matrix allocation and strict
-out-of-sample subject isolation (`u = 0` for unseen subjects).
+random slopes `(1 + time | subject)` with zero dense `N × N_subj` matrix allocation. The effect of
+a subject that was not in training is predicted from that subject's own rows and the frozen fit.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
@@ -15,6 +17,36 @@ from scipy.optimize import minimize, minimize_scalar
 
 LMESolverMode = Literal["ridge_blup", "reml"]
 _EPS = 1e-8
+_RECOVERY_TOL = 1e-12  # relative error of a recovered subject effect
+_RECOVERY_STALL_TOL = 1e-9  # accepted when rounding stops further progress
+_RECOVERY_MAX_ITER = 100
+_RECOVERY_MAX_HALVINGS = 30
+
+
+@dataclass(frozen=True)
+class SubjectRows:
+    """Rows of subjects without a stored effect, grouped by subject."""
+
+    rows: np.ndarray  # row numbers in the call
+    codes: np.ndarray  # subject number of each of these rows
+    n_subjects: int
+    basis: np.ndarray  # (n, q): ones, and the standardized slope variable if q = 2
+    informative: np.ndarray  # False at a site whose effect is unknown; such a row is not used
+
+
+@dataclass(frozen=True)
+class RowJacobian:
+    """Derivative of a row-wise map: `diag(left[r]) @ matrices[index[r]] @ diag(right[r])`."""
+
+    left: np.ndarray
+    matrices: Sequence[np.ndarray]
+    index: np.ndarray
+    right: np.ndarray
+
+    def of_rows(self, rows: np.ndarray) -> np.ndarray:
+        """Return the derivatives of `rows` with shape `(len(rows), n_features, n_features)`."""
+        mats = np.stack([self.matrices[i] for i in self.index[rows]], axis=0)
+        return np.asarray(self.left[rows][:, :, None] * mats * self.right[rows][:, None, :])
 
 
 def _inv_2x2_and_logdet(h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -103,13 +135,25 @@ def _fixed_effect_part(
     return np.asarray(np.einsum("mab,mb->ma", w_blk, part), dtype=np.float64)
 
 
+def _subject_gain(a_blk: np.ndarray, psi: np.ndarray) -> np.ndarray:
+    """Return `(A_i + psi_j^-1)^-1` for each subject and feature, with shape `(M, n_features, q, q)`.
+
+    `psi (I + A psi)^-1` does not need the inverse of `psi`, which can be close to singular.
+    """
+    lhs = np.eye(psi.shape[1]) + np.einsum("mab,jbc->mjac", a_blk, psi)
+    return np.asarray(np.einsum("jab,mjbc->mjac", psi, np.linalg.inv(lhs)), dtype=np.float64)
+
+
 class LongitudinalLMEEffects:
     """Longitudinal linear mixed-effects solver (`ridge_blup` or exact Profile `reml`) for `toho`.
 
     Supports both random intercepts `(1 | subject)` and correlated random intercepts + random
     slopes `(1 + time | subject)` using exact block-diagonal Woodbury elimination (zero dense
-    `N × N_subj` matrix allocation). At transform time, returning subjects recover their learned
-    random effects while unseen test subjects strictly receive `u = 0` for zero train/test leakage.
+    `N × N_subj` matrix allocation). At transform time, a training subject gets its stored effect. The
+    effect of another subject is predicted from the rows of that subject in the call, with the frozen
+    variance components, slopes and site effects. The rule is the one that gave the training effects,
+    so the same rows give the same effect. An effect of zero would leave the variance between subjects
+    in the residuals, and the maps are estimated on residuals without it.
 
     Parameters
     ----------
@@ -122,6 +166,13 @@ class LongitudinalLMEEffects:
         - `"reml"`: Exact block-diagonal Profile REML per feature (`minimize_scalar` for random
           intercepts, `L-BFGS-B` over lower-triangular Cholesky `L` for random slopes).
     """
+
+    # Class-level defaults, for a model that an earlier version pickled without them
+    psi_: np.ndarray | None = None
+    intercept_: np.ndarray | None = None
+    residual_share_: np.ndarray | None = None
+    parent_effects_: Sequence[Mapping[str, np.ndarray]] = ()
+    nuisance_removed_: bool = False
 
     def __init__(
         self,
@@ -148,6 +199,15 @@ class LongitudinalLMEEffects:
         self.var_u_: np.ndarray | None = None
         self.var_slope_: np.ndarray | None = None
         self.cov_u_slope_: np.ndarray | None = None
+        # (n_features, q, q): covariance of the random effects, relative to the residual variance
+        self.psi_ = None
+        # Overall mean, which `site_effects_` does not contain
+        self.intercept_ = None
+        # Expected variance of a training residual, relative to the residual variance of the model
+        self.residual_share_ = None
+        self.parent_effects_ = ()
+        # True if the caller removed a nuisance effect from the rows before fit()
+        self.nuisance_removed_ = False
         self._fit_only_part: np.ndarray | None = None
         self._n_fit_only: int = 0
         self.is_fitted_: bool = False
@@ -251,12 +311,17 @@ class LongitudinalLMEEffects:
         var_u = np.ones(n_p, dtype=np.float64)
         var_slope: np.ndarray | None = np.ones(n_p, dtype=np.float64) if has_slope else None
         cov_u_slope: np.ndarray | None = np.zeros(n_p, dtype=np.float64) if has_slope else None
+        psi = np.zeros((n_p, q, q), dtype=np.float64)
+        g_mean = np.zeros((1, n_p), dtype=np.float64)
 
         if self.solver == "ridge_blup":
             lam_slp = np.ones(n_p, dtype=np.float64)
             for _ in range(self.n_passes):
                 lam_int_c = np.clip(lambda_u, 0.1, 50.0)
                 lam_slp_c = np.clip(lam_slp, 0.1, 50.0)
+                psi[:, 0, 0] = 1.0 / lam_int_c
+                if has_slope:
+                    psi[:, 1, 1] = 1.0 / lam_slp_c
                 if not has_slope and n_p > 0 and bool(np.all(lam_int_c == lam_int_c[0])):
                     # Fast batched pass-0 solve across all P features simultaneously
                     m_u = a_blk[:, 0, 0]
@@ -378,14 +443,15 @@ class LongitudinalLMEEffects:
                         a_blk, b_blk, c_j, l_opt, ftf, fty_j, yty_j, reg_f
                     )
                     sig_e2 = max(rss_opt / dof, 1e-8)
-                    psi = sig_e2 * (l_opt @ l_opt.T)
+                    cov_re = sig_e2 * (l_opt @ l_opt.T)
                     var_e[j] = sig_e2
-                    var_u[j] = float(psi[0, 0])
-                    lambda_u[j] = sig_e2 / max(float(psi[0, 0]), 1e-8)
+                    var_u[j] = float(cov_re[0, 0])
+                    lambda_u[j] = sig_e2 / max(float(cov_re[0, 0]), 1e-8)
                     if var_slope is not None and cov_u_slope is not None:
-                        var_slope[j] = float(psi[1, 1])
-                        cov_u_slope[j] = float(psi[1, 0])
+                        var_slope[j] = float(cov_re[1, 1])
+                        cov_u_slope[j] = float(cov_re[1, 0])
 
+                psi[j] = l_opt @ l_opt.T
                 gamma_hat[:, j] = theta_j[:n_s]
                 if n_c > 0:
                     beta_hat[:, j] = theta_j[n_s:]
@@ -411,6 +477,10 @@ class LongitudinalLMEEffects:
         self.var_u_ = var_u
         self.var_slope_ = var_slope
         self.cov_u_slope_ = cov_u_slope
+        self.psi_ = psi
+        self.intercept_ = g_mean[0].copy()
+        self.residual_share_ = np.mean(self._residual_shares(z_subj, subj_idx, _subject_gain(a_blk, psi)), axis=0)
+        self.parent_effects_ = ()
         self._fit_only_part = fit_only_part
         self._n_fit_only = n_fit_only
         self.is_fitted_ = True
@@ -438,7 +508,10 @@ class LongitudinalLMEEffects:
         n_features: int,
         slope_vals: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Return learned random intercepts (+ optional slopes) for seen subjects and strict zeros for unseen."""
+        """Return the stored effects of training subjects, and zeros for the rows of other subjects.
+
+        `predict_new_subject_effects()` gives the effects of the other subjects.
+        """
         if not self.is_fitted_ or self.subject_intercepts_ is None:
             raise RuntimeError("LongitudinalLMEEffects must be fitted first.")
         n_rows = len(subjects)
@@ -464,6 +537,212 @@ class LongitudinalLMEEffects:
                 t_std = (t_arr[valid] - self.slope_mean_) / self.slope_scale_
                 out[valid] = out[valid] + self.subject_slopes_[idx_arr[valid]] * t_std[:, None]
         return out
+
+    @property
+    def predicts_new_subjects(self) -> bool:
+        """False for a model from an earlier version, which does not hold the necessary terms."""
+        return self.psi_ is not None
+
+    def set_parent_effects(
+        self, sites_tr: np.ndarray, parent_levels: Sequence[np.ndarray]
+    ) -> None:
+        """Store the effect of each parent batch: the mean site effect over its training rows."""
+        rows = np.stack([self.site_effects_[str(s)] for s in sites_tr], axis=0)
+        self.parent_effects_ = tuple(
+            {str(g): np.mean(rows[level == g], axis=0) for g in np.unique(level)}
+            for level in parent_levels
+        )
+
+    def lookup_site_effects(
+        self,
+        sites: np.ndarray | None,
+        n_rows: int,
+        parent_levels: Sequence[np.ndarray] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return the site effect of each row, with the overall mean, and whether it is known.
+
+        A new site gets the effect of its finest known parent. `sites=None` is for a model without sites.
+        """
+        assert self.intercept_ is not None
+        effect = np.tile(self.intercept_, (n_rows, 1))
+        if sites is None:
+            return (effect, np.ones(n_rows, dtype=bool))
+        known = np.zeros(n_rows, dtype=bool)
+        lookups: list[tuple[np.ndarray, Mapping[str, np.ndarray]]] = [(sites, self.site_effects_)]
+        lookups += reversed(list(zip(parent_levels or (), self.parent_effects_, strict=False)))
+        for labels, effects in lookups:
+            for name in np.unique(labels[~known]).tolist():
+                if str(name) in effects:
+                    mask = ~known & (labels == name)
+                    effect[mask] += effects[str(name)]
+                    known |= mask
+        return (effect, known)
+
+    def new_subject_rows(
+        self,
+        subjects: np.ndarray | None,
+        n_rows: int,
+        slope_vals: np.ndarray | None,
+        informative: np.ndarray,
+    ) -> SubjectRows:
+        """Group the rows of subjects without a stored effect.
+
+        Without subject IDs, each row is a subject with one visit.
+        """
+        if subjects is None:
+            rows = np.arange(n_rows)
+            codes = rows
+        else:
+            names = np.asarray(subjects).astype(str)
+            rows = np.flatnonzero([u not in self.subject_to_idx_ for u in names])
+            codes = np.unique(names[rows], return_inverse=True)[1].reshape(-1)
+        basis = np.ones((len(rows), 1), dtype=np.float64)
+        if self.has_random_slope_ and len(rows) > 0:
+            if slope_vals is None:
+                raise ValueError(
+                    "Random slopes were fitted (random_slope_col is set), so slope values "
+                    "must be provided at transform() / inverse_transform() time."
+                )
+            t_arr = np.asarray(slope_vals, dtype=np.float64).ravel()[rows]
+            basis = np.column_stack([basis[:, 0], (t_arr - self.slope_mean_) / self.slope_scale_])
+        return SubjectRows(
+            rows=rows,
+            codes=codes,
+            n_subjects=int(np.max(codes)) + 1 if len(rows) > 0 else 0,
+            basis=basis,
+            informative=informative[rows],
+        )
+
+    def _group_gain(self, group: SubjectRows) -> np.ndarray:
+        """Return `(Z^T Z + psi^-1)^-1` of each subject in `group`, from its informative rows."""
+        assert self.psi_ is not None
+        q = group.basis.shape[1]
+        z = group.basis * group.informative[:, None]
+        a_blk = np.zeros((group.n_subjects, q, q), dtype=np.float64)
+        np.add.at(a_blk, group.codes, z[:, :, None] * z[:, None, :])
+        return _subject_gain(a_blk, self.psi_)
+
+    @staticmethod
+    def _blup(deviations: np.ndarray, group: SubjectRows, gain: np.ndarray) -> np.ndarray:
+        """Return `gain Z^T deviations` of each subject, with shape `(M, q, n_features)`.
+
+        `deviations` are the rows of `group` minus all fixed effects.
+        """
+        z = group.basis * group.informative[:, None]
+        c_blk = np.zeros((group.n_subjects, z.shape[1], deviations.shape[1]), dtype=np.float64)
+        np.add.at(c_blk, group.codes, z[:, :, None] * deviations[:, None, :])
+        return np.asarray(np.einsum("mjab,mbj->maj", gain, c_blk), dtype=np.float64)
+
+    @staticmethod
+    def _residual_shares(basis: np.ndarray, codes: np.ndarray, gain: np.ndarray) -> np.ndarray:
+        """Return the expected variance of each residual, relative to the residual variance of the model.
+
+        The prediction of a subject effect takes up part of the noise. The part is larger when the
+        subject has fewer visits.
+        """
+        return np.asarray(1.0 - np.einsum("ra,rjab,rb->rj", basis, gain[codes], basis), dtype=np.float64)
+
+    def calibration_scale(self, group: SubjectRows) -> np.ndarray:
+        """Return the factor that gives the residuals of `group` the variance of training residuals.
+
+        Calibration subjects can have fewer visits than training subjects. Their residuals are then
+        too small, and the map of the new site would enlarge the noise.
+        """
+        assert self.residual_share_ is not None
+        shares = self._residual_shares(group.basis, group.codes, self._group_gain(group))
+        return np.asarray(np.sqrt(self.residual_share_ / shares), dtype=np.float64)
+
+    @staticmethod
+    def _to_rows(effects: np.ndarray, group: SubjectRows) -> np.ndarray:
+        """Return the effect of each row of `group` from the effects of the subjects."""
+        return np.asarray(np.einsum("ra,raj->rj", group.basis, effects[group.codes]), dtype=np.float64)
+
+    def predict_new_subject_effects(self, deviations: np.ndarray, group: SubjectRows) -> np.ndarray:
+        """Return the effect of each row in `group`, predicted from the rows of the same subject.
+
+        `deviations` are these rows in standardized units, minus the covariate, site and (if
+        `nuisance_removed_`) nuisance effects.
+        """
+        return self._to_rows(self._blup(deviations, group, self._group_gain(group)), group)
+
+    def estimate_site_effect(self, rows: np.ndarray, group: SubjectRows) -> np.ndarray:
+        """Return the generalized least-squares mean of the rows of one new site.
+
+        `rows` are minus the covariate effects and minus the stored effects of training subjects.
+        `group` holds the rows of the other subjects.
+        """
+        ones = self.predict_new_subject_effects(np.ones((len(group.rows), rows.shape[1])), group)
+        total = np.sum(rows, axis=0) - np.sum(ones * rows[group.rows], axis=0)
+        return np.asarray(total / (float(len(rows)) - np.sum(ones, axis=0)), dtype=np.float64)
+
+    def recover_new_subject_effects(
+        self,
+        harmonized: np.ndarray,
+        offset: np.ndarray,
+        group: SubjectRows,
+        unmap: Callable[[np.ndarray], np.ndarray],
+        jacobian: Callable[[np.ndarray], RowJacobian],
+    ) -> np.ndarray:
+        """Return the effects that `predict_new_subject_effects()` gave, from the harmonized rows.
+
+        A harmonized row is `h = map(r) + Z u`, where `u = blup(r + Z u + offset)` and `r` is the residual.
+        With `r = unmap(h - Z u)`, this is one equation in `u` for each subject. Newton's method solves
+        it. One step is exact when `unmap` is affine. More steps follow a quantile stage.
+        """
+        n_p = harmonized.shape[1]
+        q = group.basis.shape[1]
+        gain = self._group_gain(group)
+
+        def error(effects: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            on_rows = self._to_rows(effects, group)
+            diff = effects - self._blup(unmap(harmonized - on_rows) + on_rows + offset, group, gain)
+            size = np.max(np.abs(diff), axis=(1, 2)) / (1.0 + np.max(np.abs(effects), axis=(1, 2)))
+            return (diff, size)
+
+        # weight[r, a, j] is the change in effect a of feature j per unit of row r
+        z = group.basis * group.informative[:, None]
+        weight = np.einsum("rjab,rb->raj", gain[group.codes], z)
+        members = np.split(np.argsort(group.codes, kind="stable"), np.cumsum(np.bincount(group.codes))[:-1])
+
+        effects = self._blup(harmonized + offset, group, gain)
+        diff, size = error(effects)
+        for _ in range(_RECOVERY_MAX_ITER):
+            active = size > _RECOVERY_TOL
+            if not np.any(active):
+                break
+            slopes = jacobian(harmonized - self._to_rows(effects, group))
+            step = np.zeros_like(effects)
+            for i in np.flatnonzero(active):
+                rows = members[i]
+                change = np.eye(n_p) - slopes.of_rows(rows)
+                lhs_i = np.eye(q * n_p) - np.einsum(
+                    "raj,rb,rjk->ajbk", weight[rows], group.basis[rows], change, optimize=True
+                ).reshape(q * n_p, q * n_p)
+                step[i] = np.linalg.solve(lhs_i, diff[i].reshape(-1)).reshape(q, n_p)
+            pending = active.copy()
+            length = 1.0
+            for _ in range(_RECOVERY_MAX_HALVINGS):
+                trial = np.where(pending[:, None, None], effects - length * step, effects)
+                trial_diff, trial_size = error(trial)
+                better = pending & (trial_size < size)
+                effects[better], diff[better], size[better] = (
+                    trial[better],
+                    trial_diff[better],
+                    trial_size[better],
+                )
+                pending &= ~better
+                if not np.any(pending):
+                    break
+                length *= 0.5
+            if np.array_equal(pending, active):
+                break  # no subject improved
+        n_failed = int(np.sum(size > _RECOVERY_STALL_TOL))
+        if n_failed:
+            raise RuntimeError(
+                f"inverse_transform() could not recover the effects of {n_failed} subjects that were not "
+                f"in training. Their rows cannot be restored."
+            )
+        return self._to_rows(effects, group)
 
     def to_state(self) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
         """Serialize longitudinal random effects into JSON metadata + float64 arrays."""
@@ -502,6 +781,19 @@ class LongitudinalLMEEffects:
             arrays["lme_u_slope"] = self.subject_slopes_
             arrays["lme_var_slope"] = self.var_slope_
             arrays["lme_cov_u_slope"] = self.cov_u_slope_
+        if self.psi_ is not None and self.intercept_ is not None and self.residual_share_ is not None:
+            site_names = sorted(self.site_effects_)
+            parent_names = [sorted(level) for level in self.parent_effects_]
+            meta["site_names"] = site_names
+            meta["parent_names"] = parent_names
+            meta["nuisance_removed"] = self.nuisance_removed_
+            arrays["lme_psi"] = self.psi_
+            arrays["lme_intercept"] = self.intercept_
+            arrays["lme_residual_share"] = self.residual_share_
+            arrays["lme_site_effects"] = np.stack([self.site_effects_[s] for s in site_names], axis=0)
+            for ell, names in enumerate(parent_names):
+                level = self.parent_effects_[ell]
+                arrays[f"lme_p{ell}_effects"] = np.stack([level[g] for g in names], axis=0)
         return (meta, arrays)
 
     @classmethod
@@ -531,5 +823,17 @@ class LongitudinalLMEEffects:
             obj.subject_slopes_ = np.asarray(arrays["lme_u_slope"], dtype=np.float64)
             obj.var_slope_ = np.asarray(arrays["lme_var_slope"], dtype=np.float64)
             obj.cov_u_slope_ = np.asarray(arrays["lme_cov_u_slope"], dtype=np.float64)
+        if "lme_psi" in arrays:  # absent in a model from an earlier version
+            obj.psi_ = np.asarray(arrays["lme_psi"], dtype=np.float64)
+            obj.intercept_ = np.asarray(arrays["lme_intercept"], dtype=np.float64)
+            obj.residual_share_ = np.asarray(arrays["lme_residual_share"], dtype=np.float64)
+            obj.nuisance_removed_ = bool(meta["nuisance_removed"])
+            obj.site_effects_ = dict(
+                zip(meta["site_names"], np.asarray(arrays["lme_site_effects"], dtype=np.float64), strict=True)
+            )
+            obj.parent_effects_ = tuple(
+                dict(zip(names, np.asarray(arrays[f"lme_p{ell}_effects"], dtype=np.float64), strict=True))
+                for ell, names in enumerate(meta["parent_names"])
+            )
         obj.is_fitted_ = True
         return obj
