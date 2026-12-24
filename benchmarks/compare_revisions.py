@@ -1,6 +1,7 @@
 """Compare the output of two revisions of `toho`, to show that a refactor changes nothing.
 
-`record` fits one model per mode and writes arrays, messages, metadata and saved models. `check`
+`record` fits one model per mode and writes arrays, messages, metadata and saved models. A message
+includes the name of the file to which a warning points. `check`
 repeats this with the current code, then compares. It also loads the recorded models. Put the
 output directory outside the repository, because result files are not committed.
 
@@ -26,7 +27,7 @@ import pandas as pd
 
 import toho
 from toho import TohoHarmonizer
-from toho.federated import fit_federated
+from toho.federated import extract_site_harmonizer, fit_federated
 
 TOLERANCE = 1e-12
 FEATURES = [f"f{j}" for j in range(5)]
@@ -62,12 +63,27 @@ def make_table(seed: int = 11, *, positive: bool = False) -> pd.DataFrame:
     df["age"], df["visit"], df["iqm"] = age, visit, iqm
     df["sex"] = np.where(sex == 1, "F", "M")
     df["software"] = np.where(rng.uniform(size=n) < 0.5, "v1", "v2")
+    # A diagnosis that depends on the site and changes the features
+    dx = rng.uniform(size=n) < 0.2 + 0.1 * site_idx
+    df.loc[dx, FEATURES] *= 1.1
+    df["dx"] = np.where(dx, "case", "control")
     return df
+
+
+def training_table(mode: str) -> pd.DataFrame:
+    """Return the training rows of `mode`. Two sites of the `small_sites` modes have few rows."""
+    table = make_table(positive=mode.startswith("domain"))
+    if mode.startswith("small_sites"):
+        rank = table.groupby("site_id").cumcount()
+        limit = table["site_id"].map({"S4": 9, "S5": 4}).fillna(len(table))
+        table = table[rank < limit].reset_index(drop=True)
+    return table
 
 
 BIO: dict[str, Any] = {"covar_cols": ["age", "sex"]}
 LONG: dict[str, Any] = {**BIO, "subject_col": "subject_id"}
 NUIS: dict[str, Any] = {"nuisance_cols": ["iqm", "software"]}
+DX: dict[str, Any] = {"fit_only_covar_cols": ["dx"]}
 CROSSED = ["site_id", "coil"]
 NESTED = ["vendor", "site_id"]
 ALL_BATCHES = ["vendor", "site_id", "coil"]
@@ -139,6 +155,18 @@ MODES: dict[str, dict[str, Any]] = {
     "everything": EVERYTHING,
     "domain": {**BIO, "domain_mode": "auto"},
     "domain_crossed": {**BIO, "domain_mode": "auto", "site_col": CROSSED},
+    "fit_only": {**BIO, **DX},
+    "fit_only_hierarchical": {**BIO, **DX, "site_col": NESTED, "heteroscedastic": True},
+    "fit_only_crossed": {**BIO, **DX, **NUIS, "site_col": CROSSED},
+    "fit_only_longitudinal": {**LONG, **DX, **NUIS},
+    "fit_only_site_free": {**BIO, **DX, **NUIS, "site_col": None},
+    "small_sites": BIO,
+    "small_sites_reference": {**BIO, "reference_site": "S5"},
+    "small_sites_everything": EVERYTHING,
+    "small_sites_auto_quantile": {**BIO, "quantile_auto_min_skew": 0.0},
+    "small_sites_hierarchical": {**BIO, "site_col": NESTED},
+    "small_sites_crossed": {**BIO, "site_col": CROSSED},
+    "small_sites_sequential": {**BIO, "site_col": CROSSED, "multibatch_strategy": "sequential"},
     "federated": BIO,
     "federated_quantile": {**BIO, "quantile_pre": True},
 }  # fmt: skip
@@ -153,7 +181,8 @@ def _capture(fn: Callable[[], Any], messages: list[str]) -> Any:
         except Exception as exc:  # the message is part of the comparison
             out = None
             messages.append(f"raised {type(exc).__name__}: {exc}")
-    messages.extend(f"{w.category.__name__}: {w.message}" for w in caught)
+    # The file shows whether the warning points to the caller or into the package
+    messages.extend(f"{w.category.__name__} at {Path(w.filename).name}: {w.message}" for w in caught)
     return out
 
 
@@ -161,7 +190,7 @@ def _apply(model: TohoHarmonizer, mode: str) -> tuple[dict[str, np.ndarray], lis
     """Run every public row operation of a fitted model on seen, unseen and incomplete tables."""
     arrays: dict[str, np.ndarray] = {}
     messages: list[str] = []
-    train = make_table(positive=mode.startswith("domain"))
+    train = training_table(mode)
     other = make_table(seed=12, positive=mode.startswith("domain"))
     other.loc[:40, ["site_id", "vendor", "coil", "software"]] = [NEW_SITE, "V0", "C0", "v9"]
     tables = {"train": train, "other": other, "no_subject": other.drop(columns="subject_id")}
@@ -186,11 +215,22 @@ def _apply(model: TohoHarmonizer, mode: str) -> tuple[dict[str, np.ndarray], lis
     )
     if named is not None:
         run("named", named)
+    # New rows of known sites. Each site has enough rows for the quantile stage.
+    again = other[other["site_id"].isin(["S1", "S2"])]
+    for col in (None, "site_id", "coil"):
+        replaced = _capture(
+            lambda c=col: model.adapt_unseen_site(again, batch_col=c, overwrite=True), messages
+        )
+        if replaced is not None:
+            run(f"replaced_{col}", replaced)
+    export = _capture(lambda: extract_site_harmonizer(model, "S1"), messages)
+    if export is not None:
+        run("export", export)
     return (arrays, messages)
 
 
 def _fit(mode: str, messages: list[str]) -> TohoHarmonizer:
-    table = make_table(positive=mode.startswith("domain"))
+    table = training_table(mode)
     params = MODES[mode]
     if mode.startswith("federated"):
         sites = {str(s): t for s, t in table.groupby("site_id")}
@@ -231,6 +271,20 @@ def _diff_paths(old: Any, new: Any, path: str = "") -> list[str]:
     return [] if type(old) is type(new) and old == new else [f"{path}: {old!r} != {new!r}"]
 
 
+def _has_subjects(mode: str) -> bool:
+    return MODES[mode].get("subject_col") is not None
+
+
+def _load_and_apply(path: Path, mode: str) -> tuple[dict[str, np.ndarray], list[str]]:
+    """Load a saved model and run it. The messages include those of the loading."""
+    messages: list[str] = []
+    model = _capture(lambda: TohoHarmonizer.load(path), messages)
+    if model is None:
+        return ({}, messages)
+    arrays, applied = _apply(model, mode)
+    return (arrays, messages + applied)
+
+
 def record(out: Path) -> None:
     """Write the reference files of every mode to `out`."""
     out.mkdir(parents=True, exist_ok=True)
@@ -241,6 +295,11 @@ def record(out: Path) -> None:
         options = {"include_subjects": True} if "include_subjects" in inspect.signature(model.save).parameters else {}
         model.save(out / f"{mode}.toho", **options)
         model.save(out / f"{mode}.joblib", **options)
+        if _has_subjects(mode):
+            model.save(out / f"{mode}.anonymous.toho")
+            anonymous, loaded = _load_and_apply(out / f"{mode}.anonymous.toho", mode)
+            np.savez(out / f"{mode}.anonymous.npz", **anonymous)  # type: ignore[arg-type]
+            (out / f"{mode}.anonymous.json").write_text(json.dumps(loaded))
         arrays, applied = _apply(model, mode)
         np.savez(out / f"{mode}.npz", **arrays)  # type: ignore[arg-type]
         meta, state = model._to_state()
@@ -272,10 +331,17 @@ def check(ref: Path) -> int:
         if messages + applied != info["messages"]:
             problems.append("messages differ after refit")
         for suffix in ("toho", "joblib"):
-            loaded, loaded_applied = _apply(TohoHarmonizer.load(ref / f"{mode}.{suffix}"), mode)
+            loaded, loaded_applied = _load_and_apply(ref / f"{mode}.{suffix}", mode)
             diffs[suffix] = _max_diff(old, loaded)
             if loaded_applied != info["applied"]:
                 problems.append(f"messages differ after loading .{suffix}")
+        if _has_subjects(mode):
+            with np.load(ref / f"{mode}.anonymous.npz") as data:
+                old_anonymous = dict(data)
+            loaded, loaded_applied = _load_and_apply(ref / f"{mode}.anonymous.toho", mode)
+            diffs["anonymous"] = _max_diff(old_anonymous, loaded)
+            if loaded_applied != json.loads((ref / f"{mode}.anonymous.json").read_text()):
+                problems.append("messages differ after loading the file without subjects")
         bad = bool(problems) or max(diffs.values()) > TOLERANCE
         n_bad += bad
         n_meta += bool(meta_diffs)
