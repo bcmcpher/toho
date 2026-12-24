@@ -1,6 +1,6 @@
 # Prediction-target leakage
 
-Status: proposed
+Status: implemented on branch `plan/prediction-target-leakage`
 
 ## Problem
 
@@ -38,8 +38,41 @@ pipelines have zero test leakage. A user who combines the two gets this error.
 - With site and diagnosis partly confounded, site effects are still estimated without bias.
 - `inverse_transform` stays exact.
 
-## Open decisions
+## Decisions
 
-1. Is the `y` match an error or a warning? Recommended: error.
-2. Without restoration, `A` also rescales the diagnosis effect. Accept this, or offer a
-   mean-only mode for prediction? Recommended: accept and document it.
+- 2026-12-24: a match between `y` and a protected covariate is an error.
+- 2026-12-24: `A` also rescales the diagnosis effect. This is accepted and documented. There is no
+  mean-only mode.
+
+## As built
+
+- The site statistics, quantile maps and nuisance slopes are fitted on residuals without the fit-only
+  effect. `transform` leaves this effect in the data. This applies to every mode: flat, nested, crossed,
+  sequential, longitudinal and site-free.
+- With nuisance columns, the effects are fitted a second time after the nuisance effect is known.
+  Without this step, the fit-only effect takes up a part of a correlated nuisance effect.
+- The `y` check also finds relabeled categories and linearly rescaled values. It does not find a target
+  that is only derived from a covariate.
+- `adapt_unseen_site` uses the fit-only columns if the calibration data have them, and warns if not. The
+  fitted effect is therefore stored in the model file. The schema version did not change.
+- The audit in `harmonize_table` and the CLI adjusts for the fit-only columns as covariates.
+- `fit_federated` does not have the parameter. Array covariates are rejected with it.
+
+Mean held-out AUC over 40 seeds in the test above, with standard errors:
+
+| `reference_site` | `covar_cols` | `fit_only_covar_cols` | Label not used |
+| :-- | :-- | :-- | :-- |
+| lowest-variance site | 0.612 ± 0.009 | 0.502 ± 0.008 | 0.501 ± 0.008 |
+| none (barycenter) | 0.461 ± 0.008 | 0.502 ± 0.008 | 0.501 ± 0.008 |
+| highest-variance site | 0.414 ± 0.009 | 0.502 ± 0.008 | 0.501 ± 0.008 |
+
+With 20% to 80% patients per site and a true patient effect of 1.0, the largest remaining site
+difference is 0.12 in flat mode. It is 0.62 if the diagnosis is ignored, and 0.10 if it is protected.
+The patient effect after harmonization is 1.00.
+
+## Limits
+
+- In longitudinal mode, the random effect of a training subject depends on that subject's label. All
+  rows of a subject must be in one fold.
+- Numeric fit-only columns enter linearly.
+- A target in `nuisance_cols` also leaks, and is not checked.
