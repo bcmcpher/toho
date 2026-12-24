@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 import pandas as pd
+from scipy import sparse
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.utils.validation import check_is_fitted
 
@@ -675,7 +676,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
 
     def _check_target(self, y: Any, cov_input: pd.DataFrame | np.ndarray | None, n_rows: int) -> None:
         """Raise if the prediction target `y` is also a protected covariate."""
-        targets = np.asarray(y)
+        targets: Any = y if sparse.issparse(y) else np.asarray(y)
         if targets.ndim == 0 or targets.shape[0] != n_rows:
             raise ValueError(f"y must have one value per row of X ({n_rows}); got shape {targets.shape}.")
         columns: dict[str, np.ndarray] = {}
@@ -685,8 +686,14 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         elif cov_input is not None:
             arr = np.asarray(cov_input).reshape(n_rows, -1)
             columns = {f"covars[:, {j}]": arr[:, j] for j in range(arr.shape[1])}
-        per_target = targets.reshape(n_rows, -1).T
-        found = [name for name, col in columns.items() if any(_same_information(t, col) for t in per_target)]
+        if sparse.issparse(targets):
+            matrix: Any = targets
+            by_column = matrix.reshape((n_rows, -1)).tocsc()  # one dense column at a time
+            per_target = (by_column[:, [j]].toarray().ravel() for j in range(by_column.shape[1]))
+        else:
+            per_target = iter(targets.reshape(n_rows, -1).T)
+        matches = {name for t in per_target for name, col in columns.items() if _same_information(t, col)}
+        found = [name for name in columns if name in matches]
         if found:
             raise ValueError(
                 f"The prediction target y is also a protected covariate: {found}. transform() restores "
