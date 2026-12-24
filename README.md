@@ -5,7 +5,7 @@
 
 **`toho`** (**T**ransport-**O**ptimal **H**armonization **O**perator) is a lightweight, leakage-free, multivariate multi-site / multi-batch harmonization library for tabular scientific data (neuroimaging IDPs/IQMs, clinical biomarkers, radiomics, omics, and longitudinal cohorts).
 
-It implements **Double-Shrinkage Bures-Wasserstein Optimal Transport (`BW-OT`)**, **Empirical-Bayes Shrink-Quantile + `BW-OT`**, **Heteroscedastic `BW-OT-LS`**, **Longitudinal `BW-OT`** (`ridge_blup` / exact Profile `reml` + optional random slopes), **Unseen-Site Calibration (`adapt_unseen_site`)**, **Exact 2-Round Federated `BW-OT`**, **Continuous Nuisance / IQM Conditioning (`nuisance_cols` / `nuisance_spline_cols`)**, and **Sequential Multi-Batch Harmonization (`site_col=[...]`)** with a native `scikit-learn` estimator API, functional table helper, diagnostics & optional plotting suite, and CLI—requiring only `numpy`, `scipy`, `scikit-learn`, and `pandas`.
+It implements **Double-Shrinkage Bures-Wasserstein Optimal Transport (`BW-OT`)**, **Empirical-Bayes Shrink-Quantile + `BW-OT`**, **Heteroscedastic `BW-OT-LS`**, **Longitudinal `BW-OT`** (`ridge_blup` / exact Profile `reml` + optional random slopes), **Unseen-Site Calibration (`adapt_unseen_site`)**, **2-Round Federated `BW-OT`** (experimental), **Continuous Nuisance / IQM Conditioning (`nuisance_cols` / `nuisance_spline_cols`)**, and **Sequential Multi-Batch Harmonization (`site_col=[...]`)** with a native `scikit-learn` estimator API, functional table helper, diagnostics & optional plotting suite, and CLI—requiring only `numpy`, `scipy`, `scikit-learn`, and `pandas`.
 
 ---
 
@@ -147,7 +147,7 @@ harm = TohoHarmonizer(
 train_h = harm.fit_transform(train_df)
 test_h = harm.transform(test_df)
 
-harm.save("cohort_model.toho")
+harm.save("cohort_model.toho")  # without the subject IDs and effects of a longitudinal model
 reloaded = TohoHarmonizer.load("cohort_model.toho")
 
 # Onboard a brand-new unseen hospital using a small local calibration batch (no training data needed)
@@ -155,12 +155,22 @@ adapted = reloaded.adapt_unseen_site(new_site_cal_df, inplace=False)
 new_site_h = adapted.transform(new_site_test_df)
 ```
 
-### 4. Privacy-Preserving 2-Round Federated Harmonization
+With `subject_col`, the model holds the ID and the effect of each training subject. `save()` leaves these
+out by default, and `load()` then gives a warning. The loaded model predicts the effect of a training
+subject from the rows in the call. The output is the same if the call has all training rows of the
+subject. To keep the subjects, use `save(path, include_subjects=True)` or `--include-subjects`. Do this if
+you want to invert output that the model gave for only some visits of a subject. Also do this to save a site
+export with subjects who were at another site too.
+
+### 4. 2-Round Federated Harmonization (Experimental)
+
+This is a proof of concept, not a vetted privacy tool. It has no secure aggregation and no
+differential privacy. Get a review by a privacy specialist before you use it with real patient data.
 
 ```python
 from toho import TohoHarmonizer, extract_site_harmonizer
 
-# Each hospital keeps raw subject rows strictly local; only aggregate moments cross the wire
+# Runs the protocol in one process. Each table is used only to compute the statistics of that hospital.
 fed_harm, report = TohoHarmonizer.fit_federated(
     {"Hospital_A": df_a, "Hospital_B": df_b, "Hospital_C": df_c},
     feature_cols=roi_cols,
@@ -168,11 +178,46 @@ fed_harm, report = TohoHarmonizer.fit_federated(
     covar_cols=["age", "sex"],
     spline_cols=["age"],
     quantile_pre="auto",
-    min_site_n=5,  # disclosure guardrail
+    min_site_n=5,  # smallest site
+    min_cell_n=5,  # smallest group that a covariate may single out
+    spline_bounds={"age": (20, 90)},  # optional; the default is the rounded range of each site
 )
-# Export a site-scoped model containing only Hospital_A's private map A_s
+# Export a model without the statistics, site names and subjects of the other hospitals
 harm_a = extract_site_harmonizer(fed_harm, "Hospital_A")
 ```
+
+**What a site sends:** the number of rows, the category names and the spline bounds; the sums of the
+features and their squares, the covariate means, and the cross-products of covariates and features;
+the mean, covariance, scatter and fourth-order norm of the standardized residuals. With an active
+quantile stage, it also sends a few quantiles per feature, the mean skewness, and the sums of the
+aligned residuals and their squares.
+
+**Limits:**
+
+- A site with a rare category gets an error, because `C^T X` would contain the features of those people.
+  The same applies to any covariate column that singles out fewer than `min_cell_n` rows, or in which one
+  person gives more than 80% of the variation.
+- A spline often has such a column, because few people are in its first or last segment. In simulations with
+  normally distributed ages, 71% of sites with 30 rows and 32% with 100 rows got this error. Use the
+  covariate in `covar_cols` only, or give narrower `spline_bounds` that leave several people outside at each
+  end. The spline continues linearly there. With one person outside, narrower bounds do not help.
+- A site sends fewer quantiles if it has fewer than about `min_cell_n * n_quantiles` rows. A site with fewer
+  than `4 * min_cell_n` rows sends none. The quantile stage needs at least two sites that send quantiles.
+
+**Remaining risks:**
+
+- The difference between two fits, with and without a person, gives the data of that person.
+- The cross-products give the size of each combination of two categories, however small.
+- The statistics of a site with few rows and many features constrain its rows strongly.
+- A quantile can be the exact value of one person.
+- The coordinator sees the statistics of each site separately.
+- Two to four people who are far from all others in a covariate are not detected.
+- An export keeps the names of all covariate categories, also of those that occur only at other hospitals.
+- An export keeps pooled values. With few sites, or few sites per vendor, these allow conclusions about the others.
+
+**Relation to a pooled fit:** the federated estimates are not robust to outliers. The result equals
+`TohoHarmonizer(robust=False).fit()` if `spline_bounds` are the range of the pooled data and no site had its
+number of quantiles limited. The pooled default is `robust="auto"`.
 
 ### 5. Continuous Nuisance / IQM Conditioning & Multi-Batch Harmonization
 
@@ -238,7 +283,7 @@ toho adapt --model cohort_model.toho --calibration new_site_cal.tsv --out-model 
 | **Heteroscedastic biological variance** (lifespan/sex) | Add `heteroscedastic=True` (`BW-OT-LS`) |
 | **Longitudinal / repeated measures** | Add `subject_col="subject_id"` (+ `lme_solver="reml"`, `random_slope_col="time"`). For a subject that was not in training, pass all visits in one `transform()` call, and the same visits to `inverse_transform()`. The output of such a subject depends on these visits, but not on other subjects. If most new subjects have one visit, or if subjects differ little from each other, harmonize without `subject_col`. |
 | **Onboard a brand-new unseen site** ($n_{\text{cal}} \ge 3$) | Call `harm.adapt_unseen_site(cal_df)` or `toho adapt` |
-| **Federated multi-hospital deployment** (no raw row sharing) | Call `TohoHarmonizer.fit_federated(...)` + `extract_site_harmonizer(...)` |
+| **Federated prototype across hospitals** (experimental) | Call `TohoHarmonizer.fit_federated(...)` + `extract_site_harmonizer(...)` |
 | **Continuous acquisition drift / unseen scanners (IQMs)** | Set `nuisance_cols=[...]` / `nuisance_spline_cols=[...]` (with `site_col=None` or hybrid `site_col="site_id"`) |
 | **Multiple nested or crossed batch factors** | Pass `site_col=["vendor", "coil", "site_id"]` (`batch_order="auto"`, `batch_min_eta2=0.005`) |
 | **Pin to a canonical scanner/site** | Set `reference_site="Site_Ref"` (or `{batch_col: ref}` in multi-batch mode) |
@@ -348,7 +393,7 @@ The CLI also supports `--plot-out report.png` on both `toho fit-transform` and `
 
 ## Roadmap
 
-Phase 1 (core `BW-OT`, `Shrink-Quantile`, diagnostics, CLI), Phase 2 (`BW-OT-LS` heteroscedasticity, exact Profile REML + random slopes, `adapt_unseen_site`, and exact 2-round federated `BW-OT`), and Phase 3 (continuous nuisance/IQM conditioning with SVD-GCV & biological orthogonalization, plus variance-gated sequential multi-batch harmonization) are all complete. See [docs/ROADMAP.md](docs/ROADMAP.md) for the full architecture and planned `ghibli` integration notes.
+Phase 1 (core `BW-OT`, `Shrink-Quantile`, diagnostics, CLI), Phase 2 (`BW-OT-LS` heteroscedasticity, exact Profile REML + random slopes, `adapt_unseen_site`, and an experimental 2-round federated `BW-OT`), and Phase 3 (continuous nuisance/IQM conditioning with SVD-GCV & biological orthogonalization, plus variance-gated sequential multi-batch harmonization) are all complete. See [docs/ROADMAP.md](docs/ROADMAP.md) for the full architecture and planned `ghibli` integration notes.
 
 ---
 

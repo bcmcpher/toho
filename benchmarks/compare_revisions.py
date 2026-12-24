@@ -13,6 +13,7 @@ output directory outside the repository, because result files are not committed.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import sys
 import warnings
@@ -236,8 +237,10 @@ def record(out: Path) -> None:
     for mode in MODES:
         messages: list[str] = []
         model = _fit(mode, messages)
-        model.save(out / f"{mode}.toho")
-        model.save(out / f"{mode}.joblib")
+        # Revisions without this option always write the subjects
+        options = {"include_subjects": True} if "include_subjects" in inspect.signature(model.save).parameters else {}
+        model.save(out / f"{mode}.toho", **options)
+        model.save(out / f"{mode}.joblib", **options)
         arrays, applied = _apply(model, mode)
         np.savez(out / f"{mode}.npz", **arrays)  # type: ignore[arg-type]
         meta, state = model._to_state()

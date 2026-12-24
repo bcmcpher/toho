@@ -64,7 +64,7 @@ Input X (N × P), site s, optional covariates C, optional subject u
 
 ### Phase 2 — High-Impact Algorithmic Extensions (`v0.2.0`) — *Completed*
 
-**Goal:** Close every empirical gap exposed in official-tool benchmarks (`ComBatLS` heteroscedasticity, nested `longCombat` REML, unseen-site adaptation, and exact federated deployment) inside the same unified `TohoHarmonizer` framework.
+**Goal:** Close every empirical gap exposed in official-tool benchmarks (`ComBatLS` heteroscedasticity, nested `longCombat` REML, unseen-site adaptation, and a federated prototype) inside the same unified `TohoHarmonizer` framework.
 
 #### P2.1 — Heteroscedastic Scale-Preserving `BW-OT-LS` (Inspired by `ComBatLS`) — *Completed*
 - **Gap addressed:** Base `BW-OT` residualizes covariates (`age`, `sex`) in the *mean* only; real biological features exhibit covariate-dependent *variance* (heteroscedasticity across lifespan and sex), where official `ComBatLS` slightly edged `Shrink-Quantile + BW-OT` on `IXI` `Sex log-var MAE` (`0.0955` vs. `0.1071`).
@@ -93,13 +93,13 @@ Input X (N × P), site s, optional covariates C, optional subject u
     4. Optionally register shrunk quantile knots for $s^*$ once $n_{\text{cal}} \ge 25$.
 - **Acceptance benchmark:** Sweep $n_{\text{cal}} \in \{3, 5, 8, 12, 20, 30\}$ on held-out `ABIDE-I` unseen sites (`LEUVEN`, `UCLA`, `USM`) & `ON-Harmony`; verify monotonic `Site η²` and `RF Site AUC` reduction without degrading biological `Age R²` or `Sex AUC`.
 
-#### P2.4 — Exact Privacy-Preserving Federated `BW-OT` (`fit_federated`) — *Completed*
+#### P2.4 — Federated `BW-OT` (`fit_federated`) — *Experimental proof of concept*
 - **Gap addressed:** Multi-center consortia (including `Nipoppy` + `FedBioMed`) cannot pool raw subject rows across hospital firewalls, yet need exact multi-site covariance harmonization.
-- **Mathematical formulation (2 communication rounds, zero subject rows shared):**
+- **Mathematical formulation (2 communication rounds of per-site statistics):**
   - *Round 1 (Covariate sufficient statistics):* Each site $s$ computes and sends only aggregate cross-products $(n_s, \mathbf{C}_s^\top\mathbf{C}_s, \mathbf{C}_s^\top\mathbf{X}_s, \sum \mathbf{C}_s, \sum \mathbf{X}_s)$. Aggregator solves exact pooled Ridge $(\hat{\boldsymbol{\beta}}, \hat{\boldsymbol{\gamma}}_s)$ and broadcasts $\hat{\boldsymbol{\beta}}$ (plus pooled residual mean/SD for standardization).
-  - *Round 2 (Covariance & optional quantile moments):* Each site computes local residualized Ledoit-Wolf moments $(n_s, \hat{\boldsymbol{\mu}}_s, \hat{\Sigma}_s^{\text{LW}})$ (and optional 101 aggregate quantile scalars $\mathbf{q}_s$ if `quantile_pre=True`). Aggregator computes exact pooled $\hat{\Sigma}_{\text{glob}}^{\text{LW}}$, double-shrunk $\tilde{\Sigma}_s$, fixed-point barycenter $(\bar{\boldsymbol{\mu}}, \mathbf{B})$, and sends each site its private $P \times P$ map $\mathbf{A}_s$ (plus $\bar{\mathbf{q}}$).
-  - *Privacy & auditability:* JSON/NPZ-serializable `SiteStats` dataclass with configurable minimum-$n_s$ disclosure guardrail.
-- **Acceptance benchmark:** Assert **bit-identical equivalence (`max_abs_diff < 1e-6`)** between pooled `BW-OT` and federated `BW-OT` across `ABIDE-I` (17 sites), `IXI` (3 sites), and `ON-Harmony` (8 sites).
+  - *Round 2 (Covariance & optional quantile moments):* Each site computes local residualized Ledoit-Wolf moments $(n_s, \hat{\boldsymbol{\mu}}_s, \hat{\Sigma}_s^{\text{LW}})$ (and up to 101 quantiles per feature $\mathbf{q}_s$, limited by the site size, if `quantile_pre` applies). Aggregator computes exact pooled $\hat{\Sigma}_{\text{glob}}^{\text{LW}}$, double-shrunk $\tilde{\Sigma}_s$, fixed-point barycenter $(\bar{\boldsymbol{\mu}}, \mathbf{B})$, and sends each site its private $P \times P$ map $\mathbf{A}_s$ (plus $\bar{\mathbf{q}}$).
+  - *Disclosure limits:* minimum site size (`min_site_n`) and minimum group size (`min_cell_n`). There is no secure aggregation or differential privacy. The docstring of `toho.federated` lists what is sent and the remaining risks.
+- **Acceptance benchmark:** Assert **equivalence (`max_abs_diff < 1e-6`)** between pooled `BW-OT` with `robust=False` and federated `BW-OT` with equal spline bounds and quantiles across `ABIDE-I` (17 sites), `IXI` (3 sites), and `ON-Harmony` (8 sites).
 
 ---
 

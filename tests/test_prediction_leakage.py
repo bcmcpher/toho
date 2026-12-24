@@ -108,7 +108,8 @@ def test_label_is_not_needed_or_used_and_the_inverse_is_exact(mode: str, tmp_pat
     back = harm.inverse_transform(out.drop(columns="dx"))
     np.testing.assert_allclose(back[FCOLS], test[FCOLS], atol=1e-8)
 
-    harm.save(tmp_path / "m.toho")
+    # `test` has only some visits of the training subjects, so their stored effects are necessary
+    harm.save(tmp_path / "m.toho", include_subjects=True)
     loaded = TohoHarmonizer.load(tmp_path / "m.toho")
     assert loaded.fit_only_covar_cols == ["dx"]
     pd.testing.assert_frame_equal(loaded.transform(unlabeled)[FCOLS], out[FCOLS], check_exact=True)

@@ -28,6 +28,11 @@ from toho.longitudinal import LMESolverMode
 from toho.nuisance import NuisanceAlphaMode
 from toho.transport import CovShrinkageMode, MeanShrinkageMode
 
+_INCLUDE_SUBJECTS_HELP = (
+    "Write the subject IDs and effects of a longitudinal model to the file. "
+    "Without them, the effect of each subject is predicted from its rows in the input."
+)
+
 
 def _read_table(path: Path) -> pd.DataFrame:
     suf = path.suffix.lower()
@@ -290,6 +295,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Response to a covariate completely confounded with site: error (default) or warn.",
     )
     p_ft.add_argument("--save-model", type=Path, default=None, help="Optional path to save fitted .toho model.")
+    p_ft.add_argument("--include-subjects", action="store_true", help=_INCLUDE_SUBJECTS_HELP)
     p_ft.add_argument(
         "--audit",
         action="store_true",
@@ -322,6 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ad.add_argument("--model", type=Path, required=True, help="Path to frozen .toho / .npz / .joblib model.")
     p_ad.add_argument("--calibration", type=Path, required=True, help="Calibration table for unseen site(s).")
     p_ad.add_argument("--out-model", type=Path, required=True, help="Output path for the adapted model.")
+    p_ad.add_argument("--include-subjects", action="store_true", help=_INCLUDE_SUBJECTS_HELP)
     p_ad.add_argument(
         "--site-name",
         type=str,
@@ -469,7 +476,7 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> i
         _write_table(harm_df, args.out)
 
         if args.save_model is not None:
-            harm.save(args.save_model)
+            harm.save(args.save_model, include_subjects=args.include_subjects)
 
         all_nuis = list(dict.fromkeys(list(nuisance_cols or []) + list(nuisance_splines or []))) or None
         report_covars = [*(covars or []), *(fit_only_covars or [])] or None
@@ -534,7 +541,7 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> i
             overwrite=bool(args.overwrite),
             inplace=False,
         )
-        adapted.save(args.out_model)
+        adapted.save(args.out_model, include_subjects=args.include_subjects)
         return 0
 
     if args.command == "audit":

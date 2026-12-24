@@ -8,6 +8,7 @@ a subject that was not in training is predicted from that subject's own rows and
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -176,6 +177,8 @@ class LongitudinalLMEEffects:
     residual_share_: np.ndarray | None = None
     parent_effects_: Sequence[Mapping[str, np.ndarray]] = ()
     nuisance_removed_: bool = False
+    subject_sites_: Mapping[str, Sequence[str]] | None = None
+    subjects_removed_: bool = False
 
     def __init__(
         self,
@@ -211,6 +214,10 @@ class LongitudinalLMEEffects:
         self.parent_effects_ = ()
         # True if the caller removed a nuisance effect from the rows before fit()
         self.nuisance_removed_ = False
+        # Training sites of each subject; None for a model from an earlier version
+        self.subject_sites_ = None
+        # True if `without_subjects()` removed the stored effects
+        self.subjects_removed_ = False
         self._fit_only_part: np.ndarray | None = None
         self._n_fit_only: int = 0
         self.is_fitted_: bool = False
@@ -470,6 +477,12 @@ class LongitudinalLMEEffects:
         self.beta_ = beta_hat
         self.site_effects_ = {s: gamma_hat[i].copy() for i, s in enumerate(uniq_sites)}
         self.subject_to_idx_ = subj_to_idx
+        pairs = np.unique(np.column_stack([subj_idx, site_idx]), axis=0)
+        sites_of: dict[str, list[str]] = {u: [] for u in uniq_subjs}
+        for i_subj, i_site in pairs.tolist():
+            sites_of[uniq_subjs[i_subj]].append(uniq_sites[i_site])
+        self.subject_sites_ = sites_of
+        self.subjects_removed_ = False
         self.subject_intercepts_ = u_int_hat
         self.subject_slopes_ = u_slp_hat
         self.has_random_slope_ = has_slope
@@ -504,6 +517,62 @@ class LongitudinalLMEEffects:
             self.subject_slopes_ = self.subject_slopes_ + self._fit_only_part[:, 1, :]
         self.beta_ = self.beta_[: self.beta_.shape[0] - self._n_fit_only]
         self._fit_only_part = None
+
+    def _with_subjects(self, names: Sequence[str]) -> LongitudinalLMEEffects:
+        """Return a copy that holds the stored effects of only these subjects."""
+        assert self.subject_intercepts_ is not None
+        out = copy.copy(self)
+        index = np.array([self.subject_to_idx_[u] for u in names], dtype=np.intp)
+        out.subject_to_idx_ = {u: i for i, u in enumerate(names)}
+        out.subject_intercepts_ = self.subject_intercepts_[index]
+        if self.subject_slopes_ is not None:
+            out.subject_slopes_ = self.subject_slopes_[index]
+        if self.subject_sites_ is not None:
+            out.subject_sites_ = {u: self.subject_sites_[u] for u in names}
+        out._fit_only_part = None
+        return out
+
+    def without_subjects(self) -> LongitudinalLMEEffects:
+        """Return a copy without subject IDs and effects.
+
+        The effect of a training subject is then predicted from its rows, as for a new subject. This gives
+        the stored effect if the rows are all training rows of the subject.
+        """
+        if not self.predicts_new_subjects:
+            raise ValueError(
+                "An earlier version of toho fitted this model, so it cannot predict subject effects that "
+                "are not stored. Refit the model, or keep the subjects with save(include_subjects=True)."
+            )
+        out = self._with_subjects([])
+        out.subjects_removed_ = True
+        return out
+
+    def add_subject_site(self, names: Sequence[str], site: str) -> None:
+        """Record that these subjects have calibration rows at a new site. New subjects are ignored."""
+        if self.subject_sites_ is not None:
+            known = {str(u) for u in names} & self.subject_to_idx_.keys()
+            self.subject_sites_ = {
+                u: sorted({*sites, site}) if u in known else sites for u, sites in self.subject_sites_.items()
+            }
+
+    def for_site(self, site: str, parents: Sequence[str]) -> LongitudinalLMEEffects:
+        """Return a copy with the effects of one site, of its parent batches and of its subjects.
+
+        `parents` are ordered from the coarsest level to the finest one.
+        """
+        if self.subject_sites_ is None or not self.predicts_new_subjects:
+            raise ValueError(
+                "An earlier version of toho fitted this model, so it does not record the sites of each "
+                "subject. Refit the model."
+            )
+        out = self._with_subjects([u for u in self.subject_to_idx_ if site in self.subject_sites_[u]])
+        out.subject_sites_ = {u: [site] for u in out.subject_to_idx_}
+        out.site_effects_ = {s: v for s, v in self.site_effects_.items() if s == site}
+        out.parent_effects_ = tuple(
+            {g: v for g, v in level.items() if g == parent}
+            for level, parent in zip(self.parent_effects_, parents, strict=True)
+        )
+        return out
 
     def predict_subject_effects(
         self,
@@ -779,7 +848,10 @@ class LongitudinalLMEEffects:
             "slope_mean": self.slope_mean_,
             "slope_scale": self.slope_scale_,
             "subjects": ordered_subjs,
+            "subjects_removed": self.subjects_removed_,
         }
+        if self.subject_sites_ is not None:
+            meta["subject_sites"] = [list(self.subject_sites_[u]) for u in ordered_subjs]
         arrays: dict[str, np.ndarray] = {
             "lme_beta": self.beta_,
             "lme_u_hat": self.subject_intercepts_,
@@ -808,7 +880,9 @@ class LongitudinalLMEEffects:
             arrays["lme_site_effects"] = np.stack([self.site_effects_[s] for s in site_names], axis=0)
             for ell, names in enumerate(parent_names):
                 level = self.parent_effects_[ell]
-                arrays[f"lme_p{ell}_effects"] = np.stack([level[g] for g in names], axis=0)
+                arrays[f"lme_p{ell}_effects"] = np.array(
+                    [level[g] for g in names], dtype=np.float64
+                ).reshape(len(names), len(self.intercept_))
         return (meta, arrays)
 
     @classmethod
@@ -826,6 +900,9 @@ class LongitudinalLMEEffects:
         )
         subjs = list(meta["subjects"])
         obj.subject_to_idx_ = {s: i for i, s in enumerate(subjs)}
+        if "subject_sites" in meta:
+            obj.subject_sites_ = dict(zip(subjs, meta["subject_sites"], strict=True))
+        obj.subjects_removed_ = bool(meta.get("subjects_removed", False))
         obj.beta_ = np.asarray(arrays["lme_beta"], dtype=np.float64)
         obj.subject_intercepts_ = np.asarray(arrays["lme_u_hat"], dtype=np.float64)
         obj.lambda_u_ = np.asarray(arrays["lme_lambda_u"], dtype=np.float64)

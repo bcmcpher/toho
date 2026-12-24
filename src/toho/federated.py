@@ -1,29 +1,52 @@
-"""Exact privacy-preserving 2-round federated Bures-Wasserstein Optimal Transport (`BW-OT`).
+"""Federated Bures-Wasserstein optimal transport (`BW-OT`) from per-site summary statistics.
 
-Allows multi-center consortia to fit an exact `TohoHarmonizer` across distributed hospitals
-without ever sharing subject-level rows. Sites exchange only aggregate cross-products,
-moment summaries, and (optionally) 1D quantile scalars via pickle-free `.npz` + UTF-8 JSON
-packages protected by configurable minimum-sample-size (`min_site_n`) disclosure guardrails.
+**Experimental.** This module is a proof of concept and not a vetted privacy tool. It has no secure
+aggregation and no differential privacy. A deployment with real patient data needs a separate review
+by a privacy specialist.
 
-Protocol Overview
------------------
-- **Optional Schema Handshake (only when DataFrames contain categorical or B-spline covariates):**
-  Sites share category vocabularies and `[min, max]` spline bounds so every site evaluates
-  identical covariate encodings.
-- **Round 1 (Covariate sufficient statistics):**
-  Each site computes `(n_s, sum_x, sum_x2, sum_c, C_s^T C_s, C_s^T X_s)` locally. The
-  aggregator solves the exact pooled Ridge-OLS system `[Site_OH | C] theta = X` for global
-  biological slopes `beta` (plus exact pooled residual mean/SD when `quantile_pre=False`).
-- **Optional Quantile Exchange (only when `quantile_pre` activates):**
-  Each site sends only `n_quantiles` aggregate quantile scalars per feature (`(101, P)`) plus
-  its per-site residual skewness summary; the aggregator builds the exact `QuantileBarycenterMap`
-  and broadcasts target knots so each site aligns residuals locally.
-- **Round 2 (Local + exact global Ledoit-Wolf covariances & BW-OT maps):**
-  Each site sends `(n_s, mu_z, cov_lw_z, S_s, sum_norm4_z)` on standardized residuals, where the
-  scatter `S_s` and the fourth-order scalar `sum_i ||z_i - mu_z||_2^4` are taken about the site
-  mean. The aggregator recovers the pooled within-site `LedoitWolf` covariance to machine precision (`~1e-15`), computes double-shrunk
-  site covariances, the Bures-Wasserstein barycenter (or `reference_site`), and each site's
-  exact SPD Monge-Brenier map `(A_s, A_s^{-1})`.
+What each site sends
+--------------------
+The coordinator receives these statistics of each site separately. No table row is sent as such.
+
+- **Schema (DataFrames only):** the number of rows, the column names, the names of the categories, and
+  the bounds of each spline covariate. The bounds are rounded outward, or supplied by the user.
+- **Round 1:** the sums of the features and of their squares, the covariate means, and the centered
+  cross-products `C^T C` and `C^T X`. The coordinator solves the pooled ridge system for the slopes.
+- **Quantile exchange (only when `quantile_pre` applies):** a few quantiles of each feature, and the mean
+  absolute skewness. Then the sums of the aligned residuals and of their squares.
+- **Round 2:** the mean, the covariance and the scatter of the standardized residuals, and the sum of
+  their fourth-order norms. The coordinator computes the barycenter and the map of each site.
+
+Limits on small groups
+----------------------
+- `min_site_n`: a site with fewer rows sends nothing.
+- `min_cell_n`: a site refuses to send cross-products if a category, or any other column of the covariate
+  design, singles out fewer rows. A site also refuses if one row gives more than 80% of the sum of
+  squares of a column about its mean, such as a person far from all others. `min_cell_n` also limits the number of
+  quantiles, so that at least this number of rows lies between two of them and outside the first and the
+  last.
+
+Remaining risks
+---------------
+- Repeated fits: the difference between two fits with and without a person gives the data of that person.
+- Combinations: `C^T C` gives the number of people in each pair of categories, however small.
+  Several statistics together can narrow down the values of a person in a small group.
+  The columns are checked one by one, so a combination of columns can still single out a person.
+- An influential person below the 80% limit: the cross-products still give a rough estimate of the
+  features of that person. Two to four people who are far from all others are not detected.
+- A site with few rows relative to the number of features: its mean, scatter and cross-products
+  constrain the rows strongly.
+- A quantile can be the exact value of one person, such as the median of an odd number of rows.
+- The limits use the columns as given. A category that the caller has coded as separate numeric columns
+  is checked column by column, and its omitted level is not checked.
+- The coordinator and the fitted model hold the statistics of every site. `extract_site_harmonizer()`
+  gives a model for one site, but pooled values remain in it, and the names of all covariate categories.
+
+Relation to the pooled fit
+--------------------------
+The estimates are not robust to outliers. The result equals `TohoHarmonizer(robust=False).fit()` to
+rounding error if the spline bounds are those of the pooled data and no site had its number of
+quantiles limited. The pooled default is `robust="auto"`, which differs on data with outliers.
 """
 
 from __future__ import annotations
@@ -39,6 +62,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
+from scipy.special import ndtri
 from sklearn.covariance import LedoitWolf
 from sklearn.preprocessing import SplineTransformer
 
@@ -49,7 +73,14 @@ from toho.covariates import (
     _is_categorical_series,
     check_site_confounding,
 )
-from toho.quantile import QuantileBarycenterMap, _enforce_strictly_increasing
+from toho.quantile import (
+    QuantileBarycenterMap,
+    _enforce_strictly_increasing,
+    max_skew_excess,
+    mean_abs_skewness,
+    resolve_quantile_rule,
+    skipped_sites_message,
+)
 from toho.transport import (
     _MIN_WITHIN_DF,
     MEAN_SHRINKAGE_OFF_MESSAGE,
@@ -69,6 +100,10 @@ if TYPE_CHECKING:
     from toho.estimator import TohoHarmonizer
 
 _EPS = 1e-8
+
+# Largest part of the sum of squares of a covariate column that one row may give. At 80%, the features of
+# this person can be estimated with a standard error of 0.5 SD. The site mean alone has an error of 1 SD.
+_MAX_DOMINANCE = 0.8
 
 
 def _serialize_stats_npz(meta: dict[str, Any], arrays: dict[str, np.ndarray]) -> bytes:
@@ -92,12 +127,109 @@ def _deserialize_stats_npz(raw: bytes | str | Path) -> tuple[dict[str, Any], dic
 
 
 def _check_min_site_n(site_id: str, n_samples: int, min_site_n: int) -> None:
-    """Enforce minimum sample-size privacy disclosure guardrail for a participating site."""
+    """Raise an error if a site has fewer rows than `min_site_n`."""
     if n_samples < int(min_site_n):
         raise ValueError(
             f"Privacy disclosure guardrail triggered for site {site_id!r}: "
             f"n_samples={n_samples} < min_site_n={int(min_site_n)}."
         )
+
+
+def _small_cell_error(site_id: str, what: str, n_rows: int, min_cell_n: int) -> ValueError:
+    """Build the error for a covariate that singles out a few rows. It is for the site itself only."""
+    return ValueError(
+        f"Privacy disclosure guardrail triggered for site {site_id!r}: {what} singles out {n_rows} "
+        f"row(s) < min_cell_n={min_cell_n}, so the cross-products would expose them. Merge rare "
+        f"categories, or remove these rows or this covariate. For a spline covariate, use only covar_cols "
+        f"instead, or give narrower spline_bounds that leave several rows outside at each end."
+    )
+
+
+def _check_category_counts(site_id: str, col: str, values: pd.Series, min_cell_n: int) -> None:
+    """Raise an error if a category of `col` has fewer rows than `min_cell_n`."""
+    counts = values.value_counts()
+    counts = counts[counts > 0]
+    # A single category has the same cross-products as the site itself
+    if len(counts) > 1 and int(counts.min()) < min_cell_n:
+        what = f"category {counts.idxmin()!r} of covariate {col!r}"
+        raise _small_cell_error(site_id, what, int(counts.min()), min_cell_n)
+
+
+def _check_design_cells(
+    site_id: str, c_arr: np.ndarray, sources: Sequence[str] | None, min_cell_n: int
+) -> None:
+    """Raise an error if a column of the covariate design singles out fewer rows than `min_cell_n`.
+
+    A column does that if all other rows share one value. The centered cross-product with the features
+    then contains only those rows. An example is the end segment of a spline that holds one old person.
+    A column in which all values differ has no common value and passes this test. A second test refuses a
+    column if one row gives nearly all of its sum of squares, such as a person far from all others.
+    The columns of one source also give `1 - sum`, which is the omitted category or spline column.
+    """
+    names = list(sources) if sources is not None else [f"column {j}" for j in range(c_arr.shape[1])]
+    if len(names) != c_arr.shape[1]:
+        raise ValueError(f"sources has {len(names)} entries for {c_arr.shape[1]} covariate columns.")
+    for name in dict.fromkeys(names):
+        block = c_arr[:, [k == name for k in names]]
+        for col in [*block.T, 1.0 - np.sum(block, axis=1)]:
+            scale = float(np.max(np.abs(col - col[0])))
+            if scale <= 1e-12 * max(1.0, float(np.max(np.abs(col)))):
+                continue
+            # Rounding error of the spline basis must not make equal values differ
+            counts = np.unique(np.round((col - col[0]) / scale, 9), return_counts=True)[1]
+            n_common = int(np.max(counts))
+            n_other = len(col) - n_common
+            if n_common > 1 and n_other < min_cell_n:
+                raise _small_cell_error(site_id, f"covariate {name!r}", n_other, min_cell_n)
+            squares = ((col - np.mean(col)) / scale) ** 2
+            if min_cell_n > 1 and np.max(squares) > _MAX_DOMINANCE * np.sum(squares):
+                raise _small_cell_error(site_id, f"covariate {name!r}", 1, min_cell_n)
+
+
+def _round_outward(low: float, high: float) -> tuple[float, float]:
+    """Round bounds outward to a multiple of 1, 2 or 5 times a power of 10, at least 10% of the range."""
+    span = high - low
+    raw = (span if span > 0.0 else max(abs(low), 1.0)) / 10.0
+    power = 10.0 ** np.floor(np.log10(raw))
+    step = next(m * power for m in (1.0, 2.0, 5.0, 10.0) if m * power >= raw * (1.0 - 1e-9))
+    lo, hi = float(np.floor(low / step) * step), float(np.ceil(high / step) * step)
+    # Rounding error of the multiple must not put a bound inside the data
+    lo, hi = min(lo, low), max(hi, high)
+    return (lo, hi if hi > lo else lo + float(step))
+
+
+def _quantile_probs(n_rows: int, n_quantiles: int, min_cell_n: int) -> np.ndarray:
+    """Return the probabilities of the quantiles that a site may send, or none for a small site.
+
+    At least `min_cell_n` rows lie between two quantiles, below the first and above the last one.
+    `np.quantile` puts probability `p` at the rank `p * (n_rows - 1)`, counted from 0.
+    """
+    full = np.linspace(0.01, 0.99, max(5, int(n_quantiles)), dtype=np.float64)
+    if min_cell_n <= 0:
+        return full
+    if n_rows < 4 * min_cell_n:
+        return np.empty(0, dtype=np.float64)
+    # The first quantile lies halfway between two rows, with `min_cell_n` rows below it
+    tail = max(0.01, (min_cell_n - 0.5) / (n_rows - 1.0))
+    n_probs = 1 + int(np.floor((1.0 - 2.0 * tail) * (n_rows - 1.0) / min_cell_n + 1e-9))
+    if tail == 0.01 and n_probs >= len(full):
+        return full
+    return np.linspace(tail, 1.0 - tail, min(n_probs, len(full)), dtype=np.float64)
+
+
+def _expand_knots(knots: np.ndarray, probs: np.ndarray, n_quantiles: int) -> np.ndarray:
+    """Interpolate the quantiles of a site to the full grid, linearly in the normal score.
+
+    The end segments extend into the tails. This is exact for a normal distribution.
+    """
+    full = np.linspace(0.01, 0.99, max(5, int(n_quantiles)), dtype=np.float64)
+    if np.array_equal(probs, full):
+        return np.array(knots, dtype=np.float64)
+    x, x_site = ndtri(full), ndtri(probs)
+    seg = np.clip(np.searchsorted(x_site, x) - 1, 0, len(x_site) - 2)
+    frac = ((x - x_site[seg]) / (x_site[seg + 1] - x_site[seg]))[:, None]
+    expanded = np.asarray(knots[seg] + frac * (knots[seg + 1] - knots[seg]), dtype=np.float64)
+    return _enforce_strictly_increasing(expanded)
 
 
 def _pooled_ledoit_wolf_cov(n_rows: int, scatter: np.ndarray, sum_norm4: float) -> np.ndarray:
@@ -124,7 +256,7 @@ def _pooled_ledoit_wolf_cov(n_rows: int, scatter: np.ndarray, sum_norm4: float) 
 
 @dataclass(frozen=True)
 class SiteSchemaStats:
-    """Lightweight pre-round covariate schema summary shared by one site (zero subject rows)."""
+    """Covariate schema of one site: column types, category names and spline bounds."""
 
     site_id: str
     n_samples: int
@@ -252,12 +384,16 @@ class Round1Aggregate:
 
 @dataclass(frozen=True)
 class SiteQuantileStats:
-    """Aggregate 1D marginal quantile knots and skewness summary for one site (zero subject rows)."""
+    """Quantiles of each feature and the mean absolute skewness of one site.
+
+    `probs` holds the probabilities of the rows of `knots`. Both are empty if the site is too small.
+    """
 
     site_id: str
     n_samples: int
     knots: np.ndarray
     mean_abs_skew: float
+    probs: np.ndarray
 
     def to_bytes(self) -> bytes:
         """Serialize site quantile knots to pickle-free compressed `.npz` bytes."""
@@ -267,7 +403,7 @@ class SiteQuantileStats:
             "n_samples": self.n_samples,
             "mean_abs_skew": self.mean_abs_skew,
         }
-        return _serialize_stats_npz(meta, {"knots": self.knots})
+        return _serialize_stats_npz(meta, {"knots": self.knots, "probs": self.probs})
 
     def save(self, path: str | Path) -> Path:
         """Write site quantile stats to a pickle-free `.npz` file."""
@@ -285,6 +421,7 @@ class SiteQuantileStats:
             n_samples=int(meta["n_samples"]),
             knots=np.asarray(arrays["knots"], dtype=np.float64),
             mean_abs_skew=float(meta["mean_abs_skew"]),
+            probs=np.asarray(arrays["probs"], dtype=np.float64),
         )
 
 
@@ -355,6 +492,9 @@ class FederatedFitReport:
     min_site_n_guardrail: int
     total_payload_bytes: int
     per_site_payload_bytes: dict[str, int] = field(default_factory=dict)
+    min_cell_n_guardrail: int = 0
+    # The federated estimates are never robust to outliers, unlike the pooled default
+    robust: bool = False
 
     def summary(self) -> str:
         """Format a concise human-readable summary of federated communication cost."""
@@ -362,8 +502,23 @@ class FederatedFitReport:
         return (
             f"toho Federated Fit Report (sites={self.n_sites}, N={self.n_samples_total}, "
             f"P={self.n_features}, rounds={self.n_rounds}, quantile_active={self.quantile_active}, "
-            f"payload={kb:.1f} KB total)"
+            f"robust={self.robust}, min_site_n={self.min_site_n_guardrail}, "
+            f"min_cell_n={self.min_cell_n_guardrail}, payload={kb:.1f} KB total)"
         )
+
+
+def _check_spline_bounds(
+    spline_bounds: Mapping[str, tuple[float, float]] | None, spline_cols: Sequence[str]
+) -> dict[str, tuple[float, float]]:
+    """Validate the spline bounds that the caller supplied."""
+    out: dict[str, tuple[float, float]] = {}
+    for col, (low, high) in (spline_bounds or {}).items():
+        if col not in spline_cols:
+            raise ValueError(f"spline_bounds has an entry for {col!r}, which is not in spline_cols.")
+        if not (np.isfinite(low) and np.isfinite(high) and low < high):
+            raise ValueError(f"spline_bounds[{col!r}] must be finite with low < high; got {(low, high)}.")
+        out[col] = (float(low), float(high))
+    return out
 
 
 def compute_site_schema_stats(
@@ -375,6 +530,8 @@ def compute_site_schema_stats(
     covar_cols: Sequence[str] | None = None,
     spline_cols: Sequence[str] | None = None,
     min_site_n: int = 5,
+    min_cell_n: int = 5,
+    spline_bounds: Mapping[str, tuple[float, float]] | None = None,
 ) -> SiteSchemaStats:
     """Compute local covariate schema summary (column types, categories, spline bounds) for one site.
 
@@ -387,12 +544,17 @@ def compute_site_schema_stats(
     feature_cols, site_col, covar_cols, spline_cols : optional
         Column specifications matching `TohoHarmonizer`.
     min_site_n : int, default=5
-        Minimum sample count required for privacy disclosure protection.
+        Smallest number of rows of a site that sends anything.
+    min_cell_n : int, default=5
+        Smallest number of rows of a category. A rarer category raises an error, which names it.
+    spline_bounds : mapping of str to (float, float), optional
+        Lower and upper bound of spline covariates, which all sites must agree on. The minimum and
+        maximum of the site, rounded outward, are used for a covariate without an entry.
 
     Returns
     -------
     SiteSchemaStats
-        Aggregate schema metadata containing zero subject rows.
+        Column types, category names and spline bounds.
     """
     n_s = len(df)
     _check_min_site_n(site_id, n_s, min_site_n)
@@ -423,6 +585,7 @@ def compute_site_schema_stats(
                 raise ValueError(
                     f"Site {site_id!r} categorical covariate {col!r} contains missing values."
                 )
+            _check_category_counts(site_id, col, df[col].astype(str), min_cell_n)
             cat_cols.append(col)
             cat_values[col] = sorted(df[col].astype(str).unique().tolist())
         else:
@@ -431,14 +594,18 @@ def compute_site_schema_stats(
                 raise ValueError(f"Site {site_id!r} numeric covariate {col!r} contains NaN/Inf.")
             numeric_cols.append(col)
 
+    given = _check_spline_bounds(spline_bounds, sp_list)
     sp_min: np.ndarray | None = None
     sp_max: np.ndarray | None = None
     if sp_list:
         sp_arr = df[sp_list].to_numpy(dtype=np.float64)
         if not np.all(np.isfinite(sp_arr)):
             raise ValueError(f"Site {site_id!r} spline covariates contain NaN/Inf.")
-        sp_min = np.min(sp_arr, axis=0)
-        sp_max = np.max(sp_arr, axis=0)
+        bounds = [
+            given[c] if c in given else _round_outward(float(np.min(v)), float(np.max(v)))
+            for c, v in zip(sp_list, sp_arr.T, strict=True)
+        ]
+        sp_min, sp_max = (np.array(side, dtype=np.float64) for side in zip(*bounds, strict=True))
 
     return SiteSchemaStats(
         site_id=str(site_id),
@@ -463,7 +630,7 @@ def build_shared_covariate_template(
     """Assemble a shared unstandardized `CovariateDesignEncoder` template from site schema stats.
 
     Establishes identical column order, global reference-dropped categorical vocabularies, and
-    exact pooled B-spline knot vectors (from global `[min, max]`) across all sites.
+    B-spline knot vectors from the widest bounds, for all sites.
     """
     if not schema_stats:
         raise ValueError("At least one SiteSchemaStats entry is required.")
@@ -565,6 +732,8 @@ def compute_site_round1_stats(
     c_raw_site: np.ndarray | None = None,
     *,
     min_site_n: int = 5,
+    min_cell_n: int = 5,
+    sources: Sequence[str] | None = None,
 ) -> SiteRound1Stats:
     """Compute Round-1 covariate and feature cross-product sufficient statistics locally at one site.
 
@@ -577,12 +746,17 @@ def compute_site_round1_stats(
     c_raw_site : ndarray of shape (n_s, K), optional
         Unstandardized local covariate design matrix evaluated via the shared template.
     min_site_n : int, default=5
-        Minimum sample-size privacy disclosure guardrail.
+        Smallest number of rows of a site that sends anything.
+    min_cell_n : int, default=5
+        A design column that singles out fewer rows raises an error. `0` turns this check off.
+    sources : sequence of str, optional
+        Covariate of each design column, from `output_sources()` of the shared template. With it, the
+        check includes the omitted category and the omitted spline column.
 
     Returns
     -------
     SiteRound1Stats
-        Aggregate Round-1 sufficient statistics (zero subject rows).
+        Sums and cross-products of the features and covariates.
     """
     x_arr = np.asarray(x_site, dtype=np.float64)
     if x_arr.ndim != 2:
@@ -610,6 +784,8 @@ def compute_site_round1_stats(
         raise ValueError(f"Site {site_id!r} covariate rows ({c_arr.shape[0]}) != X rows ({n_s}).")
     if not np.all(np.isfinite(c_arr)):
         raise ValueError(f"Site {site_id!r} covariates contain NaN or Inf values.")
+
+    _check_design_cells(site_id, c_arr, sources, min_cell_n)
 
     mean_c = np.mean(c_arr, axis=0)
     mean_c = mean_c + np.mean(c_arr - mean_c, axis=0)  # second pass removes summation error
@@ -666,7 +842,7 @@ def aggregate_round1_stats(
     ridge_alpha : float, default=1e-2
         Ridge regularization strength on biological covariate slopes.
     min_site_n : int, default=5
-        Minimum sample-size privacy disclosure guardrail enforced per site.
+        Smallest number of rows of a site that sends anything.
 
     Returns
     -------
@@ -773,28 +949,28 @@ def compute_site_quantile_stats(
     *,
     n_quantiles: int = 101,
     min_site_n: int = 5,
+    min_cell_n: int = 5,
 ) -> SiteQuantileStats:
-    """Compute local 1D quantile knots and skewness summary for one site (zero subject rows)."""
+    """Compute the quantiles of each feature and the mean absolute skewness of one site.
+
+    The number of quantiles is at most `n_quantiles`. It is smaller if fewer than `min_cell_n` rows would
+    lie between two of them. A site with fewer than `4 * min_cell_n` rows sends none.
+    """
     arr = np.asarray(resid_site, dtype=np.float64)
     n_s = int(arr.shape[0])
     _check_min_site_n(site_id, n_s, min_site_n)
-
-    q_grid = np.linspace(0.01, 0.99, max(5, int(n_quantiles)), dtype=np.float64)
-    knots = _enforce_strictly_increasing(np.quantile(arr, q_grid, axis=0))
-
-    centered = arr - np.mean(arr, axis=0, keepdims=True)
-    m2 = np.mean(centered**2, axis=0)
-    m3 = np.mean(centered**3, axis=0)
-    valid = m2 > (_EPS**2)
-    sk = np.zeros(arr.shape[1], dtype=np.float64)
-    sk[valid] = np.abs(m3[valid] / (m2[valid] ** 1.5))
-    mean_abs_skew = float(np.mean(sk))
-
+    probs = _quantile_probs(n_s, n_quantiles, min_cell_n)
+    knots = (
+        _enforce_strictly_increasing(np.quantile(arr, probs, axis=0))
+        if len(probs) > 0
+        else np.empty((0, arr.shape[1]), dtype=np.float64)
+    )
     return SiteQuantileStats(
         site_id=str(site_id),
         n_samples=n_s,
         knots=knots,
-        mean_abs_skew=mean_abs_skew,
+        mean_abs_skew=mean_abs_skewness(arr),
+        probs=probs,
     )
 
 
@@ -804,62 +980,33 @@ def aggregate_quantile_stats(
     n_quantiles: int = 101,
     shrinkage_n0: float = 25.0,
     reference_site: str | None = None,
+    min_site_n: int = 0,
 ) -> tuple[QuantileBarycenterMap, float]:
-    """Assemble an exact `QuantileBarycenterMap` from per-site aggregate quantile knots.
+    """Assemble a `QuantileBarycenterMap` from the quantiles of each site.
 
-    Returns `(quantile_map, max_site_skew_excess)`.
+    A site without quantiles skips the stage. `min_site_n` is the value of the quantile rule, and smaller
+    sites do not count for the skewness. Returns `(quantile_map, max_site_skew_excess)`.
     """
     ordered = sorted(q_stats, key=lambda st: st.site_id)
-    uniq_sites = [st.site_id for st in ordered]
-    if reference_site is not None and reference_site not in uniq_sites:
-        raise ValueError(f"reference_site={reference_site!r} was not found in sites {uniq_sites}.")
-
-    site_knots = {st.site_id: st.knots.copy() for st in ordered}
-    site_counts = {st.site_id: st.n_samples for st in ordered}
-    w_arr = np.array([float(st.n_samples) for st in ordered], dtype=np.float64)
-    w_arr /= np.sum(w_arr)
-    bary_knots = np.tensordot(w_arr, np.stack([site_knots[s] for s in uniq_sites], axis=0), axes=(0, 0))
-
-    shrink_weights: dict[str, float] = {}
-    if shrinkage_n0 > 0.0:
-        b_mu = np.mean(bary_knots, axis=0, keepdims=True)
-        b_sd = np.std(bary_knots, axis=0, keepdims=True)
-        b_sd = np.where(b_sd > _EPS, b_sd, 1.0)
-        b_shape = (bary_knots - b_mu) / b_sd
-        for s in uniq_sites:
-            n_s_f = float(site_counts[s])
-            w_s = n_s_f / (n_s_f + float(shrinkage_n0))
-            shrink_weights[s] = w_s
-            kn = site_knots[s]
-            k_mu = np.mean(kn, axis=0, keepdims=True)
-            k_sd = np.std(kn, axis=0, keepdims=True)
-            k_sd = np.where(k_sd > _EPS, k_sd, 1.0)
-            s_shape = (kn - k_mu) / k_sd
-            shrunk_shape = w_s * s_shape + (1.0 - w_s) * b_shape
-            eff_sd = np.exp(w_s * np.log(k_sd) + (1.0 - w_s) * np.log(b_sd))
-            site_knots[s] = _enforce_strictly_increasing(k_mu + eff_sd * shrunk_shape)
-    else:
-        for s in uniq_sites:
-            shrink_weights[s] = 1.0
-
+    site_knots = {
+        st.site_id: _expand_knots(st.knots, st.probs, n_quantiles) for st in ordered if len(st.probs) > 0
+    }
+    if reference_site is not None and reference_site not in site_knots:
+        raise ValueError(
+            f"reference_site={reference_site!r} sent no quantiles; sites with quantiles: {list(site_knots)}."
+        )
     qm = QuantileBarycenterMap(
         n_quantiles=n_quantiles,
         shrinkage_n0=shrinkage_n0,
         reference_site=reference_site,
+        min_site_n=min_site_n,
     )
-    qm.site_knots_ = site_knots
-    qm.site_counts_ = site_counts
-    qm.effective_shrinkage_weights_ = shrink_weights
-    qm.target_knots_ = (
-        site_knots[reference_site].copy() if reference_site is not None else bary_knots
+    qm.skipped_sites_ = [st.site_id for st in ordered if st.site_id not in site_knots]
+    qm.set_site_knots(site_knots, {st.site_id: st.n_samples for st in ordered})
+    excess = max_skew_excess(
+        [(st.n_samples, st.mean_abs_skew) for st in ordered], min_site_n=min_site_n
     )
-    qm.is_fitted_ = True
-
-    max_skew_excess = max(
-        (max(0.0, st.mean_abs_skew - float(np.sqrt(6.0 / float(max(st.n_samples, 4))))) for st in ordered),
-        default=0.0,
-    )
-    return (qm, max_skew_excess)
+    return (qm, excess)
 
 
 def compute_site_round2_stats(
@@ -881,12 +1028,12 @@ def compute_site_round2_stats(
         Covariance shrinkage mode determining whether local `LedoitWolf` or sample covariance
         is attached.
     min_site_n : int, default=5
-        Minimum sample-size privacy disclosure guardrail.
+        Smallest number of rows of a site that sends anything.
 
     Returns
     -------
     SiteRound2Stats
-        Aggregate covariance sufficient statistics (zero subject rows).
+        Mean, covariance and scatter of the standardized residuals.
     """
     z_arr = np.asarray(z_site, dtype=np.float64)
     n_s = int(z_arr.shape[0])
@@ -1059,53 +1206,53 @@ def aggregate_round2_stats(
 
 
 def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHarmonizer:
-    """Return a privacy-scoped copy of `harmonizer` containing only `site_id`'s transport parameters.
+    """Return a copy of `harmonizer` that contains the statistics of only one site.
 
-    Prevents participating hospitals from inspecting other sites' means, covariances, quantile
-    knots, Monge-Brenier maps, or fit warnings, and removes the name of another site that was the
-    `reference_site`. Preserves exact `transform()`,
-    `inverse_transform()`, and `.toho` serialization for `site_id`.
+    The copy gives the same `transform()` and `inverse_transform()` output for the rows of `site_id`. The
+    exception is a training subject of another site who later has a row at this one. The copy has no
+    stored effect for that subject, and predicts it from the rows in the call. It
+    has no means, covariances, quantile knots, maps, names or fit warnings of other sites. It keeps the
+    names of all covariate categories, also of those that occur only at other sites.
+
+    - A model with nested site columns keeps the parent batches of the site, such as its vendor. Their
+      statistics include the other sites of the same parent. Other parent batches are removed.
+    - A model with `subject_col` keeps the subjects who have a training row at the site. The stored effect of
+      a subject who was also at another site depends on the rows from there. `save()` leaves out the
+      subjects by default. The loaded model then gives a different output for such a subject, because the
+      rows from the other site are absent. Save with `include_subjects=True` to keep the output.
 
     The export also drops the between-site and within-site variances, so `adapt_unseen_site()` on it uses
-    the sample mean of a new site. It keeps pooled quantities (the target, the pooled covariance and the
-    residual scale). With very few sites, these still allow approximate conclusions about the others.
+    the sample mean of a new site. It keeps pooled quantities (the target, the pooled covariance, the
+    residual scale and the variance components). With very few sites, or few sites per parent, these
+    still allow approximate conclusions about the others.
 
-    Raises `ValueError` for a nested or longitudinal model. Those hold the statistics of other parent
-    batches, or the IDs and effects of subjects at other sites, which this function cannot remove.
+    Raises `ValueError` for a model with crossed or sequential batch columns, and for a nested or
+    longitudinal model that an earlier version of `toho` fitted.
     """
     harmonizer._check_is_fitted()
     if harmonizer.bw_map_ is None:
-        raise ValueError("extract_site_harmonizer requires a single-site fitted TohoHarmonizer.")
-    if harmonizer.parent_cols_:
         raise ValueError(
-            "extract_site_harmonizer does not support nested site columns: the export would contain "
-            f"the statistics of every level of {harmonizer.parent_cols_}."
-        )
-    if harmonizer.lme_ is not None:
-        raise ValueError(
-            "extract_site_harmonizer does not support a model fitted with subject_col: the export "
-            "would contain the subject IDs and subject effects of every site."
+            "extract_site_harmonizer requires a model with one site column or nested site columns."
         )
     s_key = str(site_id)
     if s_key not in harmonizer.bw_map_.site_maps_:
         raise ValueError(f"Site {s_key!r} is not present in this TohoHarmonizer.")
 
-    scoped = copy.deepcopy(harmonizer)
+    scoped = copy.copy(harmonizer)
+    scoped.bw_map_ = harmonizer.bw_map_.for_site(s_key)
+    parents = scoped.bw_map_.site_parents_.get(s_key, [])
+    if harmonizer.lme_ is not None:
+        scoped.lme_ = harmonizer.lme_.for_site(s_key, parents)
+    scoped = copy.deepcopy(scoped)
     scoped.site_counts_ = {s_key: scoped.site_counts_[s_key]}
-    if scoped.reference_site != s_key:
+    if isinstance(scoped.reference_site, Mapping):
+        own: dict[str | None, str] = dict(zip(scoped.parent_cols_, parents, strict=True))
+        own[scoped.leaf_site_col_] = s_key
+        scoped.reference_site = {
+            c: s for c, s in scoped.reference_site.items() if own.get(str(c)) == str(s)
+        } or None
+    elif scoped.reference_site != s_key:
         scoped.reference_site = None
-    assert scoped.bw_map_ is not None
-    bw = scoped.bw_map_
-    bw.site_means_ = {s_key: bw.site_means_[s_key]}
-    bw.site_covs_ = {s_key: bw.site_covs_[s_key]}
-    bw.site_maps_ = {s_key: bw.site_maps_[s_key]}
-    bw.site_inv_maps_ = {s_key: bw.site_inv_maps_[s_key]}
-    bw.site_counts_ = {s_key: bw.site_counts_[s_key]}
-    bw.site_blend_alphas_ = {s_key: bw.site_blend_alphas_[s_key]}
-    if bw.reference_site is not None and bw.reference_site != s_key:
-        bw.reference_site = None
-    # With 3 sites, the exact variances and the pooled mean give the means of the two other sites
-    bw.prior_mean_ = bw.tau2_ = bw.sigma2_ = None
 
     if scoped.quantile_map_ is not None:
         qm = scoped.quantile_map_
@@ -1183,19 +1330,21 @@ def fit_federated(
     ridge_alpha: float = 1e-2,
     barycenter_iter: int = 12,
     min_site_n: int = 5,
+    min_cell_n: int = 5,
+    spline_bounds: Mapping[str, tuple[float, float]] | None = None,
     return_features_only: bool = False,
     on_confounded: ConfoundedMode = "error",
 ) -> tuple[TohoHarmonizer, FederatedFitReport]:
-    """Fit an exact `TohoHarmonizer` across decentralized site tables with zero row pooling.
+    """Fit a `TohoHarmonizer` from the summary statistics of each site. Experimental.
 
-    Executes the federated sufficient-statistics protocol in-memory across `{site_id: table}`
-    (DataFrames or `(X, covars)` NumPy tuples), serializing each site's aggregate payloads to
-    measure exact communication cost and enforcing `min_site_n` privacy guardrails.
+    Runs the protocol in one process across `{site_id: table}` (DataFrames or `(X, covars)` NumPy
+    tuples), and measures the size of what each site would send. The module docstring lists the
+    statistics that a site sends and the remaining privacy risks.
 
     Parameters
     ----------
     site_tables : Mapping[str, DataFrame or tuple[ndarray, ndarray | None]]
-        Site-keyed local datasets. Raw subject rows never leave each site's local closure.
+        Local dataset of each site.
     feature_cols, site_col, covar_cols, spline_cols : optional
         Column specifications matching `TohoHarmonizer`.
     quantile_pre : bool or "auto", default=False
@@ -1205,7 +1354,8 @@ def fit_federated(
     quantile_auto_min_skew : float, default=0.35
         Minimum excess between-site skewness for `quantile_pre="auto"`.
     n_quantiles : int, default=101
-        Number of quantile knots per feature when quantiles are active.
+        Number of quantile knots per feature when quantiles are active. A site with fewer than about
+        `min_cell_n * n_quantiles` rows sends fewer quantiles.
     quantile_shrinkage_n0 : float, default=25.0
         Empirical-Bayes quantile shrinkage prior `n0`.
     cov_shrinkage : {"double", "lw", "none"}, default="double"
@@ -1221,7 +1371,13 @@ def fit_federated(
     barycenter_iter : int, default=12
         Maximum fixed-point iterations for Bures-Wasserstein barycenter.
     min_site_n : int, default=5
-        Minimum sample count per site enforced as a privacy disclosure guardrail.
+        Smallest number of rows of a site that sends anything.
+    min_cell_n : int, default=5
+        Smallest number of rows that a category or another covariate column may single out, and that
+        may lie between two quantiles. A violation raises an error. `0` turns both limits off.
+    spline_bounds : mapping of str to (float, float), optional
+        Lower and upper bound of spline covariates. Without an entry, each site sends its minimum and
+        maximum, rounded outward.
     return_features_only : bool, default=False
         Passed through to the constructed `TohoHarmonizer`.
     on_confounded : {"error", "warn"}, default="error"
@@ -1231,8 +1387,9 @@ def fit_federated(
     Returns
     -------
     tuple[TohoHarmonizer, FederatedFitReport]
-        Exact fitted `TohoHarmonizer` (numerically equivalent to pooled `.fit()` to `< 1e-10`)
-        and communication/privacy audit report.
+        Fitted `TohoHarmonizer` and a report of the settings and the communication cost. The model
+        equals the pooled fit with `robust=False` if the spline bounds are those of the pooled data
+        and no site had its number of quantiles limited.
     """
     from toho.domains import DomainLinkTransform
     from toho.estimator import TohoHarmonizer, TohoRegimeWarning
@@ -1266,6 +1423,8 @@ def fit_federated(
                 covar_cols=covar_cols,
                 spline_cols=spline_cols,
                 min_site_n=min_site_n,
+                min_cell_n=min_cell_n,
+                spline_bounds=spline_bounds,
             )
             per_site_bytes[s] += len(st_schema.to_bytes())
             schema_list.append(st_schema)
@@ -1281,6 +1440,7 @@ def fit_federated(
             x_by_site[s] = tbl_df[fcols].to_numpy(dtype=np.float64)
             c_raw_by_site[s] = template_enc.transform(tbl_df)
     else:
+        _check_spline_bounds(spline_bounds, [])
         n_p_ref: int | None = None
         n_c_ref: int | None = None
         for s in ordered_sites:
@@ -1316,7 +1476,14 @@ def fit_federated(
     # Round 1: Local covariate & feature cross-product sufficient statistics
     r1_stats: list[SiteRound1Stats] = []
     for s in ordered_sites:
-        st1 = compute_site_round1_stats(s, x_by_site[s], c_raw_by_site[s], min_site_n=min_site_n)
+        st1 = compute_site_round1_stats(
+            s,
+            x_by_site[s],
+            c_raw_by_site[s],
+            min_site_n=min_site_n,
+            min_cell_n=min_cell_n,
+            sources=template_enc.output_sources() if c_raw_by_site[s] is not None else None,
+        )
         per_site_bytes[s] += len(st1.to_bytes())
         r1_stats.append(st1)
 
@@ -1344,34 +1511,15 @@ def fit_federated(
         fit_warnings.append(small_msg)
         warnings.warn(small_msg, TohoRegimeWarning, stacklevel=2)
 
-    # Resolve quantile regime guardrail
-    min_n_obs = min(r1_agg.site_counts.values())
-    check_auto_skew = False
-    if quantile_pre == "auto":
-        if min_n_obs >= int(quantile_auto_min_n):
-            want_quantile = True
-            check_auto_skew = float(quantile_auto_min_skew) > 0.0
-        else:
-            want_quantile = False
-            msg = (
-                f"quantile_pre='auto' disabled marginal quantile pre-alignment because "
-                f"min_site_n={min_n_obs} < {int(quantile_auto_min_n)}; using pure "
-                f"double-shrinkage BW-OT for small-N stability."
-            )
-            fit_warnings.append(msg)
-            warnings.warn(msg, TohoRegimeWarning, stacklevel=2)
-    elif isinstance(quantile_pre, bool):
-        want_quantile = quantile_pre
-        if want_quantile and min_n_obs < int(quantile_auto_min_n):
-            msg = (
-                f"quantile_pre=True requested with min_site_n={min_n_obs} < "
-                f"{int(quantile_auto_min_n)}. Consider quantile_pre='auto' or "
-                f"quantile_shrinkage_n0 >= 25.0 to avoid small-N quantile overfitting."
-            )
-            fit_warnings.append(msg)
-            warnings.warn(msg, TohoRegimeWarning, stacklevel=2)
-    else:
-        raise ValueError(f"quantile_pre must be True, False, or 'auto'; got {quantile_pre!r}.")
+    q_rule = resolve_quantile_rule(
+        quantile_pre,
+        list(r1_agg.site_counts.values()),
+        min_n=int(quantile_auto_min_n),
+        min_skew=float(quantile_auto_min_skew),
+    )
+    if q_rule.message is not None:
+        fit_warnings.append(q_rule.message)
+        warnings.warn(q_rule.message, TohoRegimeWarning, stacklevel=2)
 
     # Optional quantile exchange (only when quantile_pre is True or candidate for 'auto')
     n_rounds = 2
@@ -1381,22 +1529,53 @@ def fit_federated(
     resid_mean = r1_agg.resid_mean
     resid_scale = r1_agg.resid_scale
 
-    if want_quantile:
+    if q_rule.active:
         q_stats_list: list[SiteQuantileStats] = []
+        by_size: list[str] = []
         for s in ordered_sites:
+            if r1_agg.site_counts[s] < q_rule.min_site_n and s != reference_site:
+                by_size.append(s)
+                continue
             qs = compute_site_quantile_stats(
-                s, resid_by_site[s], n_quantiles=n_quantiles, min_site_n=min_site_n
+                s, resid_by_site[s], n_quantiles=n_quantiles, min_site_n=min_site_n, min_cell_n=min_cell_n
             )
             per_site_bytes[s] += len(qs.to_bytes())
             q_stats_list.append(qs)
-        cand_qm, skew_exc = aggregate_quantile_stats(
-            q_stats_list,
-            n_quantiles=n_quantiles,
-            shrinkage_n0=quantile_shrinkage_n0,
-            reference_site=reference_site,
-        )
-        quantile_skew_excess = skew_exc
-        if not check_auto_skew or skew_exc >= float(quantile_auto_min_skew):
+        withheld = [st.site_id for st in q_stats_list if len(st.probs) == 0]
+        # The quantiles of one site alone align nothing, but an active stage turns off the mean shrinkage
+        use_quantiles = not withheld or len(q_stats_list) - len(withheld) >= 2
+        if reference_site in withheld:
+            # An explicit request with this reference gives an error in aggregate_quantile_stats()
+            use_quantiles = quantile_pre != "auto"
+        if withheld:
+            withheld_msg = (
+                f"Sites {withheld} have too few rows to send quantiles with min_cell_n={min_cell_n}. "
+                + (
+                    "They skip the quantile stage."
+                    if use_quantiles
+                    else "The quantile stage is off, because it needs the reference site and at least two sites."
+                )
+            )
+            fit_warnings.append(withheld_msg)
+            warnings.warn(withheld_msg, TohoRegimeWarning, stacklevel=2)
+        cand_qm: QuantileBarycenterMap | None = None
+        if use_quantiles:
+            cand_qm, skew_excess = aggregate_quantile_stats(
+                q_stats_list,
+                n_quantiles=n_quantiles,
+                shrinkage_n0=quantile_shrinkage_n0,
+                reference_site=reference_site,
+                min_site_n=q_rule.min_site_n,
+            )
+            # As in a pooled fit, the attribute is 0 if the rule does not use the skewness
+            quantile_skew_excess = skew_excess if q_rule.check_skew else 0.0
+        if cand_qm is not None and (
+            not q_rule.check_skew or quantile_skew_excess >= float(quantile_auto_min_skew)
+        ):
+            if by_size:
+                fit_warnings.append(skipped_sites_message(by_size, q_rule.min_site_n))
+            cand_qm.skipped_sites_ = sorted([*by_size, *withheld])
+            cand_qm.site_counts_ = dict(r1_agg.site_counts)
             quantile_active = True
             quantile_map = cand_qm
             n_rounds = 3
@@ -1517,6 +1696,7 @@ def fit_federated(
         n_rounds=n_rounds,
         quantile_active=quantile_active,
         min_site_n_guardrail=int(min_site_n),
+        min_cell_n_guardrail=int(min_cell_n),
         total_payload_bytes=sum(per_site_bytes.values()),
         per_site_payload_bytes=per_site_bytes,
     )

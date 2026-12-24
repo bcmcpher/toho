@@ -158,7 +158,7 @@ def test_federated_fit_matches_pooled_fit(params: dict[str, Any], sizes: list[in
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", TohoRegimeWarning)
         pooled = TohoHarmonizer(robust=False, **kw).fit(df)
-        fed, _ = fit_federated({str(k): g for k, g in df.groupby("site_id")}, min_site_n=1, **kw)
+        fed, _ = fit_federated({str(k): g for k, g in df.groupby("site_id")}, min_site_n=1, min_cell_n=0, **kw)
     assert fed.fit_warnings_ == pooled.fit_warnings_
     np.testing.assert_allclose(
         fed.transform(df)[cols].to_numpy(), pooled.transform(df)[cols].to_numpy(), atol=1e-6, rtol=0

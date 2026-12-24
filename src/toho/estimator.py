@@ -39,7 +39,13 @@ from toho.diagnostics import HarmonizationAudit, _mean_site_eta2, audit_harmoniz
 from toho.domains import DomainLinkTransform, DomainMode, FeatureDomain
 from toho.longitudinal import LMESolverMode, LongitudinalLMEEffects, RowJacobian, SubjectRows
 from toho.nuisance import ContinuousNuisanceModel, NuisanceAlphaMode
-from toho.quantile import QuantileBarycenterMap
+from toho.quantile import (
+    QuantileBarycenterMap,
+    max_skew_excess,
+    mean_abs_skewness,
+    resolve_quantile_rule,
+    skipped_sites_message,
+)
 from toho.transport import (
     MEAN_SHRINKAGE_OFF_MESSAGE,
     BuresWassersteinMap,
@@ -191,35 +197,6 @@ def _validate_schema_version(raw_version: Any) -> tuple[int, int, int]:
             f"{_SUPPORTED_SCHEMA_MAJOR}.0.x–{_SUPPORTED_SCHEMA_MAJOR}.{_MAX_SUPPORTED_SCHEMA_MINOR}.x."
         )
     return (major, minor, patch)
-
-
-def _compute_site_skew_excess(
-    resid: np.ndarray,
-    sites: np.ndarray,
-    *,
-    min_site_n: int = 4,
-) -> float:
-    """Return max across eligible sites of mean_feature(|skewness|) above Gaussian floor sqrt(6/n_s)."""
-    uniq_sites = np.unique(sites)
-    if len(uniq_sites) == 0 or resid.shape[1] == 0:
-        return 0.0
-    min_req = max(4, int(min_site_n))
-    best = 0.0
-    for s in uniq_sites:
-        xs = resid[sites == s]
-        n_s = int(xs.shape[0])
-        if n_s < min_req:
-            continue
-        centered = xs - np.mean(xs, axis=0, keepdims=True)
-        m2 = np.mean(centered**2, axis=0)
-        m3 = np.mean(centered**3, axis=0)
-        valid = m2 > (_EPS**2)
-        sk = np.zeros(resid.shape[1], dtype=np.float64)
-        sk[valid] = np.abs(m3[valid] / (m2[valid] ** 1.5))
-        excess_s = float(np.mean(sk)) - float(np.sqrt(6.0 / float(n_s)))
-        if excess_s > best:
-            best = excess_s
-    return best
 
 
 def _names(value: Sequence[str] | None) -> list[str] | None:
@@ -1135,15 +1112,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         if small_msg is not None:
             self.fit_warnings_.append(small_msg)
             warnings.warn(small_msg, TohoRegimeWarning, stacklevel=2)
-        min_site_n = int(np.min(counts_arr)) if len(counts_arr) > 0 else 0
-        min_q_n = int(self.quantile_auto_min_n)
-        eligible_mask = counts_arr >= min_q_n
-        n_eligible_sites = int(np.sum(eligible_mask))
-        eligible_sample_frac = (
-            float(np.sum(counts_arr[eligible_mask])) / float(len(sites_tr))
-            if len(sites_tr) > 0
-            else 0.0
-        )
 
         # Resolve robust estimation regime (auto-gated on gross training outlier rate/magnitude)
         out_frac, max_rz = compute_robust_outlier_stats(x_tr, sites_tr)
@@ -1158,36 +1126,16 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.robust_active_ = use_robust
 
         # Resolve quantile_pre sample-size regime guardrail (skewness check runs after Stage 1/1b/1c)
-        check_auto_skew = False
-        q_min_site_n = 0
-        if self.quantile_pre == "auto":
-            if n_eligible_sites >= 2 and eligible_sample_frac >= 0.5:
-                use_quantile = True
-                check_auto_skew = float(self.quantile_auto_min_skew) > 0.0
-                q_min_site_n = min_q_n
-            else:
-                use_quantile = False
-                msg = (
-                    f"quantile_pre='auto' disabled marginal quantile pre-alignment because "
-                    f"min_site_n={min_site_n} < {min_q_n} (eligible_sites={n_eligible_sites}/"
-                    f"{len(uniq_sites)}); using pure double-shrinkage BW-OT for small-N stability."
-                )
-                self.fit_warnings_.append(msg)
-                warnings.warn(msg, TohoRegimeWarning, stacklevel=2)
-        elif isinstance(self.quantile_pre, bool):
-            use_quantile = self.quantile_pre
-            if use_quantile and min_site_n < min_q_n:
-                msg = (
-                    f"quantile_pre=True requested with min_site_n={min_site_n} < "
-                    f"{min_q_n}. Consider quantile_pre='auto' or "
-                    f"quantile_shrinkage_n0 >= 25.0 to avoid small-N quantile overfitting."
-                )
-                self.fit_warnings_.append(msg)
-                warnings.warn(msg, TohoRegimeWarning, stacklevel=2)
-        else:
-            raise ValueError(
-                f"quantile_pre must be True, False, or 'auto'; got {self.quantile_pre!r}."
-            )
+        q_rule = resolve_quantile_rule(
+            self.quantile_pre,
+            counts_arr.tolist(),
+            min_n=int(self.quantile_auto_min_n),
+            min_skew=float(self.quantile_auto_min_skew),
+        )
+        if q_rule.message is not None:
+            self.fit_warnings_.append(q_rule.message)
+            warnings.warn(q_rule.message, TohoRegimeWarning, stacklevel=2)
+        use_quantile = q_rule.active
         self.quantile_skew_excess_ = 0.0
 
         # Stage 1a: Biological covariate encoding (+ optional longitudinal LME random intercepts)
@@ -1278,9 +1226,10 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 resid_tr = e_tr / sigma_bio_tr
 
         # Stage 2: Optional 1D Wasserstein / Empirical-Bayes Shrink-Quantile marginal alignment
-        if check_auto_skew:
-            self.quantile_skew_excess_ = _compute_site_skew_excess(
-                resid_tr, sites_tr, min_site_n=q_min_site_n
+        if q_rule.check_skew:
+            by_site = [resid_tr[sites_tr == s] for s in uniq_sites]
+            self.quantile_skew_excess_ = max_skew_excess(
+                [(len(rows), mean_abs_skewness(rows)) for rows in by_site], min_site_n=q_rule.min_site_n
             )
             use_quantile = self.quantile_skew_excess_ >= float(self.quantile_auto_min_skew)
         self.quantile_active_ = use_quantile
@@ -1290,14 +1239,12 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 n_quantiles=self.n_quantiles,
                 shrinkage_n0=self.quantile_shrinkage_n0,
                 reference_site=ref_site_str,
-                min_site_n=q_min_site_n,
+                min_site_n=q_rule.min_site_n,
             ).fit(resid_tr, sites_tr)
             if self.quantile_map_.skipped_sites_:
-                msg_sk = (
-                    f"quantile_pre='auto' skipped small sites {self.quantile_map_.skipped_sites_} "
-                    f"(n < {q_min_site_n}) in Stage 2; aligned via double-shrinkage BW-OT in Stage 3."
+                self.fit_warnings_.append(
+                    skipped_sites_message(self.quantile_map_.skipped_sites_, q_rule.min_site_n)
                 )
-                self.fit_warnings_.append(msg_sk)
             resid_tr = self.quantile_map_.transform(resid_tr, sites_tr)
         else:
             self.quantile_map_ = None
@@ -2845,6 +2792,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 np.ones(len(at_site), dtype=bool),
             )
             lme.site_effects_[str(s)] = lme.estimate_site_effect(fixed[at_site], group) - lme.intercept_
+            if subjs_cal is not None:
+                lme.add_subject_site(np.unique(subjs_cal[at_site]).tolist(), str(s))
         new_rows = self._new_subject_rows(len(x_cal), sites_cal, subjs_cal, slopes_cal, None)
         if new_rows is None:
             return (effects, None)
@@ -3176,7 +3125,22 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         obj.is_fitted_ = True
         return obj
 
-    def save(self, path: str | Path) -> Path:
+    def _longitudinal_models(self) -> list[LongitudinalLMEEffects]:
+        """Return the longitudinal model of this harmonizer and of each internal stage."""
+        own = [self.lme_] if self.lme_ is not None else []
+        return own + [lme for stage in self.batch_stages_ for lme in stage._longitudinal_models()]
+
+    def _without_subjects(self) -> TohoHarmonizer:
+        """Return a copy without subject IDs and subject effects, or `self` if there are none."""
+        if not self._longitudinal_models():
+            return self
+        out = copy.copy(self)
+        if self.lme_ is not None:
+            out.lme_ = self.lme_.without_subjects()
+        out.batch_stages_ = [stage._without_subjects() for stage in self.batch_stages_]
+        return out
+
+    def save(self, path: str | Path, *, include_subjects: bool = False) -> Path:
         """Serialize a fitted `TohoHarmonizer` to disk.
 
         By default writes a pickle-free compressed `.toho` / `.npz` archive containing UTF-8 JSON
@@ -3187,6 +3151,13 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         ----------
         path : str or Path
             Destination file path (parent directories are created automatically).
+        include_subjects : bool, default=False
+            Write the IDs and the stored effects of the training subjects of a longitudinal model.
+            Without them, the loaded model predicts the effect of a training subject from the rows in
+            the call, as for a new subject. The output is the same if the call has all training rows of
+            the subject. `load()` gives a warning for such a file. Set this to `True` to use
+            `inverse_transform()` on output that this model gave for only some visits of a subject, or to
+            save a site export with subjects who were also at another site.
 
         Returns
         -------
@@ -3194,16 +3165,17 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             Resolved path to the written model archive.
         """
         self._check_is_fitted()
+        model = self if include_subjects else self._without_subjects()
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
         if out_path.suffix.lower() == ".joblib":
             import joblib
 
-            joblib.dump(self, out_path)
+            joblib.dump(model, out_path)
             return out_path
 
-        meta, arrays = self._to_state(prefix="")
+        meta, arrays = model._to_state(prefix="")
         meta_bytes = np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8)
         arrays["__toho_meta_json__"] = meta_bytes
 
@@ -3226,7 +3198,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         Returns
         -------
         TohoHarmonizer
-            Reconstructed fitted harmonizer reproducing bit-identical transforms.
+            Reconstructed fitted harmonizer reproducing bit-identical transforms. If the file has no
+            subject effects, a `TohoRegimeWarning` reports it, and training subjects are treated as new.
 
         Raises
         ------
@@ -3241,6 +3214,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             loaded = joblib.load(in_path)
             if not isinstance(loaded, cls):
                 raise TypeError(f"Loaded object is {type(loaded)!r}, expected {cls.__name__}.")
+            loaded._warn_subjects_removed()
             return loaded
 
         with np.load(in_path, allow_pickle=False) as data:
@@ -3250,7 +3224,23 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             raise ValueError(f"Invalid or corrupted toho model archive {in_path}: missing metadata.")
         meta = json.loads(bytes(arrays["__toho_meta_json__"].tolist()).decode("utf-8"))
         _validate_schema_version(meta.get("schema_version"))
-        return cls._from_state(meta, arrays, prefix="")
+        model = cls._from_state(meta, arrays, prefix="")
+        model._warn_subjects_removed()
+        return model
+
+    def _warn_subjects_removed(self) -> None:
+        """Report that the loaded file holds no subject effects."""
+        if any(lme.subjects_removed_ for lme in self._longitudinal_models()):
+            # Level 3 is the caller of load()
+            warnings.warn(
+                "This model was saved without subject IDs and effects. The effect of each subject, also of "
+                "a training subject, is predicted from its rows in the call. Pass all visits of a subject "
+                "in one call. inverse_transform() does not restore the original values of output that the "
+                "unsaved model gave for only some visits of a subject. Save with include_subjects=True to "
+                "keep the training effects.",
+                TohoRegimeWarning,
+                stacklevel=3,
+            )
 
     @classmethod
     def fit_federated(
@@ -3273,12 +3263,15 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         ridge_alpha: float = 1e-2,
         barycenter_iter: int = 12,
         min_site_n: int = 5,
+        min_cell_n: int = 5,
+        spline_bounds: Mapping[str, tuple[float, float]] | None = None,
         return_features_only: bool = False,
         on_confounded: ConfoundedMode = "error",
     ) -> tuple[TohoHarmonizer, FederatedFitReport]:
-        """Fit a `TohoHarmonizer` across decentralized site tables with zero subject rows shared.
+        """Fit a `TohoHarmonizer` from the summary statistics of each site. Experimental.
 
-        Convenience classmethod delegating to `toho.federated.fit_federated()`. It does not support
+        Convenience classmethod delegating to `toho.federated.fit_federated()`. The docstring of
+        `toho.federated` lists what a site sends and the remaining privacy risks. It does not support
         `fit_only_covar_cols`: do not list a prediction target in `covar_cols` or `spline_cols`.
 
         Parameters
@@ -3286,14 +3279,19 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         site_tables : Mapping[str, DataFrame or tuple[ndarray, ndarray | None]]
             Mapping from site ID to each hospital's local dataset.
         min_site_n : int, default=5
-            Minimum sample count per site enforced as a privacy disclosure guardrail.
+            Smallest number of rows of a site that sends anything.
+        min_cell_n : int, default=5
+            Smallest number of rows that a covariate column may single out, and that may lie between two
+            quantiles.
+        spline_bounds : mapping of str to (float, float), optional
+            Bounds of the spline covariates. Without them, each site sends rounded bounds.
         **kwargs
             Standard `TohoHarmonizer` hyperparameters.
 
         Returns
         -------
         tuple[TohoHarmonizer, FederatedFitReport]
-            Fitted harmonizer numerically equivalent to pooled `.fit()` plus payload/privacy report.
+            Fitted harmonizer and a report. See `toho.federated` for the relation to a pooled fit.
         """
         from toho.federated import fit_federated as _fit_federated
 
@@ -3315,6 +3313,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             ridge_alpha=ridge_alpha,
             barycenter_iter=barycenter_iter,
             min_site_n=min_site_n,
+            min_cell_n=min_cell_n,
+            spline_bounds=spline_bounds,
             return_features_only=return_features_only,
             on_confounded=on_confounded,
         )

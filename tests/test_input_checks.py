@@ -135,7 +135,7 @@ def test_federated_check_agrees_with_pooled(design: dict[str, list[str]]) -> Non
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         pooled = TohoHarmonizer(robust=False, **kwargs).fit(df)
-        fed, _ = TohoHarmonizer.fit_federated(tables, **kwargs)
+        fed, _ = TohoHarmonizer.fit_federated(tables, min_cell_n=0, **kwargs)
     assert fed.fit_warnings_ == pooled.fit_warnings_
 
 
@@ -409,23 +409,3 @@ def test_site_scoped_model_after_the_quantile_stage_skips_a_site(
             np.testing.assert_allclose(
                 model.inverse_transform(got)[FCOLS], harm.inverse_transform(want)[FCOLS], atol=1e-12
             )
-
-
-@pytest.mark.parametrize(
-    ("fit_args", "message"),
-    [
-        ({"site_col": ["vendor", "site_id"]}, "nested site columns"),
-        ({"site_col": "site_id", "subject_col": "subject"}, "subject_col"),
-    ],
-)
-def test_site_scoped_model_rejects_models_with_data_of_other_sites(
-    fit_args: dict[str, object], message: str
-) -> None:
-    rng = np.random.default_rng(0)
-    df = pd.DataFrame(rng.normal(size=(120, 3)), columns=["f0", "f1", "f2"])
-    df["site_id"] = np.repeat(["S0", "S1", "S2"], 40)
-    df["vendor"] = np.repeat(["GE", "GE", "PH"], 40)
-    df["subject"] = [f"sub-{i // 2}" for i in range(120)]
-    harm = TohoHarmonizer(feature_cols=["f0", "f1", "f2"], **fit_args).fit(df)
-    with pytest.raises(ValueError, match=message):
-        extract_site_harmonizer(harm, "S0")
