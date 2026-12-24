@@ -63,3 +63,11 @@ Changes after code review (2026-12-24):
 - `fit()` marks the model as not fitted until it succeeds. A rejected refit cannot be used.
 - Sequential models record the training levels of skipped batch columns, to report unseen ones.
 - A pickled or `.joblib` model from earlier code raises an error that asks for a refit.
+
+Changes after the second code review (2026-12-24):
+
+- If the covariates have more independent encoded columns than within-site degrees of freedom, the joint
+  test always finds confounding. `fit()` then tests each covariate alone and warns about the row count.
+- `transform()` accepts a `sites` mapping that omits a batch column skipped at fit.
+- `extract_site_harmonizer()` keeps no quantile data of other sites when the quantile stage skipped
+  `site_id`, and it removes the names of skipped sites and of another `reference_site`.

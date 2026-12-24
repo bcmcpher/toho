@@ -64,6 +64,7 @@ scores = cross_val_score(pipe, df, y, cv=5)
   Pass `on_confounded="warn"` to continue.
 - A covariate with less than 20% of its variance independent of site gives a `TohoRegimeWarning`.
   A spline covariate, or a category with several levels, is judged by its least separable combination.
+- If there are too few rows to test all covariates together, `fit()` warns and tests each one alone.
 
 `transform()` warns when a site or a category was not in the training data. `feature_cols` is
 required for DataFrame input.

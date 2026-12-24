@@ -541,13 +541,15 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     (c_s - np.mean(c_s, axis=0)) ** 2, axis=0
                 )
         design = np.column_stack(dummies)
-        resid = c_arr - design @ np.linalg.lstsq(design, c_arr, rcond=None)[0]
+        coef, _, design_rank, _ = np.linalg.lstsq(design, c_arr, rcond=None)
+        resid = c_arr - design @ coef
         centered = c_arr - np.mean(c_arr, axis=0)
         for msg in check_site_confounding(
             resid.T @ resid,
             centered.T @ centered,
             enc.output_sources(),
             site_ss,
+            within_dof=c_arr.shape[0] - int(design_rank),
             on_confounded=self.on_confounded,
         ):
             self.fit_warnings_.append(msg)
@@ -577,6 +579,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             stages = dict(zip(self.batch_stage_cols_, self.batch_stages_, strict=True))
             joint = self.joint_batch_mean_model_
             for col in self.joint_batch_mean_cols_ or [*self.batch_order_, *self.batch_skipped_]:
+                if col in self.batch_skipped_ and col not in batch_dict:
+                    continue  # transform() does not use a skipped column, so `sites` can omit it
                 known_levels: set[str] = set()
                 if joint is None and col in self.batch_skipped_:
                     if col not in self.batch_skipped_levels_:

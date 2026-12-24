@@ -459,12 +459,49 @@ class CovariateDesignEncoder:
         return enc
 
 
+def _site_separability(
+    within: np.ndarray, total: np.ndarray, src: np.ndarray
+) -> tuple[list[str], dict[str, float], int]:
+    """Return confounded covariates, weakly separable ones with their share, and the rank of `total`."""
+    # Complete confounding: a combination of covariates that varies overall but not within site.
+    # Combinations matter: a level split across dummies can be lost when no single dummy is.
+    eigvals, eigvecs = np.linalg.eigh(0.5 * (total + total.T))
+    keep = eigvals > _RANK_TOL * float(eigvals[-1])
+    whiten = eigvecs[:, keep] / np.sqrt(eigvals[keep])
+    ratios, dirs = np.linalg.eigh(whiten.T @ (0.5 * (within + within.T)) @ whiten)
+    lost = np.abs(whiten @ dirs[:, ratios < _CONFOUNDED_TOL])
+    confounded: list[str] = []
+    if lost.shape[1] > 0:
+        loads = np.max(lost / np.max(lost, axis=0, keepdims=True), axis=1)
+        confounded = list(dict.fromkeys(src[loads > 1e-4].tolist()))
+
+    # Partial confounding: for each source covariate, the largest factor by which site inflates the
+    # variance of any combination of its slopes. The inverse factor is the share of variance that is
+    # independent of site. Single columns are not enough: the other columns of a spline basis
+    # already explain most of the between-site variation of each one.
+    separable = ratios >= _CONFOUNDED_TOL
+    slopes = (whiten @ dirs)[:, separable]
+    weak: dict[str, float] = {}
+    for name in dict.fromkeys(src.tolist()):
+        if name in confounded:
+            continue
+        _, sv, vt = np.linalg.svd(slopes[src == name], full_matrices=False)
+        basis = vt[sv > _RANK_TOL * max(float(np.max(sv, initial=0.0)), _EPS)]
+        if basis.shape[0] == 0:
+            continue
+        inflation = float(np.linalg.eigvalsh((basis / ratios[separable]) @ basis.T)[-1])
+        if 1.0 / inflation < _WEAK_SEPARATION_FRAC:
+            weak[name] = 1.0 / inflation
+    return confounded, weak, int(np.sum(keep))
+
+
 def check_site_confounding(
     within: np.ndarray,
     total: np.ndarray,
     sources: Sequence[str],
     site_within_ss: Mapping[str, np.ndarray],
     *,
+    within_dof: int,
     on_confounded: ConfoundedMode = "error",
 ) -> list[str]:
     """Test whether each covariate can be separated from site, using cross-products only.
@@ -485,6 +522,9 @@ def check_site_confounding(
         Source covariate of each encoded column.
     site_within_ss : Mapping[str, ndarray]
         Within-site sum of squares of each encoded column, used to name the sites in messages.
+    within_dof : int
+        Rows minus the rank of the site design. If the covariates have more independent columns, each
+        covariate is tested alone, and a message says so.
     on_confounded : {"error", "warn"}, default="error"
         Response to a covariate that is completely confounded with site.
 
@@ -508,18 +548,28 @@ def check_site_confounding(
     t_std = total[np.ix_(varies, varies)] * scaling
     w_std = within[np.ix_(varies, varies)] * scaling
 
-    # Complete confounding: a combination of covariates that varies overall but not within site.
-    # Combinations matter: a level split across dummies can be lost when no single dummy is.
-    eigvals, eigvecs = np.linalg.eigh(0.5 * (t_std + t_std.T))
-    keep = eigvals > _RANK_TOL * float(eigvals[-1])
-    whiten = eigvecs[:, keep] / np.sqrt(eigvals[keep])
-    ratios, dirs = np.linalg.eigh(whiten.T @ (0.5 * (w_std + w_std.T)) @ whiten)
-    lost = np.abs(whiten @ dirs[:, ratios < _CONFOUNDED_TOL])
+    confounded, weak, rank = _site_separability(w_std, t_std, src)
     messages: list[str] = []
-    confounded: list[str] = []
-    if lost.shape[1] > 0:
-        loads = np.max(lost / np.max(lost, axis=0, keepdims=True), axis=1)
-        confounded = list(dict.fromkeys(src[loads > 1e-4].tolist()))
+    if rank > within_dof:
+        # With more columns than within-site degrees of freedom, some combination always has no
+        # within-site variance. The joint test then says nothing about site, so test each covariate.
+        confounded, weak = [], {}
+        for name in dict.fromkeys(src.tolist()):
+            block = np.ix_(src == name, src == name)
+            lost, block_weak, block_rank = _site_separability(w_std[block], t_std[block], src[src == name])
+            if block_rank > within_dof:
+                constant = np.trace(w_std[block]) <= _CONFOUNDED_TOL * np.trace(t_std[block])
+                lost, block_weak = [name] if constant else [], {}
+            confounded += lost
+            weak |= block_weak
+        messages.append(
+            f"Too few rows to test all covariates together for confounding with site: the covariates "
+            f"have {rank} independent encoded columns, and {within_dof} degrees of freedom remain "
+            f"within sites. Each covariate was tested alone. The ridge penalty limits the estimated "
+            f"effects; use fewer covariates or more rows."
+        )
+
+    if confounded:
         is_conf = np.isin(np.asarray(sources, dtype=object), confounded) & varies
         const_sites = [
             s
@@ -539,24 +589,6 @@ def check_site_confounding(
                 f"{msg} Remove these covariates or sites, or pass on_confounded='warn' to continue."
             )
         messages.append(msg)
-
-    # Partial confounding: for each source covariate, the largest factor by which site inflates the
-    # variance of any combination of its slopes. The inverse factor is the share of variance that is
-    # independent of site. Single columns are not enough: the other columns of a spline basis
-    # already explain most of the between-site variation of each one.
-    separable = ratios >= _CONFOUNDED_TOL
-    slopes = (whiten @ dirs)[:, separable]
-    weak: dict[str, float] = {}
-    for name in dict.fromkeys(src.tolist()):
-        if name in confounded:
-            continue
-        _, sv, vt = np.linalg.svd(slopes[src == name], full_matrices=False)
-        basis = vt[sv > _RANK_TOL * max(float(np.max(sv, initial=0.0)), _EPS)]
-        if basis.shape[0] == 0:
-            continue
-        inflation = float(np.linalg.eigvalsh((basis / ratios[separable]) @ basis.T)[-1])
-        if 1.0 / inflation < _WEAK_SEPARATION_FRAC:
-            weak[name] = 1.0 / inflation
     if weak:
         detail = ", ".join(f"{name!r} ({f:.1%})" for name, f in weak.items())
         messages.append(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pickle
 import warnings
 from pathlib import Path
 from typing import Any
@@ -338,3 +339,73 @@ def test_joblib_model_from_an_earlier_version_asks_for_a_refit(tmp_path: Path, m
     harm.save(tmp_path / "old.joblib")
     with pytest.raises(ValueError, match="Refit the model"):
         TohoHarmonizer.load(tmp_path / "old.joblib")
+
+
+def test_sites_mapping_can_omit_a_skipped_batch_column() -> None:
+    df = _cohort({s: ["HC", "PT"] * 30 for s in "ABC"})
+    df["coil"] = np.tile(["c8", "c8", "c32", "c32"], len(df) // 4)
+    df.loc[df["coil"] == "c8", FCOLS] = 2.0 * df.loc[df["coil"] == "c8", FCOLS] + 2.0
+    harm = _model(
+        site_col=["coil", "site_id"], multibatch_strategy="sequential", batch_min_eta2=0.03
+    ).fit(df)
+    assert harm.batch_skipped_ == ["site_id"]
+    out = harm.transform(df, sites={"coil": df["coil"].to_numpy()})
+    np.testing.assert_array_equal(out[FCOLS], harm.transform(df)[FCOLS])
+
+
+def test_more_covariates_than_within_site_rows_warns_and_fits() -> None:
+    rng = np.random.default_rng(0)
+    x, sites = rng.normal(size=(30, 4)), np.repeat(["A", "B", "C"], 10)
+    covars = rng.normal(size=(30, 28))
+    with pytest.warns(TohoRegimeWarning, match="Too few rows.* 28 independent.* 27 degrees"):
+        harm = TohoHarmonizer(quantile_pre=False).fit(x, sites=sites, covars=covars)
+    assert not any("completely confounded" in w for w in harm.fit_warnings_)
+
+    # A covariate that is constant within each site is still rejected, and it is the only one named
+    df = pd.DataFrame(x, columns=FCOLS).assign(site_id=sites, dx=np.where(sites == "A", "HC", "PT"))
+    names = [f"c{j}" for j in range(28)]
+    df = pd.concat([df, pd.DataFrame(covars, columns=names)], axis=1)
+    kwargs: dict[str, Any] = {"feature_cols": FCOLS, "covar_cols": ["dx", *names], "quantile_pre": False}
+    with pytest.raises(ValueError, match=r"^Covariates \['dx'\] are completely confounded"):
+        TohoHarmonizer(**kwargs).fit(df)
+    tables = {s: g for s, g in df.groupby("site_id")}
+    with pytest.raises(ValueError, match=r"^Covariates \['dx'\] are completely confounded"):
+        TohoHarmonizer.fit_federated(tables, **kwargs)
+    with pytest.warns(TohoRegimeWarning, match="Too few rows"):
+        TohoHarmonizer.fit_federated(tables, **{**kwargs, "covar_cols": names})
+
+
+def test_many_level_category_with_few_rows() -> None:
+    df = _cohort({"A": ["HC"] * 8, "B": ["HC"] * 8})
+    df["dx"] = [f"level_{i}" for i in range(16)]
+    with pytest.warns(TohoRegimeWarning, match="Too few rows"):
+        _model(covar_cols=["dx"]).fit(df)
+
+
+@pytest.mark.parametrize("reference_site", [None, "Hosp_Big1"])
+def test_site_scoped_model_after_the_quantile_stage_skips_a_site(
+    reference_site: str | None, tmp_path: Path
+) -> None:
+    df = _cohort({"Hosp_Big1": ["HC"] * 80, "Hosp_Big2": ["HC"] * 80, "Hosp_Tiny": ["HC"] * 8})
+    df[FCOLS] = np.exp(df[FCOLS])
+    harm = _model(covar_cols=["age"], quantile_pre="auto", reference_site=reference_site).fit(df)
+    assert harm.quantile_map_ is not None and harm.quantile_map_.skipped_sites_ == ["Hosp_Tiny"]
+    hospitals = {"Hosp_Big1", "Hosp_Big2", "Hosp_Tiny"}
+    for site in hospitals:
+        scoped = extract_site_harmonizer(harm, site)
+        assert scoped.quantile_map_ is not None
+        assert set(scoped.quantile_map_.site_knots_) <= {site}
+        scoped.save(tmp_path / "s.toho")
+        for payload in (
+            pickle.dumps(scoped),
+            np.load(tmp_path / "s.toho")["__toho_meta_json__"].tobytes(),
+        ):
+            assert [h for h in hospitals - {site} if h.encode() in payload] == []
+        rows = df[df["site_id"] == site]
+        want = harm.transform(rows)
+        for model in (scoped, TohoHarmonizer.load(tmp_path / "s.toho")):
+            got = model.transform(rows)
+            np.testing.assert_array_equal(got[FCOLS], want[FCOLS])
+            np.testing.assert_allclose(
+                model.inverse_transform(got)[FCOLS], harm.inverse_transform(want)[FCOLS], atol=1e-12
+            )

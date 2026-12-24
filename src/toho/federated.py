@@ -1040,7 +1040,8 @@ def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHar
     """Return a privacy-scoped copy of `harmonizer` containing only `site_id`'s transport parameters.
 
     Prevents participating hospitals from inspecting other sites' means, covariances, quantile
-    knots, Monge-Brenier maps, or fit warnings while preserving exact `transform()`,
+    knots, Monge-Brenier maps, or fit warnings, and removes the name of another site that was the
+    `reference_site`. Preserves exact `transform()`,
     `inverse_transform()`, and `.toho` serialization for `site_id`.
     """
     harmonizer._check_is_fitted()
@@ -1052,6 +1053,8 @@ def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHar
 
     scoped = copy.deepcopy(harmonizer)
     scoped.site_counts_ = {s_key: scoped.site_counts_[s_key]}
+    if scoped.reference_site != s_key:
+        scoped.reference_site = None
     assert scoped.bw_map_ is not None
     bw = scoped.bw_map_
     bw.site_means_ = {s_key: bw.site_means_[s_key]}
@@ -1065,10 +1068,13 @@ def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHar
 
     if scoped.quantile_map_ is not None:
         qm = scoped.quantile_map_
-        if s_key in qm.site_knots_:
-            qm.site_knots_ = {s_key: qm.site_knots_[s_key]}
-            qm.site_counts_ = {s_key: qm.site_counts_[s_key]}
-            qm.effective_shrinkage_weights_ = {s_key: qm.effective_shrinkage_weights_[s_key]}
+        # The quantile stage can skip small sites, and a skipped site has no entry of its own
+        qm.site_knots_ = {s: v for s, v in qm.site_knots_.items() if s == s_key}
+        qm.site_counts_ = {s: v for s, v in qm.site_counts_.items() if s == s_key}
+        qm.effective_shrinkage_weights_ = {
+            s: v for s, v in qm.effective_shrinkage_weights_.items() if s == s_key
+        }
+        qm.skipped_sites_ = [s for s in qm.skipped_sites_ if s == s_key]
         if qm.reference_site is not None and qm.reference_site != s_key:
             qm.reference_site = None
 
@@ -1108,6 +1114,7 @@ def _check_round1_confounding(
         total * scaling,
         sources,
         {s: ss * inv_sd**2 for s, ss in site_ss.items()},
+        within_dof=sum(st.n_samples for st in round1_stats) - len(round1_stats),
         on_confounded=on_confounded,
     )
 
