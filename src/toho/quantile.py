@@ -29,6 +29,23 @@ def _enforce_strictly_increasing(knots: np.ndarray) -> np.ndarray:
     return out
 
 
+def _shrink_knots(knots: np.ndarray, toward: np.ndarray, weight: float) -> np.ndarray:
+    """Shrink the shape and the spread of the knots of one site. The mean of the knots stays.
+
+    `weight` is the share of the site. `toward` supplies the rest. The spread is shrunk on the log
+    scale, so that the noisy spread of a small site cannot give an extreme tail slope.
+    """
+    t_mu = np.mean(toward, axis=0, keepdims=True)
+    t_sd = np.std(toward, axis=0, keepdims=True)
+    t_sd = np.where(t_sd > _EPS, t_sd, 1.0)
+    k_mu = np.mean(knots, axis=0, keepdims=True)
+    k_sd = np.std(knots, axis=0, keepdims=True)
+    k_sd = np.where(k_sd > _EPS, k_sd, 1.0)
+    shape = weight * ((knots - k_mu) / k_sd) + (1.0 - weight) * ((toward - t_mu) / t_sd)
+    spread = np.exp(weight * np.log(k_sd) + (1.0 - weight) * np.log(t_sd))
+    return _enforce_strictly_increasing(k_mu + spread * shape)
+
+
 @dataclass(frozen=True)
 class QuantileRule:
     """Decision on the quantile stage from the site sizes, before the skewness is known."""
@@ -110,10 +127,10 @@ def max_skew_excess(site_stats: Iterable[tuple[int, float]], *, min_site_n: int 
 class QuantileBarycenterMap:
     """Per-site monotone piecewise-linear quantile transport onto a barycenter or reference site.
 
-    When `shrinkage_n0 > 0`, shrinks each site's standardized nonlinear quantile shape toward
-    the target barycenter shape by `w_s = n_s / (n_s + shrinkage_n0)` while preserving knot
-    location and scale `(k_mu, k_sd)`. As `n_s << shrinkage_n0` the map collapses smoothly to a
-    pure affine transform; as `n_s >> shrinkage_n0` it converges to exact empirical 1D W1 transport.
+    When `shrinkage_n0 > 0`, shrinks the shape and the spread of each site's quantile knots toward
+    those of the barycenter by `w_s = n_s / (n_s + shrinkage_n0)`. The mean of the knots stays. As
+    `n_s << shrinkage_n0` the map collapses smoothly to a shift; as `n_s >> shrinkage_n0` it
+    converges to exact empirical 1D W1 transport.
 
     Parameters
     ----------
@@ -204,24 +221,10 @@ class QuantileBarycenterMap:
 
         shrink_weights: dict[str, float] = {}
         if self.shrinkage_n0 > 0.0:
-            b_mu = np.mean(bary_knots, axis=0, keepdims=True)
-            b_sd = np.std(bary_knots, axis=0, keepdims=True)
-            b_sd = np.where(b_sd > _EPS, b_sd, 1.0)
-            b_shape = (bary_knots - b_mu) / b_sd
-            for s in list(out_knots.keys()):
-                n_s_f = float(site_counts[s])
-                w_s = n_s_f / (n_s_f + self.shrinkage_n0)
-                shrink_weights[s] = w_s
-                kn = out_knots[s]
-                k_mu = np.mean(kn, axis=0, keepdims=True)
-                k_sd = np.std(kn, axis=0, keepdims=True)
-                k_sd = np.where(k_sd > _EPS, k_sd, 1.0)
-                s_shape = (kn - k_mu) / k_sd
-                shrunk_shape = w_s * s_shape + (1.0 - w_s) * b_shape
-                # Also shrink noisy small-N knot spread on log-scale so tiny sites cannot explode tail_slope
-                eff_sd = np.exp(w_s * np.log(k_sd) + (1.0 - w_s) * np.log(b_sd))
-                kn_new = k_mu + eff_sd * shrunk_shape
-                out_knots[s] = _enforce_strictly_increasing(kn_new)
+            for s in out_knots:
+                n_s = float(site_counts[s])
+                shrink_weights[s] = n_s / (n_s + self.shrinkage_n0)
+                out_knots[s] = _shrink_knots(out_knots[s], bary_knots, shrink_weights[s])
         else:
             for s in out_knots:
                 shrink_weights[s] = 1.0
@@ -265,22 +268,11 @@ class QuantileBarycenterMap:
         q_grid = np.linspace(0.01, 0.99, self.n_quantiles, dtype=np.float64)
         kn = _enforce_strictly_increasing(np.quantile(arr, q_grid, axis=0))
 
+        w_s = 1.0
         if self.shrinkage_n0 > 0.0:
-            t_mu = np.mean(self.target_knots_, axis=0, keepdims=True)
-            t_sd = np.std(self.target_knots_, axis=0, keepdims=True)
-            t_sd = np.where(t_sd > _EPS, t_sd, 1.0)
-            t_shape = (self.target_knots_ - t_mu) / t_sd
-
-            k_mu = np.mean(kn, axis=0, keepdims=True)
-            k_sd = np.std(kn, axis=0, keepdims=True)
-            k_sd = np.where(k_sd > _EPS, k_sd, 1.0)
-            s_shape = (kn - k_mu) / k_sd
-
+            # The barycenter is not stored. With a reference site, the target is that site instead.
             w_s = float(n_s) / (float(n_s) + self.shrinkage_n0)
-            shrunk_shape = w_s * s_shape + (1.0 - w_s) * t_shape
-            kn = _enforce_strictly_increasing(k_mu + k_sd * shrunk_shape)
-        else:
-            w_s = 1.0
+            kn = _shrink_knots(kn, self.target_knots_, w_s)
 
         self.site_knots_[s_key] = kn
         self.site_counts_[s_key] = n_s
