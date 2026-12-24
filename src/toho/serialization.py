@@ -178,7 +178,7 @@ def model_to_state(
 
     dom_meta, dom_arrays = model.domain_link_.to_state()
     arrays: dict[str, np.ndarray] = {f"{prefix}{k}": v for k, v in dom_arrays.items()}
-    if model.is_multibatch_ and model.multibatch_topology_ != "nested_hierarchical":
+    if model._has_batch_steps:
         stage_metas: list[dict[str, Any]] = []
         for idx, st in enumerate(model.batch_stages_):
             st_prefix = f"{prefix}stage_{idx}__"
@@ -338,7 +338,7 @@ def model_from_state(
     ]
     obj.fit_warnings_ = list(fitted["fit_warnings_"])
 
-    if obj.is_multibatch_ and obj.multibatch_topology_ != "nested_hierarchical":
+    if obj._has_batch_steps:
         obj.batch_stages_ = [
             model_from_state(cls, st_meta, arrays, prefix=f"{prefix}stage_{idx}__")
             for idx, st_meta in enumerate(meta.get("batch_stages", []))
