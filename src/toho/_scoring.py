@@ -65,8 +65,12 @@ def class_splits(
     if groups is None:
         skf = StratifiedKFold(n_splits=eff_splits, shuffle=True, random_state=random_state)
         return list(skf.split(x_unused, y))
-    sgkf = StratifiedGroupKFold(n_splits=eff_splits, shuffle=True, random_state=random_state)
-    splits = [(tr, te) for tr, te in sgkf.split(x_unused, y, groups) if len(te) > 0]
+    # With shuffle=True, scikit-learn 1.7 and earlier do not stratify correctly. A random order of
+    # the subject codes gives the same randomness, because the splitter breaks ties by code.
+    codes = np.unique(groups, return_inverse=True)[1]
+    codes = np.random.default_rng(random_state).permutation(int(np.max(codes)) + 1)[codes]
+    sgkf = StratifiedGroupKFold(n_splits=eff_splits)
+    splits = [(tr, te) for tr, te in sgkf.split(x_unused, y, codes) if len(te) > 0]
     if any(len(np.unique(y[tr])) < n_classes for tr, _ in splits):
         return None
     return splits

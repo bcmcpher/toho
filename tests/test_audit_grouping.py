@@ -85,6 +85,15 @@ def test_split_keeps_subjects_together_and_covers_all_rows() -> None:
     np.testing.assert_array_equal(np.sort(np.concatenate([te for _, te in splits])), np.arange(len(df)))
 
 
+def test_each_training_fold_has_a_site_with_the_minimum_number_of_subjects() -> None:
+    # Shuffled StratifiedGroupKFold fails here for some seeds in scikit-learn 1.7 and earlier.
+    for seed in range(60):
+        rng = np.random.default_rng(seed)
+        subjects = np.repeat(np.arange(83), rng.integers(1, 4, size=83))
+        y = rng.permutation(np.repeat([0, 1, 2], [3, 40, 40]))[subjects]
+        assert class_splits(y, groups=subjects, min_count=3, random_state=seed) is not None
+
+
 def test_too_few_subjects_gives_none_and_a_warning() -> None:
     df = _repeated_measures(4, n_subjects=9, n_sites=2)
     few = df["subject_id"].isin(["P0", "P1"])
