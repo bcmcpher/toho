@@ -42,7 +42,13 @@ import pandas as pd
 from sklearn.covariance import LedoitWolf
 from sklearn.preprocessing import SplineTransformer
 
-from toho.covariates import CovariateDesignEncoder, _eval_bspline_linear_extrap, _is_categorical_series
+from toho.covariates import (
+    ConfoundedMode,
+    CovariateDesignEncoder,
+    _eval_bspline_linear_extrap,
+    _is_categorical_series,
+    check_site_confounding,
+)
 from toho.quantile import QuantileBarycenterMap, _enforce_strictly_increasing
 from toho.transport import (
     BuresWassersteinMap,
@@ -180,9 +186,11 @@ class SiteRound1Stats:
     n_samples: int
     sum_x: np.ndarray
     sum_x2: np.ndarray
-    sum_c_raw: np.ndarray | None = None
-    ctc_raw: np.ndarray | None = None
-    ctx_raw: np.ndarray | None = None
+    # Cross-products are centered on the site mean. Uncentered ones lose all precision when the mean
+    # of a covariate is large relative to its spread.
+    mean_c: np.ndarray | None = None
+    ctc_centered: np.ndarray | None = None
+    ctx_centered: np.ndarray | None = None
 
     def to_bytes(self) -> bytes:
         """Serialize Round-1 sufficient statistics to pickle-free compressed `.npz` bytes."""
@@ -190,16 +198,20 @@ class SiteRound1Stats:
             "kind": "SiteRound1Stats",
             "site_id": self.site_id,
             "n_samples": self.n_samples,
-            "has_covars": self.sum_c_raw is not None,
+            "has_covars": self.mean_c is not None,
         }
         arrays: dict[str, np.ndarray] = {
             "sum_x": self.sum_x,
             "sum_x2": self.sum_x2,
         }
-        if self.sum_c_raw is not None and self.ctc_raw is not None and self.ctx_raw is not None:
-            arrays["sum_c_raw"] = self.sum_c_raw
-            arrays["ctc_raw"] = self.ctc_raw
-            arrays["ctx_raw"] = self.ctx_raw
+        if (
+            self.mean_c is not None
+            and self.ctc_centered is not None
+            and self.ctx_centered is not None
+        ):
+            arrays["mean_c"] = self.mean_c
+            arrays["ctc_centered"] = self.ctc_centered
+            arrays["ctx_centered"] = self.ctx_centered
         return _serialize_stats_npz(meta, arrays)
 
     def save(self, path: str | Path) -> Path:
@@ -219,9 +231,9 @@ class SiteRound1Stats:
             n_samples=int(meta["n_samples"]),
             sum_x=np.asarray(arrays["sum_x"], dtype=np.float64),
             sum_x2=np.asarray(arrays["sum_x2"], dtype=np.float64),
-            sum_c_raw=np.asarray(arrays["sum_c_raw"], dtype=np.float64) if has_c else None,
-            ctc_raw=np.asarray(arrays["ctc_raw"], dtype=np.float64) if has_c else None,
-            ctx_raw=np.asarray(arrays["ctx_raw"], dtype=np.float64) if has_c else None,
+            mean_c=np.asarray(arrays["mean_c"], dtype=np.float64) if has_c else None,
+            ctc_centered=np.asarray(arrays["ctc_centered"], dtype=np.float64) if has_c else None,
+            ctx_centered=np.asarray(arrays["ctx_centered"], dtype=np.float64) if has_c else None,
         )
 
 
@@ -401,14 +413,7 @@ def compute_site_schema_stats(
         if missing_f:
             raise ValueError(f"Site {site_id!r} missing feature_cols: {missing_f}")
     else:
-        excluded = {site_col, *cov_list, *sp_list}
-        fcols = [
-            str(c)
-            for c in df.columns
-            if str(c) not in excluded and pd.api.types.is_numeric_dtype(df[c].dtype)
-        ]
-        if not fcols:
-            raise ValueError(f"Site {site_id!r} could not auto-detect numeric feature columns.")
+        raise ValueError("feature_cols is required when a site table is a DataFrame.")
 
     sp_set = set(sp_list)
     numeric_cols: list[str] = []
@@ -491,6 +496,8 @@ def build_shared_covariate_template(
         all_vals = sorted({v for st in schema_stats for v in st.cat_values.get(col, [])})
         kept = all_vals[1:] if len(all_vals) > 1 else []
         enc.cat_categories_[col] = kept
+        if all_vals:
+            enc.cat_reference_[col] = all_vals[0]
         n_cat_cols += len(kept)
     if n_cat_cols > 0:
         enc.cat_mean_ = np.zeros(n_cat_cols, dtype=np.float64)
@@ -606,15 +613,40 @@ def compute_site_round1_stats(
     if not np.all(np.isfinite(c_arr)):
         raise ValueError(f"Site {site_id!r} covariates contain NaN or Inf values.")
 
+    mean_c = np.mean(c_arr, axis=0)
+    mean_c = mean_c + np.mean(c_arr - mean_c, axis=0)  # second pass removes summation error
+    c_centered = c_arr - mean_c
     return SiteRound1Stats(
         site_id=str(site_id),
         n_samples=n_s,
         sum_x=sum_x,
         sum_x2=sum_x2,
-        sum_c_raw=np.sum(c_arr, axis=0),
-        ctc_raw=c_arr.T @ c_arr,
-        ctx_raw=c_arr.T @ x_arr,
+        mean_c=mean_c,
+        ctc_centered=c_centered.T @ c_centered,
+        ctx_centered=c_centered.T @ x_arr,
     )
+
+
+def _pool_covariate_moments(
+    round1_stats: Sequence[SiteRound1Stats],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the pooled covariate mean, and the within-site and total centered cross-products."""
+    origin = round1_stats[0].mean_c
+    assert origin is not None
+    n_tot = float(sum(st.n_samples for st in round1_stats))
+    shift = np.zeros_like(origin)
+    for st in round1_stats:
+        assert st.mean_c is not None
+        shift += st.n_samples * (st.mean_c - origin)
+    cov_mean = origin + shift / n_tot
+    within = np.zeros((len(origin), len(origin)), dtype=np.float64)
+    between = np.zeros_like(within)
+    for st in round1_stats:
+        assert st.mean_c is not None and st.ctc_centered is not None
+        dev = st.mean_c - cov_mean
+        within += st.ctc_centered
+        between += st.n_samples * np.outer(dev, dev)
+    return (cov_mean, within, within + between)
 
 
 def aggregate_round1_stats(
@@ -625,7 +657,7 @@ def aggregate_round1_stats(
 ) -> Round1Aggregate:
     """Solve exact pooled biological covariate slopes `beta` and residual scaling from Round-1 stats.
 
-    Algebraically transforms raw per-site cross-products into exact globally standardized
+    Algebraically transforms site-centered cross-products into exact globally standardized
     covariate cross-products and solves `[Site_OH | C_std] theta = X` identically to pooled
     `fit_covariate_and_site_effects()`.
 
@@ -655,7 +687,7 @@ def aggregate_round1_stats(
     p = int(ordered[0].sum_x.shape[0])
     site_counts = {st.site_id: st.n_samples for st in ordered}
 
-    has_c = ordered[0].sum_c_raw is not None
+    has_c = ordered[0].mean_c is not None
     if not has_c:
         site_ints = {st.site_id: st.sum_x / float(st.n_samples) for st in ordered}
         sum_r = sum((st.sum_x for st in ordered), np.zeros(p, dtype=np.float64))
@@ -674,17 +706,9 @@ def aggregate_round1_stats(
             site_counts=site_counts,
         )
 
-    assert ordered[0].sum_c_raw is not None and ordered[0].ctc_raw is not None
-    n_c = int(ordered[0].sum_c_raw.shape[0])
-    sum_c_tot = np.zeros(n_c, dtype=np.float64)
-    sum_c2_tot = np.zeros(n_c, dtype=np.float64)
-    for st in ordered:
-        assert st.sum_c_raw is not None and st.ctc_raw is not None
-        sum_c_tot += st.sum_c_raw
-        sum_c2_tot += np.diag(st.ctc_raw)
-
-    cov_mean = sum_c_tot / n_tot_f
-    cov_var = np.maximum(sum_c2_tot / n_tot_f - cov_mean**2, 0.0)
+    cov_mean, _, ctc_tot = _pool_covariate_moments(ordered)
+    n_c = int(cov_mean.shape[0])
+    cov_var = np.diag(ctc_tot) / n_tot_f
     cov_sd = np.sqrt(cov_var)
     cov_scale = np.where(cov_sd > _EPS, cov_sd, 1.0)
     inv_sc = 1.0 / cov_scale
@@ -692,31 +716,24 @@ def aggregate_round1_stats(
     # Assemble exact global Gram matrix for [Site_OH | C_std] and RHS [Site_OH | C_std]^T X
     gram = np.zeros((n_s + n_c, n_s + n_c), dtype=np.float64)
     rhs = np.zeros((n_s + n_c, p), dtype=np.float64)
-    ctc_std_tot = np.zeros((n_c, n_c), dtype=np.float64)
+    ctc_std_tot = ctc_tot * np.outer(inv_sc, inv_sc)
     ctx_std_tot = np.zeros((n_c, p), dtype=np.float64)
     sum_c_std_tot = np.zeros(n_c, dtype=np.float64)
     sum_x_tot = np.zeros(p, dtype=np.float64)
     sum_x2_tot = np.zeros(p, dtype=np.float64)
 
     for i, st in enumerate(ordered):
-        assert st.sum_c_raw is not None and st.ctc_raw is not None and st.ctx_raw is not None
+        assert st.mean_c is not None and st.ctx_centered is not None
         ns_f = float(st.n_samples)
-        sum_c_std = (st.sum_c_raw - ns_f * cov_mean) * inv_sc
-        ctc_centered = (
-            st.ctc_raw
-            - np.outer(cov_mean, st.sum_c_raw)
-            - np.outer(st.sum_c_raw, cov_mean)
-            + ns_f * np.outer(cov_mean, cov_mean)
-        )
-        ctc_std = ctc_centered * np.outer(inv_sc, inv_sc)
-        ctx_std = (st.ctx_raw - np.outer(cov_mean, st.sum_x)) * inv_sc[:, None]
+        dev = st.mean_c - cov_mean
+        sum_c_std = ns_f * dev * inv_sc
+        ctx_std = (st.ctx_centered + np.outer(dev, st.sum_x)) * inv_sc[:, None]
 
         gram[i, i] = ns_f + 1e-10
         gram[i, n_s:] = sum_c_std
         gram[n_s:, i] = sum_c_std
         rhs[i, :] = st.sum_x
 
-        ctc_std_tot += ctc_std
         ctx_std_tot += ctx_std
         sum_c_std_tot += sum_c_std
         sum_x_tot += st.sum_x
@@ -1023,18 +1040,34 @@ def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHar
     """Return a privacy-scoped copy of `harmonizer` containing only `site_id`'s transport parameters.
 
     Prevents participating hospitals from inspecting other sites' means, covariances, quantile
-    knots, or Monge-Brenier maps while preserving exact `transform()`, `inverse_transform()`,
-    and `.toho` serialization for `site_id`.
+    knots, Monge-Brenier maps, or fit warnings, and removes the name of another site that was the
+    `reference_site`. Preserves exact `transform()`,
+    `inverse_transform()`, and `.toho` serialization for `site_id`.
+
+    Raises `ValueError` for a nested or longitudinal model. Those hold the statistics of other parent
+    batches, or the IDs and effects of subjects at other sites, which this function cannot remove.
     """
     harmonizer._check_is_fitted()
     if harmonizer.bw_map_ is None:
         raise ValueError("extract_site_harmonizer requires a single-site fitted TohoHarmonizer.")
+    if harmonizer.parent_cols_:
+        raise ValueError(
+            "extract_site_harmonizer does not support nested site columns: the export would contain "
+            f"the statistics of every level of {harmonizer.parent_cols_}."
+        )
+    if harmonizer.lme_ is not None:
+        raise ValueError(
+            "extract_site_harmonizer does not support a model fitted with subject_col: the export "
+            "would contain the subject IDs and subject effects of every site."
+        )
     s_key = str(site_id)
     if s_key not in harmonizer.bw_map_.site_maps_:
         raise ValueError(f"Site {s_key!r} is not present in this TohoHarmonizer.")
 
     scoped = copy.deepcopy(harmonizer)
     scoped.site_counts_ = {s_key: scoped.site_counts_[s_key]}
+    if scoped.reference_site != s_key:
+        scoped.reference_site = None
     assert scoped.bw_map_ is not None
     bw = scoped.bw_map_
     bw.site_means_ = {s_key: bw.site_means_[s_key]}
@@ -1048,10 +1081,13 @@ def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHar
 
     if scoped.quantile_map_ is not None:
         qm = scoped.quantile_map_
-        if s_key in qm.site_knots_:
-            qm.site_knots_ = {s_key: qm.site_knots_[s_key]}
-            qm.site_counts_ = {s_key: qm.site_counts_[s_key]}
-            qm.effective_shrinkage_weights_ = {s_key: qm.effective_shrinkage_weights_[s_key]}
+        # The quantile stage can skip small sites, and a skipped site has no entry of its own
+        qm.site_knots_ = {s: v for s, v in qm.site_knots_.items() if s == s_key}
+        qm.site_counts_ = {s: v for s, v in qm.site_counts_.items() if s == s_key}
+        qm.effective_shrinkage_weights_ = {
+            s: v for s, v in qm.effective_shrinkage_weights_.items() if s == s_key
+        }
+        qm.skipped_sites_ = [s for s in qm.skipped_sites_ if s == s_key]
         if qm.reference_site is not None and qm.reference_site != s_key:
             qm.reference_site = None
 
@@ -1061,7 +1097,39 @@ def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHar
             if s_key in scoped.scale_site_offsets_
             else {}
         )
+    # Fit warnings describe the pooled cohort: they name other sites and give their sample sizes
+    scoped.fit_warnings_ = []
     return scoped
+
+
+def _check_round1_confounding(
+    round1_stats: Sequence[SiteRound1Stats],
+    sources: Sequence[str],
+    *,
+    on_confounded: ConfoundedMode,
+) -> list[str]:
+    """Run `check_site_confounding()` on Round 1 cross-products, with no additional site payload."""
+    if round1_stats[0].mean_c is None:
+        return []
+    cov_mean, within, total = _pool_covariate_moments(round1_stats)
+    site_ss: dict[str, np.ndarray] = {}
+    for st in round1_stats:
+        assert st.ctc_centered is not None
+        site_ss[st.site_id] = np.diag(st.ctc_centered)
+    # Raw covariates have mixed units, and a constant column can leave rounding error of the mean
+    diag_t = np.diag(total)
+    pooled_sd = np.sqrt(diag_t / sum(st.n_samples for st in round1_stats))
+    varies = pooled_sd > np.maximum(_EPS, 64.0 * np.finfo(np.float64).eps * np.abs(cov_mean))
+    inv_sd = np.where(varies, 1.0 / np.sqrt(np.where(varies, diag_t, 1.0)), 0.0)
+    scaling = np.outer(inv_sd, inv_sd)
+    return check_site_confounding(
+        within * scaling,
+        total * scaling,
+        sources,
+        {s: ss * inv_sd**2 for s, ss in site_ss.items()},
+        within_dof=sum(st.n_samples for st in round1_stats) - len(round1_stats),
+        on_confounded=on_confounded,
+    )
 
 
 def fit_federated(
@@ -1083,6 +1151,7 @@ def fit_federated(
     barycenter_iter: int = 12,
     min_site_n: int = 5,
     return_features_only: bool = False,
+    on_confounded: ConfoundedMode = "error",
 ) -> tuple[TohoHarmonizer, FederatedFitReport]:
     """Fit an exact `TohoHarmonizer` across decentralized site tables with zero row pooling.
 
@@ -1120,6 +1189,9 @@ def fit_federated(
         Minimum sample count per site enforced as a privacy disclosure guardrail.
     return_features_only : bool, default=False
         Passed through to the constructed `TohoHarmonizer`.
+    on_confounded : {"error", "warn"}, default="error"
+        Response to a covariate that is completely confounded with site. The test uses the
+        Round 1 cross-products only.
 
     Returns
     -------
@@ -1130,6 +1202,8 @@ def fit_federated(
     from toho.domains import DomainLinkTransform
     from toho.estimator import TohoHarmonizer, TohoRegimeWarning
 
+    if on_confounded not in ("error", "warn"):
+        raise ValueError(f"on_confounded must be 'error' or 'warn'; got {on_confounded!r}.")
     if not site_tables:
         raise ValueError("site_tables must contain at least one site.")
 
@@ -1211,6 +1285,12 @@ def fit_federated(
         per_site_bytes[s] += len(st1.to_bytes())
         r1_stats.append(st1)
 
+    fit_warnings: list[str] = _check_round1_confounding(
+        r1_stats, template_enc.output_sources(), on_confounded=on_confounded
+    )
+    for conf_msg in fit_warnings:
+        warnings.warn(conf_msg, TohoRegimeWarning, stacklevel=2)
+
     r1_agg = aggregate_round1_stats(r1_stats, ridge_alpha=ridge_alpha, min_site_n=min_site_n)
     fitted_enc = _finalize_encoder_scaling(template_enc, r1_agg.cov_mean, r1_agg.cov_scale)
 
@@ -1226,7 +1306,6 @@ def fit_federated(
 
     # Resolve quantile regime guardrail
     min_n_obs = min(r1_agg.site_counts.values())
-    fit_warnings: list[str] = []
     check_auto_skew = False
     if quantile_pre == "auto":
         if min_n_obs >= int(quantile_auto_min_n):
@@ -1333,6 +1412,7 @@ def fit_federated(
         robust=False,
         domain_mode="none",
         return_features_only=return_features_only,
+        on_confounded=on_confounded,
     )
     harm.feature_cols_ = fcols
     harm.n_features_in_ = len(fcols)
@@ -1377,6 +1457,7 @@ def fit_federated(
     harm.batch_cols_ = [site_col]
     harm.batch_order_ = [site_col]
     harm.batch_skipped_ = []
+    harm.batch_skipped_levels_ = {}
     harm.batch_stages_ = []
     harm.batch_stage_cols_ = []
     harm.batch_stage_parent_cols_ = []

@@ -56,6 +56,21 @@ pipe = Pipeline([
 scores = cross_val_score(pipe, df, y, cv=5)
 ```
 
+#### Input checks
+
+`fit()` tests whether each protected covariate can be separated from site.
+
+- A covariate that varies only between sites raises an error. Harmonization would remove its effect.
+  Pass `on_confounded="warn"` to continue.
+- A covariate with less than 20% of its variance independent of site gives a `TohoRegimeWarning`.
+  A spline covariate, or a category with several levels, is judged by its least separable combination.
+- If there are too few rows to test all covariates together, `fit()` warns and tests each one alone.
+
+`transform()` warns when a site or a category was not in the training data. `feature_cols` is
+required for DataFrame input.
+
+Save models as `.toho`. A `.joblib` model from an earlier version raises an error, and you must refit it.
+
 ### 2. One-Line Pooled Table Harmonization & Diagnostics
 
 ```python

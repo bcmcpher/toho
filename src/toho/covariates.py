@@ -4,6 +4,7 @@ Provides:
 - `CovariateDesignEncoder`: strictly train-fitted encoder handling numeric columns, auto-detected
   categorical/boolean columns (reference-dropped one-hot with unseen categories ignored), cubic
   B-splines with linear boundary extrapolation, and raw 2D NumPy arrays.
+- `check_site_confounding()`: test of whether each covariate can be separated from site.
 - `fit_covariate_effects()` / `fit_covariate_and_site_effects()`: joint Ridge-OLS estimation of
   unpenalized site fixed intercepts and regularized biological slopes.
 - `fit_log_scale_effects()`: vectorized penalized Gamma-GLM Fisher scoring for `BW-OT-LS`
@@ -12,8 +13,8 @@ Provides:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -21,6 +22,11 @@ from scipy.interpolate import BSpline
 from sklearn.preprocessing import SplineTransformer
 
 _EPS = 1e-8
+_RANK_TOL = 1e-8
+_CONFOUNDED_TOL = 1e-7
+_WEAK_SEPARATION_FRAC = 0.20  # variance inflation factor of 5
+
+ConfoundedMode = Literal["error", "warn"]
 
 
 def _is_categorical_series(series: pd.Series) -> bool:
@@ -104,6 +110,7 @@ class CovariateDesignEncoder:
 
         self.cat_cols_: list[str] = []
         self.cat_categories_: dict[str, list[str]] = {}
+        self.cat_reference_: dict[str, str] = {}
         self.cat_mean_: np.ndarray | None = None
         self.cat_scale_: np.ndarray | None = None
 
@@ -124,6 +131,7 @@ class CovariateDesignEncoder:
         self.numeric_scale_ = None
         self.cat_cols_ = []
         self.cat_categories_ = {}
+        self.cat_reference_ = {}
         self.cat_mean_ = None
         self.cat_scale_ = None
         self.spline_cols_fitted_ = []
@@ -204,6 +212,7 @@ class CovariateDesignEncoder:
                 # Drop first category as reference to avoid collinearity with site intercepts
                 kept = uniq[1:] if len(uniq) > 1 else []
                 self.cat_categories_[col] = kept
+                self.cat_reference_[col] = uniq[0]
                 for cat_val in kept:
                     cat_blocks.append((vals == cat_val).astype(np.float64)[:, None])
             if cat_blocks:
@@ -345,6 +354,44 @@ class CovariateDesignEncoder:
         """Fit encoder on training data and return transformed covariate matrix."""
         return self.fit(data).transform(data)
 
+    def output_sources(self) -> list[str]:
+        """Return the source covariate of each encoded output column, in output order."""
+        if self.array_mode_:
+            return [f"covars[:, {j}]" for j in range(self.n_features_out_)]
+        out = list(self.numeric_cols_)
+        for col in self.cat_cols_:
+            out.extend([col] * len(self.cat_categories_.get(col, [])))
+        for col, knots in zip(self.spline_cols_fitted_, self.spline_knots_, strict=True):
+            out.extend([col] * (len(knots) - self.spline_degree_ - 2))
+        return out
+
+    def known_categories(self, col: str) -> set[str] | None:
+        """Return the training categories of `col`, or `None` when the reference was not recorded.
+
+        Models saved before the reference category was stored cannot tell it from an unseen one.
+        """
+        if col not in self.cat_reference_:
+            return None
+        return {self.cat_reference_[col], *self.cat_categories_.get(col, [])}
+
+    def unseen_category_counts(
+        self, data: pd.DataFrame | np.ndarray | None
+    ) -> dict[str, dict[str, int]]:
+        """Count rows per category that was absent at `fit()`, as `{column: {category: n_rows}}`."""
+        out: dict[str, dict[str, int]] = {}
+        if not isinstance(data, pd.DataFrame):
+            return out
+        for col in self.cat_cols_:
+            known = self.known_categories(col)
+            # transform() reports missing columns itself, and only if the encoder needs them
+            if known is None or col not in data.columns:
+                continue
+            counts = data[col].astype(str).value_counts()
+            unseen = {str(k): int(v) for k, v in counts.items() if str(k) not in known}
+            if unseen:
+                out[col] = dict(sorted(unseen.items()))
+        return out
+
     def to_state(self) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
         """Serialize fitted encoder into JSON-safe metadata + float64 NumPy arrays."""
         meta: dict[str, Any] = {
@@ -355,6 +402,7 @@ class CovariateDesignEncoder:
             "numeric_cols": self.numeric_cols_,
             "cat_cols": self.cat_cols_,
             "cat_categories": self.cat_categories_,
+            "cat_reference": self.cat_reference_,
             "spline_cols_fitted": self.spline_cols_fitted_,
             "spline_degree": self.spline_degree_,
             "n_features_out": self.n_features_out_,
@@ -390,6 +438,7 @@ class CovariateDesignEncoder:
         enc.numeric_cols_ = list(meta["numeric_cols"])
         enc.cat_cols_ = list(meta["cat_cols"])
         enc.cat_categories_ = {str(k): list(v) for k, v in meta["cat_categories"].items()}
+        enc.cat_reference_ = {str(k): str(v) for k, v in meta.get("cat_reference", {}).items()}
         enc.spline_cols_fitted_ = list(meta["spline_cols_fitted"])
         enc.spline_degree_ = int(meta["spline_degree"])
         enc.n_features_out_ = int(meta["n_features_out"])
@@ -408,6 +457,145 @@ class CovariateDesignEncoder:
         ]
         enc.is_fitted_ = True
         return enc
+
+
+def _site_separability(
+    within: np.ndarray, total: np.ndarray, src: np.ndarray
+) -> tuple[list[str], dict[str, float], int]:
+    """Return confounded covariates, weakly separable ones with their share, and the rank of `total`."""
+    # Complete confounding: a combination of covariates that varies overall but not within site.
+    # Combinations matter: a level split across dummies can be lost when no single dummy is.
+    eigvals, eigvecs = np.linalg.eigh(0.5 * (total + total.T))
+    keep = eigvals > _RANK_TOL * float(eigvals[-1])
+    whiten = eigvecs[:, keep] / np.sqrt(eigvals[keep])
+    ratios, dirs = np.linalg.eigh(whiten.T @ (0.5 * (within + within.T)) @ whiten)
+    lost = np.abs(whiten @ dirs[:, ratios < _CONFOUNDED_TOL])
+    confounded: list[str] = []
+    if lost.shape[1] > 0:
+        loads = np.max(lost / np.max(lost, axis=0, keepdims=True), axis=1)
+        confounded = list(dict.fromkeys(src[loads > 1e-4].tolist()))
+
+    # Partial confounding: for each source covariate, the largest factor by which site inflates the
+    # variance of any combination of its slopes. The inverse factor is the share of variance that is
+    # independent of site. Single columns are not enough: the other columns of a spline basis
+    # already explain most of the between-site variation of each one.
+    separable = ratios >= _CONFOUNDED_TOL
+    slopes = (whiten @ dirs)[:, separable]
+    weak: dict[str, float] = {}
+    for name in dict.fromkeys(src.tolist()):
+        if name in confounded:
+            continue
+        _, sv, vt = np.linalg.svd(slopes[src == name], full_matrices=False)
+        basis = vt[sv > _RANK_TOL * max(float(np.max(sv, initial=0.0)), _EPS)]
+        if basis.shape[0] == 0:
+            continue
+        inflation = float(np.linalg.eigvalsh((basis / ratios[separable]) @ basis.T)[-1])
+        if 1.0 / inflation < _WEAK_SEPARATION_FRAC:
+            weak[name] = 1.0 / inflation
+    return confounded, weak, int(np.sum(keep))
+
+
+def check_site_confounding(
+    within: np.ndarray,
+    total: np.ndarray,
+    sources: Sequence[str],
+    site_within_ss: Mapping[str, np.ndarray],
+    *,
+    within_dof: int,
+    on_confounded: ConfoundedMode = "error",
+) -> list[str]:
+    """Test whether each covariate can be separated from site, using cross-products only.
+
+    Site intercepts are unpenalized and covariate slopes are ridge-penalized. The site intercepts
+    therefore absorb any covariate effect that varies only between sites, and transport removes it.
+
+    All encoded columns of one source covariate (spline basis, category levels) are tested as one
+    block, and the block is judged by its least separable combination.
+
+    Parameters
+    ----------
+    within : ndarray of shape (K, K)
+        Cross-products of the encoded covariates after projection on site.
+    total : ndarray of shape (K, K)
+        Cross-products of the encoded covariates about their overall mean.
+    sources : Sequence[str]
+        Source covariate of each encoded column.
+    site_within_ss : Mapping[str, ndarray]
+        Within-site sum of squares of each encoded column, used to name the sites in messages.
+    within_dof : int
+        Rows minus the rank of the site design. If the covariates have more independent columns, each
+        covariate is tested alone, and a message says so.
+    on_confounded : {"error", "warn"}, default="error"
+        Response to a covariate that is completely confounded with site.
+
+    Returns
+    -------
+    list[str]
+        Warning messages for the caller to emit.
+
+    Raises
+    ------
+    ValueError
+        If a covariate is completely confounded with site and `on_confounded="error"`.
+    """
+    diag_t = np.diag(total)
+    varies = diag_t > _EPS * max(float(np.max(diag_t, initial=0.0)), _EPS)
+    if not np.any(varies):
+        return []
+    src = np.asarray(sources, dtype=object)[varies]
+    inv_sd = 1.0 / np.sqrt(diag_t[varies])
+    scaling = np.outer(inv_sd, inv_sd)
+    t_std = total[np.ix_(varies, varies)] * scaling
+    w_std = within[np.ix_(varies, varies)] * scaling
+
+    confounded, weak, rank = _site_separability(w_std, t_std, src)
+    messages: list[str] = []
+    if rank > within_dof:
+        # With more columns than within-site degrees of freedom, some combination always has no
+        # within-site variance. The joint test then says nothing about site, so test each covariate.
+        confounded, weak = [], {}
+        for name in dict.fromkeys(src.tolist()):
+            block = np.ix_(src == name, src == name)
+            lost, block_weak, block_rank = _site_separability(w_std[block], t_std[block], src[src == name])
+            if block_rank > within_dof:
+                constant = np.trace(w_std[block]) <= _CONFOUNDED_TOL * np.trace(t_std[block])
+                lost, block_weak = [name] if constant else [], {}
+            confounded += lost
+            weak |= block_weak
+        messages.append(
+            f"Too few rows to test all covariates together for confounding with site: the covariates "
+            f"have {rank} independent encoded columns, and {within_dof} degrees of freedom remain "
+            f"within sites. Each covariate was tested alone. The ridge penalty limits the estimated "
+            f"effects; use fewer covariates or more rows."
+        )
+
+    if confounded:
+        is_conf = np.isin(np.asarray(sources, dtype=object), confounded) & varies
+        const_sites = [
+            s
+            for s, ss in site_within_ss.items()
+            if np.all(ss[is_conf] <= _CONFOUNDED_TOL * diag_t[is_conf])
+        ]
+        shown = ", ".join(repr(s) for s in const_sites[:5])
+        if len(const_sites) > 5:
+            shown += f", and {len(const_sites) - 5} more"
+        where = f" They do not vary within sites: {shown}." if const_sites else ""
+        msg = (
+            f"Covariates {confounded} are completely confounded with site.{where} Their effect "
+            f"cannot be separated from the site effect, so harmonization would remove it."
+        )
+        if on_confounded == "error":
+            raise ValueError(
+                f"{msg} Remove these covariates or sites, or pass on_confounded='warn' to continue."
+            )
+        messages.append(msg)
+    if weak:
+        detail = ", ".join(f"{name!r} ({f:.1%})" for name, f in weak.items())
+        messages.append(
+            f"Covariates are strongly confounded with site. Lowest share of their variance that is "
+            f"independent of site: {detail}. Their estimated effects have high variance."
+        )
+    return messages
 
 
 def _huber_location(x: np.ndarray, *, k: float = 1.5, max_iter: int = 8) -> np.ndarray:

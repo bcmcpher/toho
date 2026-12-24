@@ -174,9 +174,8 @@ def test_serialization_bit_identical_round_trip(tmp_path: Path, suffix: str) -> 
     train_df = df.iloc[::2].reset_index(drop=True)
     test_df = df.iloc[1::2].reset_index(drop=True)
 
-    # Also test auto-detection of feature_cols (feature_cols=None)
     harm = TohoHarmonizer(
-        feature_cols=None,
+        feature_cols=fcols,
         site_col="site_id",
         covar_cols=["age", "sex"],
         spline_cols=["age"],
@@ -390,6 +389,7 @@ def test_edge_regimes_single_feature_single_site_constant_and_collinear() -> Non
             site_col="site_id",
             covar_cols=["sex"],
             quantile_pre="auto",
+            on_confounded="warn",
         ).fit(df_edge)
     out_edge = h_edge.transform(df_edge)
     assert isinstance(out_edge, pd.DataFrame)
