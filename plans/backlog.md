@@ -27,8 +27,9 @@ the item on the branch that fixes it.
 ## Messages and documentation
 
 - [x] **Warnings from `fit` point to `estimator.py`.** Fixed 2026-12-24.
-  All warnings of the package now go through `warn_user` in `_warnings.py`. It skips the frames of
-  `toho`, scikit-learn and joblib.
+  All `TohoRegimeWarning` messages now go through `warn_user` in `_warnings.py`. It skips the frames
+  of `toho`, scikit-learn and joblib. `refit_audit.py` still re-issues the warnings of other
+  packages with a fixed stack level.
 
 - [x] **The README says that `orthogonalize_nuisance=True` "guarantees zero attenuation".** Fixed 2026-12-24.
   The README, the docstrings and the slide text state the limit.
