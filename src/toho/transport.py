@@ -10,6 +10,7 @@ pickle-free serialization.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Literal
@@ -393,6 +394,12 @@ def compute_bures_wasserstein_barycenter(
     return (bary_cov, last_delta)
 
 
+_SITE_ATTRIBUTES = (
+    "site_means_", "site_covs_", "site_maps_", "site_inv_maps_", "site_counts_", "site_blend_alphas_",
+)  # fmt: skip
+_PARENT_ATTRIBUTES = ("parent_means_", "parent_covs_", "parent_maps_", "parent_inv_maps_")
+
+
 class BuresWassersteinMap:
     """Double-shrinkage Bures-Wasserstein Optimal Transport multivariate site aligner.
 
@@ -427,6 +434,7 @@ class BuresWassersteinMap:
     prior_mean_: np.ndarray | None = None
     tau2_: np.ndarray | None = None
     sigma2_: np.ndarray | None = None
+    site_parents_: Mapping[str, Sequence[str]] = {}
 
     def __init__(
         self,
@@ -475,6 +483,8 @@ class BuresWassersteinMap:
         self.parent_inv_maps_: list[dict[str, np.ndarray]] = []
         self.parent_gammas_: list[float] = []
         self.parent_mean_gammas_: list[float] = []
+        # Parent batches of each site, coarsest first; absent for a map from an earlier version
+        self.site_parents_ = {}
         self.is_fitted_: bool = False
 
     def fit(
@@ -874,6 +884,10 @@ class BuresWassersteinMap:
         self.parent_inv_maps_ = parent_inv_maps_list
         self.parent_gammas_ = parent_gammas_list
         self.parent_mean_gammas_ = parent_mean_gammas_list
+        self.site_parents_ = {
+            s: [str(level[sites_tr == s][0]) for level in parent_levels or ()]
+            for s in (uniq_sites if parent_levels else ())
+        }
         self.is_fitted_ = True
         return self
 
@@ -975,7 +989,34 @@ class BuresWassersteinMap:
         self.site_inv_maps_[s_key] = a_inv
         self.site_counts_[s_key] = n_s
         self.site_blend_alphas_[s_key] = alpha
+        if parent_keys is not None and self.parent_covs_:
+            self.site_parents_ = {**self.site_parents_, s_key: [str(k) for k in parent_keys]}
         return self
+
+    def for_site(self, site: str) -> BuresWassersteinMap:
+        """Return a copy with the statistics of one site and of its parent batches."""
+        if self.parent_maps_ and site not in self.site_parents_:
+            raise ValueError(
+                "An earlier version of toho fitted this model, so it does not record the parent batches "
+                "of each site. Refit the model."
+            )
+        out = copy.deepcopy(self)
+        parents = self.site_parents_.get(site, [])
+        out.site_parents_ = {site: parents} if parents else {}
+        for name in _SITE_ATTRIBUTES:
+            setattr(out, name, {s: v for s, v in getattr(out, name).items() if s == site})
+        for name in _PARENT_ATTRIBUTES:
+            levels = getattr(out, name)
+            setattr(
+                out,
+                name,
+                [{g: v for g, v in level.items() if g == p} for level, p in zip(levels, parents, strict=True)],
+            )
+        if out.reference_site != site:
+            out.reference_site = None
+        # With 3 sites, the exact variances and the pooled mean give the means of the two other sites
+        out.prior_mean_ = out.tau2_ = out.sigma2_ = None
+        return out
 
     def transform(
         self,
@@ -1068,6 +1109,7 @@ class BuresWassersteinMap:
             "parent_gammas": [float(g) for g in self.parent_gammas_],
             "parent_mean_gammas": [float(g) for g in self.parent_mean_gammas_],
             "parent_names": [sorted(pm.keys()) for pm in self.parent_maps_],
+            "site_parents": self.site_parents_,
         }
         arrays: dict[str, np.ndarray] = {
             "bw_target_mean": self.target_mean_,
@@ -1130,6 +1172,7 @@ class BuresWassersteinMap:
         obj.site_blend_alphas_ = {str(k): float(v) for k, v in meta["site_blend_alphas"].items()}
         obj.barycenter_delta_ = float(meta["barycenter_delta"])
 
+        obj.site_parents_ = {str(k): list(v) for k, v in meta.get("site_parents", {}).items()}
         n_pl = int(meta.get("n_parent_levels", 0))
         obj.parent_gammas_ = [float(g) for g in meta.get("parent_gammas", [])]
         obj.parent_mean_gammas_ = [float(g) for g in meta.get("parent_mean_gammas", [])]

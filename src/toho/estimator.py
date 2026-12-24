@@ -2792,6 +2792,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 np.ones(len(at_site), dtype=bool),
             )
             lme.site_effects_[str(s)] = lme.estimate_site_effect(fixed[at_site], group) - lme.intercept_
+            if subjs_cal is not None:
+                lme.add_subject_site(np.unique(subjs_cal[at_site]).tolist(), str(s))
         new_rows = self._new_subject_rows(len(x_cal), sites_cal, subjs_cal, slopes_cal, None)
         if new_rows is None:
             return (effects, None)
@@ -3123,7 +3125,22 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         obj.is_fitted_ = True
         return obj
 
-    def save(self, path: str | Path) -> Path:
+    def _longitudinal_models(self) -> list[LongitudinalLMEEffects]:
+        """Return the longitudinal model of this harmonizer and of each internal stage."""
+        own = [self.lme_] if self.lme_ is not None else []
+        return own + [lme for stage in self.batch_stages_ for lme in stage._longitudinal_models()]
+
+    def _without_subjects(self) -> TohoHarmonizer:
+        """Return a copy without subject IDs and subject effects, or `self` if there are none."""
+        if not self._longitudinal_models():
+            return self
+        out = copy.copy(self)
+        if self.lme_ is not None:
+            out.lme_ = self.lme_.without_subjects()
+        out.batch_stages_ = [stage._without_subjects() for stage in self.batch_stages_]
+        return out
+
+    def save(self, path: str | Path, *, include_subjects: bool = False) -> Path:
         """Serialize a fitted `TohoHarmonizer` to disk.
 
         By default writes a pickle-free compressed `.toho` / `.npz` archive containing UTF-8 JSON
@@ -3134,6 +3151,11 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         ----------
         path : str or Path
             Destination file path (parent directories are created automatically).
+        include_subjects : bool, default=False
+            Write the IDs and the stored effects of the training subjects of a longitudinal model.
+            Without them, the loaded model predicts the effect of a training subject from the rows in
+            the call, as for a new subject. The output is the same if the call has all training rows of
+            the subject. `load()` gives a warning for such a file.
 
         Returns
         -------
@@ -3141,16 +3163,17 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             Resolved path to the written model archive.
         """
         self._check_is_fitted()
+        model = self if include_subjects else self._without_subjects()
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
         if out_path.suffix.lower() == ".joblib":
             import joblib
 
-            joblib.dump(self, out_path)
+            joblib.dump(model, out_path)
             return out_path
 
-        meta, arrays = self._to_state(prefix="")
+        meta, arrays = model._to_state(prefix="")
         meta_bytes = np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8)
         arrays["__toho_meta_json__"] = meta_bytes
 
@@ -3173,7 +3196,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         Returns
         -------
         TohoHarmonizer
-            Reconstructed fitted harmonizer reproducing bit-identical transforms.
+            Reconstructed fitted harmonizer reproducing bit-identical transforms. If the file has no
+            subject effects, a `TohoRegimeWarning` reports it, and training subjects are treated as new.
 
         Raises
         ------
@@ -3188,6 +3212,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             loaded = joblib.load(in_path)
             if not isinstance(loaded, cls):
                 raise TypeError(f"Loaded object is {type(loaded)!r}, expected {cls.__name__}.")
+            loaded._warn_subjects_removed()
             return loaded
 
         with np.load(in_path, allow_pickle=False) as data:
@@ -3197,7 +3222,21 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             raise ValueError(f"Invalid or corrupted toho model archive {in_path}: missing metadata.")
         meta = json.loads(bytes(arrays["__toho_meta_json__"].tolist()).decode("utf-8"))
         _validate_schema_version(meta.get("schema_version"))
-        return cls._from_state(meta, arrays, prefix="")
+        model = cls._from_state(meta, arrays, prefix="")
+        model._warn_subjects_removed()
+        return model
+
+    def _warn_subjects_removed(self) -> None:
+        """Report that the loaded file holds no subject effects."""
+        if any(lme.subjects_removed_ for lme in self._longitudinal_models()):
+            # Level 3 is the caller of load()
+            warnings.warn(
+                "This model was saved without subject IDs and effects. The effect of each subject, also of "
+                "a training subject, is predicted from its rows in the call. Pass all visits of a subject "
+                "in one call. Save with include_subjects=True to keep the training effects.",
+                TohoRegimeWarning,
+                stacklevel=3,
+            )
 
     @classmethod
     def fit_federated(
@@ -3220,12 +3259,15 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         ridge_alpha: float = 1e-2,
         barycenter_iter: int = 12,
         min_site_n: int = 5,
+        min_cell_n: int = 5,
+        spline_bounds: Mapping[str, tuple[float, float]] | None = None,
         return_features_only: bool = False,
         on_confounded: ConfoundedMode = "error",
     ) -> tuple[TohoHarmonizer, FederatedFitReport]:
-        """Fit a `TohoHarmonizer` across decentralized site tables with zero subject rows shared.
+        """Fit a `TohoHarmonizer` from the summary statistics of each site. Experimental.
 
-        Convenience classmethod delegating to `toho.federated.fit_federated()`. It does not support
+        Convenience classmethod delegating to `toho.federated.fit_federated()`. The docstring of
+        `toho.federated` lists what a site sends and the remaining privacy risks. It does not support
         `fit_only_covar_cols`: do not list a prediction target in `covar_cols` or `spline_cols`.
 
         Parameters
@@ -3233,14 +3275,19 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         site_tables : Mapping[str, DataFrame or tuple[ndarray, ndarray | None]]
             Mapping from site ID to each hospital's local dataset.
         min_site_n : int, default=5
-            Minimum sample count per site enforced as a privacy disclosure guardrail.
+            Smallest number of rows of a site that sends anything.
+        min_cell_n : int, default=5
+            Smallest number of rows that a covariate column may single out, and that may lie between two
+            quantiles.
+        spline_bounds : mapping of str to (float, float), optional
+            Bounds of the spline covariates. Without them, each site sends rounded bounds.
         **kwargs
             Standard `TohoHarmonizer` hyperparameters.
 
         Returns
         -------
         tuple[TohoHarmonizer, FederatedFitReport]
-            Fitted harmonizer numerically equivalent to pooled `.fit()` plus payload/privacy report.
+            Fitted harmonizer and a report. See `toho.federated` for the relation to a pooled fit.
         """
         from toho.federated import fit_federated as _fit_federated
 
@@ -3262,6 +3309,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             ridge_alpha=ridge_alpha,
             barycenter_iter=barycenter_iter,
             min_site_n=min_site_n,
+            min_cell_n=min_cell_n,
+            spline_bounds=spline_bounds,
             return_features_only=return_features_only,
             on_confounded=on_confounded,
         )

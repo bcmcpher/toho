@@ -884,7 +884,7 @@ def build_deck() -> None:
         (
             "2-Round Federated BW-OT", C_BIO, C_CARD_BIO,
             [
-                [r("fit_federated()", C_BIO, True, 10.4, FONT_CODE), r(" shares only aggregate moments across hospital firewalls (min_site_n guardrail) — ", C_BODY, False, 10.9), r("bit-identical", C_BIO, True, 10.9), r(" to pooled BW-OT.", C_BODY, False, 10.9)],
+                [r("fit_federated()", C_BIO, True, 10.4, FONT_CODE), r(" (experimental) sends per-site statistics, with limits on small groups — ", C_BODY, False, 10.9), r("equal", C_BIO, True, 10.9), r(" to a non-robust pooled fit.", C_BODY, False, 10.9)],
             ],
         ),
     ]
@@ -932,11 +932,11 @@ def build_deck() -> None:
             ],
         ),
         (
-            "WORKFLOW C  (MULTI-HOSPITAL PRIVACY)", "Exact 2-Round Federated Harmonization", C_BIO, C_CARD_BIO,
+            "WORKFLOW C  (MULTI-HOSPITAL, EXPERIMENTAL)", "2-Round Federated Harmonization", C_BIO, C_CARD_BIO,
             [
                 [r("When to use: ", C_INK, True), r("Hospitals cannot merge raw subject rows into a central DataFrame.", C_BODY)],
-                [r("How it works: ", C_INK, True), r("Each site sends only aggregate moments (n ≥ min_site_n) via ", C_BODY), r("fit_federated()", C_BIO, True, 10.6, FONT_CODE), r(".", C_BODY)],
-                [r("Guarantee: ", C_INK, True), r("Produces the ", C_BODY), r("exact same Barycenter & maps", C_BIO, True), r(" (max diff < 1e-6) as pooled BW-OT.", C_BODY)],
+                [r("How it works: ", C_INK, True), r("Each site sends summary statistics (n ≥ min_site_n) via ", C_BODY), r("fit_federated()", C_BIO, True, 10.6, FONT_CODE), r(".", C_BODY)],
+                [r("Result: ", C_INK, True), r("With equal spline bounds and quantiles, the ", C_BODY), r("same Barycenter & maps", C_BIO, True), r(" (max diff < 1e-6) as a pooled fit with robust=False.", C_BODY)],
             ],
         ),
     ]
@@ -1174,7 +1174,7 @@ def build_deck() -> None:
             "• Right figure (domain_mode='auto'): Standard linear harmonization can push non-negative lesion loads below zero (25.5% negative in the orange histogram!). "
             "Wrapping BW-OT in bijective softplus/log/logit outer links guarantees strictly 0.0% impossible values while staying analytically invertible.\n"
             "• Bottom-right cards: Passing multiple batch columns (e.g., ['vendor', 'site_id']) auto-detects nested hierarchies (Hierarchical BW-OT with EB vendor mean & covariance priors) vs. crossed designs; "
-            "and fit_federated() trains the EXACT same BW-OT model across hospital firewalls in 2 aggregate rounds without sharing raw subject rows."
+            "and fit_federated() is an experimental proof of concept that fits BW-OT from per-site summary statistics in 2 rounds. It is not a vetted privacy tool."
         ),
         # Slide 17
         (
@@ -1183,7 +1183,7 @@ def build_deck() -> None:
             "• Workflow A (most common): You already have a merged multi-site DataFrame — just fit and transform it directly in ~0.1 seconds (or wrap inside an sklearn cross-validation Pipeline).\n"
             "• Workflow B (reusable .toho weights): If you WANT a canonical reference model for future studies or incoming hospitals, fit once on your consortium, "
             "save a tiny pickle-free .toho file (just KB–MB), and reuse it with .transform() or .adapt_unseen_site().\n"
-            "• Workflow C (federated): If privacy policies forbid merging DataFrames centrally, fit_federated() builds the exact same model across sites in two aggregate rounds."
+            "• Workflow C (federated): If privacy policies forbid merging DataFrames centrally, fit_federated() shows how to fit across sites from summary statistics. It is experimental and needs a privacy review before real use."
         ),
         # Slide 18
         (

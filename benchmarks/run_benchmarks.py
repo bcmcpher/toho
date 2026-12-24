@@ -569,6 +569,7 @@ def run_b6_federated_equivalence(*, quick: bool = False) -> list[dict[str, Any]]
             covar_cols=coh.covar_cols,
             spline_cols=coh.spline_cols,
             quantile_pre=q_pre,
+            robust=False,
         ).fit(coh.train_df)
         pooled_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -580,7 +581,10 @@ def run_b6_federated_equivalence(*, quick: bool = False) -> list[dict[str, Any]]
             covar_cols=coh.covar_cols,
             spline_cols=coh.spline_cols,
             quantile_pre=q_pre,
+            # Equivalence needs the limits off and the bounds of the pooled data
             min_site_n=3,
+            min_cell_n=0,
+            spline_bounds={c: (coh.train_df[c].min(), coh.train_df[c].max()) for c in coh.spline_cols},
         )
         fed_ms = (time.perf_counter() - t1) * 1000.0
 

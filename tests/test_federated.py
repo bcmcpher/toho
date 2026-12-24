@@ -1,4 +1,4 @@
-"""Unit tests for exact privacy-preserving 2-round federated BW-OT (`toho.federated`)."""
+"""Unit tests for the federated fit (`toho.federated`)."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def _split_by_site(df: pd.DataFrame, site_col: str = "site_id") -> dict[str, pd.
 
 @pytest.mark.parametrize("quantile_pre", [False, True, "auto"])
 @pytest.mark.parametrize("reference_site", [None, "Site_1"])
-def test_federated_dataframe_bit_identical_to_pooled(
+def test_federated_dataframe_equals_robust_false_pooled_fit(
     quantile_pre: bool | Literal["auto"],
     reference_site: str | None,
 ) -> None:
@@ -45,7 +45,7 @@ def test_federated_dataframe_bit_identical_to_pooled(
         "pcn_shash",
         n_sites=5,
         n_features=12,
-        n_train_per_site=[90, 65, 45, 35, 30],
+        n_train_per_site=[700, 600, 560, 540, 520],  # enough rows for all 101 quantiles
         n_test_per_site=20,
         include_dx="multiclass",
         heteroscedastic=False,
@@ -58,7 +58,9 @@ def test_federated_dataframe_bit_identical_to_pooled(
         spline_cols=coh.spline_cols,
         quantile_pre=quantile_pre,
         reference_site=reference_site,
+        robust=False,
     ).fit(coh.train_df)
+    bounds = {c: (coh.train_df[c].min(), coh.train_df[c].max()) for c in coh.spline_cols}
 
     fed, report = TohoHarmonizer.fit_federated(
         _split_by_site(coh.train_df, coh.site_col),
@@ -68,6 +70,7 @@ def test_federated_dataframe_bit_identical_to_pooled(
         spline_cols=coh.spline_cols,
         quantile_pre=quantile_pre,
         reference_site=reference_site,
+        spline_bounds=bounds,
     )
 
     assert fed.quantile_active_ == pooled.quantile_active_
@@ -75,6 +78,7 @@ def test_federated_dataframe_bit_identical_to_pooled(
     assert report.n_samples_total == len(coh.train_df)
     assert report.total_payload_bytes > 0
     assert "Federated Fit Report" in report.summary()
+    assert "robust=False" in report.summary() and report.min_cell_n_guardrail == 5
 
     out_pooled = pooled.transform(coh.test_df)
     out_fed = fed.transform(coh.test_df)
@@ -144,7 +148,7 @@ def test_federated_privacy_guardrail_and_per_site_extraction(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="Privacy disclosure guardrail"):
         fit_federated(site_dfs, feature_cols=coh.feature_cols, covar_cols=coh.covar_cols, min_site_n=5)
 
-    # Explicitly lowering min_site_n=3 succeeds and matches pooled
+    # Lower limits succeed and match pooled
     fed, _ = fit_federated(
         site_dfs,
         feature_cols=coh.feature_cols,
@@ -152,6 +156,8 @@ def test_federated_privacy_guardrail_and_per_site_extraction(tmp_path: Path) -> 
         spline_cols=coh.spline_cols,
         quantile_pre=False,
         min_site_n=3,
+        min_cell_n=0,
+        spline_bounds={c: (coh.train_df[c].min(), coh.train_df[c].max()) for c in coh.spline_cols},
     )
     pooled = TohoHarmonizer(
         feature_cols=coh.feature_cols,

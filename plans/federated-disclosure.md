@@ -1,6 +1,6 @@
 # Federated disclosure and equivalence
 
-Status: proposed
+Status: implemented on `plan/federated-disclosure`
 
 ## Problem
 
@@ -51,7 +51,45 @@ The module states that zero subject rows are shared. The only control is a site 
   experimental in the README and the module docstring. Secure aggregation and differential privacy
   are out of scope. A real deployment needs a separate review by a privacy specialist.
 
-## Open decisions
+- 2026-12-24: `save` leaves out subject IDs and effects by default, and `load` gives a warning.
 
-1. What should `save` do by default? Recommended: exclude subjects, because a shared model rarely
-   needs them. This changes later output for returning subjects, so `load` must report it.
+## As built
+
+- **Small cells.** The schema step checks each category, including the reference category. Round 1 checks
+  every design column: at least `min_cell_n` rows must differ from the most common value. `sources` adds the
+  omitted category and the omitted spline column to the check.
+- **Splines, not in the original problem list.** The first and last spline columns are zero outside one segment.
+  One old participant then exposes a row, as a rare category does. The site refuses, and the error gives
+  the remedies. In simulated sites this occurred at 86% of sites with 10 rows, 27% with 20, 17% with 30,
+  2% with 50 and none with 100.
+- **Quantiles.** At least `min_cell_n` rows lie between two quantiles and outside the first and last one. A
+  site with 30 rows sends 5. The coordinator interpolates them to the shared grid, linearly in the normal
+  score. A site with fewer than about `4 * min_cell_n` rows skips the stage, with a warning.
+- **Bounds.** Rounded outward to a multiple of 1, 2 or 5 times a power of 10, or given in `spline_bounds`.
+- **Quantile rule.** `resolve_quantile_rule`, `max_skew_excess` and `QuantileBarycenterMap.set_site_knots`
+  serve both fits.
+- **Saved models.** The rule applies to `.toho` and `.joblib`. The CLI has `--include-subjects`. A model from an
+  earlier version, which cannot predict new subjects, raises an error unless subjects are included.
+- **Site exports.** The model now records the sites of each subject and the parents of each site. Models from
+  earlier versions raise an error that asks for a refit.
+- `min_cell_n=0` turns the category, column and quantile limits off.
+
+## Results
+
+- The tests recover a row from a rare category, and 28 of 30 values from 101 quantiles, with the limits off.
+  With the default limits, the site refuses in the first case, and no value is recovered in the second.
+- Pooled `fit(robust=False)` and `fit_federated` agree to 1e-10 for sites of 520 to 700 rows, with all limits on.
+- A file without subjects gave the stored output to 1e-14 in 26 combinations of mode and design, when the
+  call had all visits.
+- Cost of the quantile limit: at 6 sites of about 60 rows the output changed by a median of 0.03 SD (95th
+  percentile 0.17). In simulations of skewed data, the remaining difference between sites rose from 0.202 to
+  0.214 for sites of 30 to 300 rows, and from 0.266 to 0.298 for sites of 30 rows.
+- Pooled output is unchanged in all 32 pooled modes of `compare_revisions`.
+
+## Limits
+
+- A category that the caller codes as numeric columns is checked column by column, without its omitted level.
+- An export of a training subject's other site: if that subject later has a row at the exported site, the
+  export predicts the effect and the full model uses the stored one.
+- A quantile can still be the exact value of one person. The remaining risks are in the docstring of
+  `toho.federated`.

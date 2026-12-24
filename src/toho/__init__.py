@@ -15,7 +15,7 @@ Public Modules & Exports
 - Biological mean & log-scale covariates: `CovariateDesignEncoder`, `fit_covariate_effects`,
   `fit_covariate_and_site_effects`, `fit_log_scale_effects`.
 - Longitudinal mixed-effects residualization: `LongitudinalLMEEffects`, `LMESolverMode`.
-- Federated harmonization: `fit_federated`, `extract_site_harmonizer`, `FederatedFitReport`,
+- Federated harmonization (experimental): `fit_federated`, `extract_site_harmonizer`, `FederatedFitReport`,
   `SiteSchemaStats`, `SiteRound1Stats`, `SiteQuantileStats`, `SiteRound2Stats`.
 - Diagnostics & auditing: `HarmonizationAudit`, `audit_harmonization`, `audit_with_refit`.
 - Visual diagnostics (optional `toho[plot]`): `plot_pca_alignment`, `plot_feature_impact`,

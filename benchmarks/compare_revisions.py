@@ -236,8 +236,8 @@ def record(out: Path) -> None:
     for mode in MODES:
         messages: list[str] = []
         model = _fit(mode, messages)
-        model.save(out / f"{mode}.toho")
-        model.save(out / f"{mode}.joblib")
+        model.save(out / f"{mode}.toho", include_subjects=True)
+        model.save(out / f"{mode}.joblib", include_subjects=True)
         arrays, applied = _apply(model, mode)
         np.savez(out / f"{mode}.npz", **arrays)  # type: ignore[arg-type]
         meta, state = model._to_state()
