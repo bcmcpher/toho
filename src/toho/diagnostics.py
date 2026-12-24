@@ -51,7 +51,9 @@ _SCOPE_NOTES: dict[str, str] = {
     ),
     "out_of_fold": (
         "The harmonizer was refitted without the rows of each test fold. Eta^2 and covariance "
-        "distance are means over the held-out folds."
+        "distance are means over the held-out folds. The site AUC (CV) is trained on harmonized "
+        "training rows, so it does not show an offset that the maps leave in new rows. The AUC "
+        "within held-out rows does."
     ),
 }
 
@@ -276,6 +278,11 @@ class HarmonizationAudit:
     nuisance_attenuation: dict[str, dict[str, Any]] = field(default_factory=dict)
     cv_unit: Literal["row", "subject"] = "row"
     fit_scope: FitScope = "unspecified"
+    # Refit audit only: classifiers that are trained and scored within the held-out rows of a fold.
+    held_out_site_lr_auc_raw: float | None = None
+    held_out_site_lr_auc_harmonized: float | None = None
+    held_out_site_rf_auc_raw: float | None = None
+    held_out_site_rf_auc_harmonized: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary of all audit metrics."""
@@ -301,6 +308,10 @@ class HarmonizationAudit:
             "nuisance_attenuation": self.nuisance_attenuation,
             "cv_unit": self.cv_unit,
             "fit_scope": self.fit_scope,
+            "held_out_site_lr_auc_raw": self.held_out_site_lr_auc_raw,
+            "held_out_site_lr_auc_harmonized": self.held_out_site_lr_auc_harmonized,
+            "held_out_site_rf_auc_raw": self.held_out_site_rf_auc_raw,
+            "held_out_site_rf_auc_harmonized": self.held_out_site_rf_auc_harmonized,
             "warnings": self.warnings,
         }
 
@@ -333,6 +344,12 @@ class HarmonizationAudit:
                 lines.append(
                     f"  Site RF AUC (CV): {self.oos_site_rf_auc_raw:.4f} -> {self.oos_site_rf_auc_harmonized:.4f}"
                 )
+            for name, raw_auc, harm_auc in (
+                ("LR", self.held_out_site_lr_auc_raw, self.held_out_site_lr_auc_harmonized),
+                ("RF", self.held_out_site_rf_auc_raw, self.held_out_site_rf_auc_harmonized),
+            ):
+                if raw_auc is not None and harm_auc is not None:
+                    lines.append(f"  Site {name} AUC within held-out rows: {raw_auc:.4f} -> {harm_auc:.4f}")
         for bcol, binfo in self.batch_audits.items():
             adj_str = ""
             if binfo.get("eta2_adjusted_raw") is not None and binfo.get("eta2_adjusted_harmonized") is not None:

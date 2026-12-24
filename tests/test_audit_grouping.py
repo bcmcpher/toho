@@ -324,3 +324,24 @@ def test_refit_audit_reports_the_warnings_of_the_fit_and_of_the_plain_audit() ->
     messages = audit_with_refit(df, harmonizer, run_classifiers=False).warnings
     for start in ("quantile_pre='auto' skipped small sites", "Small-N site detected", "Ultra-small site detected"):
         assert sum(m.startswith(start) for m in messages) == 1
+
+
+def test_within_held_out_auc_shows_an_offset_that_the_training_rows_hide() -> None:
+    audits = []
+    for seed in range(5):
+        df, cols = _cross_sectional(seed, [15] * 3, n_features=50, offset=2.0)
+        audits.append(audit_with_refit(df, TohoHarmonizer(feature_cols=cols, quantile_pre=False)))
+    trained_on_training_rows = np.mean([a.oos_site_lr_auc_harmonized for a in audits])
+    within_held_out = np.mean([a.held_out_site_lr_auc_harmonized for a in audits])
+    assert trained_on_training_rows < 0.55 < 0.6 < within_held_out
+    assert "within held-out rows" in audits[0].summary()
+
+
+def test_within_held_out_auc_needs_enough_subjects() -> None:
+    df = _repeated_measures(6, n_subjects=12)
+    harmonizer = TohoHarmonizer(feature_cols=FEATURES)
+    audit = audit_with_refit(df, harmonizer, subject_col="subject_id")
+    assert audit.oos_site_lr_auc_harmonized is not None and audit.held_out_site_lr_auc_harmonized is None
+    assert any("No site AUC within held-out rows" in w for w in audit.warnings)
+    fewer = audit_with_refit(df, harmonizer, subject_col="subject_id", n_splits=2)
+    assert fewer.held_out_site_lr_auc_harmonized is not None

@@ -126,6 +126,12 @@ def audit_with_refit(
     adjusted `eta^2` uses covariate slopes from the training rows. A fold with too few rows for a
     statistic is left out of its mean.
 
+    The `oos_site_*` scores come from classifiers that are trained on harmonized training rows. The
+    maps remove the site means of exactly these rows, so these scores stay near 0.5 even if the maps
+    leave an offset in new rows. The `held_out_site_*` scores show such an offset. They come from
+    classifiers that are cross-validated within the held-out rows of each fold. With few held-out
+    rows they are noisy and too low, so a low value does not prove that no offset is left.
+
     Parameters
     ----------
     df : DataFrame
@@ -224,6 +230,16 @@ def audit_with_refit(
         for name, folds in (("raw", raw_folds), ("harmonized", harm_folds)):
             auc[f"oos_site_lr_auc_{name}"], auc[f"oos_site_rf_auc_{name}"] = _site_auc(
                 folds, y_site, random_state=random_state
+            )
+        within = _within_held_out_auc(
+            raw_folds, harm_folds, y_site, groups, unit, n_splits=n_splits, random_state=random_state
+        )
+        auc.update(within)
+        if not within:
+            messages.append(
+                f"No site AUC within held-out rows: no fold has {min_per_class(unit)} {unit}s in each "
+                f"level of {primary_col!r}. Use fewer splits. Until then, the site AUC cannot show an "
+                "offset that the maps leave in new rows."
             )
 
     primary: dict[str, Any] = levels[primary_col] if primary_col is not None else {}
@@ -335,6 +351,46 @@ def _held_out_level(
         if level[key] is None and (key != "eta2_adjusted_raw" or design is not None)
     ]
     return (level, messages)
+
+
+def _within_held_out_auc(
+    raw_folds: Sequence[Fold],
+    harm_folds: Sequence[Fold],
+    y: np.ndarray,
+    groups: np.ndarray | None,
+    unit: str,
+    *,
+    n_splits: int,
+    random_state: int,
+) -> dict[str, float]:
+    """Cross-validate site classifiers within the held-out rows of each fold, and average the AUC.
+
+    These classifiers learn from rows that the harmonizer did not see, so they can find an offset
+    that the maps leave in new rows. Returns an empty mapping if no fold has enough rows.
+    """
+    scores: list[list[float]] = []
+    weights: list[int] = []
+    for raw, harm in zip(raw_folds, harm_folds, strict=True):
+        levels, y_test = np.unique(y[raw.test], return_inverse=True)
+        if len(levels) < 2:
+            continue
+        inner = class_splits(
+            y_test,
+            groups=None if groups is None else groups[raw.test],
+            min_count=min_per_class(unit),
+            n_splits=n_splits,
+            random_state=random_state,
+        )
+        if inner is not None:
+            raw_auc = _site_auc(make_folds(raw.x_test, inner), y_test, random_state=random_state)
+            harm_auc = _site_auc(make_folds(harm.x_test, inner), y_test, random_state=random_state)
+            scores.append([*raw_auc, *harm_auc])
+            weights.append(len(raw.test))
+    if not scores:
+        return {}
+    means = np.average(np.array(scores), axis=0, weights=weights)
+    names = ("lr_auc_raw", "rf_auc_raw", "lr_auc_harmonized", "rf_auc_harmonized")
+    return {f"held_out_site_{name}": float(v) for name, v in zip(names, means, strict=True)}
 
 
 def _merge_messages(messages: Sequence[str]) -> list[str]:

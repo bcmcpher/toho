@@ -53,6 +53,22 @@ classifier, so a good result does not show that the maps generalize.
   covariance distance are fold means over held-out rows, because pooling the folds would cancel the
   errors. A fold with too few rows is left out, and the value is `None` if no fold remains. The
   adjusted eta² takes its slopes from the training rows.
+- The refit audit gives two site AUC values. `oos_site_*` trains on harmonized training rows, whose
+  site means are already removed, so it stays near 0.5 even if new rows keep an offset.
+  `held_out_site_*` is cross-validated within the held-out rows and shows that offset. With few
+  held-out rows it is noisy and underestimates it, and it needs 3 subjects (or 2 rows) of each site
+  in a fold. The table gives mean logistic regression AUC for 3 sites with offset SD 2 (12 seeds).
+  "Fresh rows" scores 60 new rows per site. "Exact" subtracts the true site means:
+
+  | Site n | Features | `oos_site` | `held_out_site` | Fresh rows | `held_out_site`, exact |
+  | :-- | :-- | :-- | :-- | :-- | :-- |
+  | 15 | 20 | 0.500 | 0.647 | 0.840 | 0.526 |
+  | 15 | 50 | 0.502 | 0.685 | 0.910 | 0.486 |
+  | 30 | 20 | 0.500 | 0.582 | 0.705 | 0.488 |
+  | 30 | 50 | 0.500 | 0.624 | 0.789 | 0.465 |
+  | 60 | 50 | 0.500 | 0.586 | 0.683 | 0.476 |
+  | 100 | 50 | 0.500 | 0.592 | 0.605 | 0.503 |
+
 - Grouped folds permute the subject codes instead of `shuffle=True`, which does not stratify
   correctly in scikit-learn 1.7 and earlier (27 of 300 tables lost a 3-subject site from a
   training fold in 1.3.2 and 1.7.2, none after the change).
