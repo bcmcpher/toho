@@ -1,6 +1,6 @@
 # Site mean and covariance estimation
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -53,10 +53,47 @@ is a comparison of outcomes, not of the mean estimator alone.
 ## Decisions
 
 - 2026-12-23: changes to default numerical output are accepted at this stage.
+- 2026-12-24: a lower error is worth a higher site eta² for small sites. `mean_shrinkage="none"`
+  gives the old site means.
+- 2026-12-24: no mean shrinkage below 3 sites, and `tau2` pooled across features below 5.
 
-## Open decisions
+## As built
 
-1. Shrunk means leave part of a small site's offset in place, so its site eta² can rise. Is the
-   lower error worth this? Recommended: yes, with `mean_shrinkage="none"` for the old behavior.
-2. With fewer than about 5 sites, `tau2` is poorly estimated. Recommended: use the unshrunk mean
-   below 3 sites and pool `tau2` across features below 5.
+- `tau2` comes from an unbalanced one-way ANOVA. The features share the ratio `tau2 / sigma2`, not
+  `tau2`, because the residuals are standardized by a variance that contains the site offsets.
+- From 5 sites on, each feature has its own ratio, moderated toward the shared one with 4 prior
+  degrees of freedom. Unmoderated ratios raised the error when all features had large offsets.
+- With a pinned reference site, the other means shrink toward the pooled mean and not toward the
+  reference. An outlying reference would otherwise pull them away from their likely true values.
+- In a nested model, a site shrinks toward its finest parent. `adapt_unseen_site` does the same for a
+  known parent, and does not shrink when the parent is unknown.
+- A site with one row is left out of the pooled within-site covariance.
+- Files use schema 0.4.0. Models of earlier versions (`.toho` and `.joblib`) give identical output.
+- With `mean_shrinkage="none"`, a nested or crossed fit with large sites is identical to the earlier
+  version, except for the stored pooled covariance.
+
+Within-site variance in the first test, 20 seeds: 1.02, 1.04, 1.03, 0.97, 1.01, 1.05.
+
+Mean squared error for the small site, before / after. Five other sites have 200 rows; 60 seeds:
+
+| Site-offset SD | n = 1 | n = 3 | n = 10 |
+| :-- | :-- | :-- | :-- |
+| 0 | 0.98 / 0.00 | 0.33 / 0.00 | 0.11 / 0.00 |
+| 0.3 | 0.92 / 0.09 | 0.31 / 0.08 | 0.10 / 0.06 |
+| 1 | 0.90 / 0.53 | 0.33 / 0.27 | 0.13 / 0.11 |
+| 3 | 0.97 / 0.91 | 0.42 / 0.34 | 0.23 / 0.11 |
+
+Change in the benchmarks (`run_benchmarks --suite all --quick` and `triage_toho --part all`):
+
+| Metric | Mean change | Range |
+| :-- | :-- | :-- |
+| `true_R2`, 21 simulated results | +0.002 | -0.001 to +0.012 |
+| Site eta², 58 triage results | +0.005 | -0.005 to +0.024 (ABIDE thickness, 0.130 to 0.154) |
+| Site random-forest AUC, 58 triage results | +0.010 | -0.015 to +0.080 (IXI, 0.426 to 0.505) |
+
+The means cover only the results that changed.
+
+## Limits
+
+- `heteroscedastic=True` and the quantile stage remove the full sample offset of a site before this
+  step, so shrinkage has almost no effect there.
