@@ -421,3 +421,48 @@ def test_site_scoped_model_after_the_quantile_stage_skips_a_site(
             np.testing.assert_allclose(
                 model.inverse_transform(got)[FCOLS], harm.inverse_transform(want)[FCOLS], atol=1e-12
             )
+
+
+@pytest.mark.parametrize("allow_quantile", [True, False])
+@pytest.mark.parametrize("n_rows", [12, 60])
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"heteroscedastic": True},
+        {"site_col": ["vendor", "site_id"]},
+        {"site_col": ["site_id", "coil"], "batch_min_eta2": 0.0},
+        {"subject_col": "subject_id"},
+    ],
+    ids=["single", "heteroscedastic", "hierarchical", "crossed", "longitudinal"],
+)
+def test_overwrite_leaves_nothing_of_the_earlier_calibration(
+    params: dict[str, Any], n_rows: int, allow_quantile: bool
+) -> None:
+    rng = np.random.default_rng(5)
+
+    def table(sites: list[str], n: int, prefix: str) -> pd.DataFrame:
+        site = np.repeat(sites, n)
+        x = rng.gamma(2.0, 1.0 + 0.5 * (site == "S1")[:, None], size=(len(site), len(FCOLS)))
+        df = pd.DataFrame(x + 2.0 * (site == "S1")[:, None], columns=FCOLS)
+        df["site_id"], df["age"] = site, rng.uniform(20.0, 80.0, len(site))
+        df["vendor"] = np.where(np.isin(site, ["S0", "S1"]), "V0", "V1")
+        df["coil"] = rng.choice(["c0", "c1"], len(site))
+        df["subject_id"] = [f"{prefix}{i // 2}" for i in range(len(site))]
+        return df
+
+    harm = TohoHarmonizer(
+        **{"feature_cols": FCOLS, "covar_cols": ["age"], "quantile_pre": True, **params}
+    ).fit(table(["S0", "S1", "S2", "S3"], 60, "P"))
+    rows = table(["S1"], n_rows, "new")
+    rows[FCOLS] = 3.0 * rows[FCOLS] - 5.0
+    renamed = rows.assign(site_id="S1_again")
+    options: dict[str, Any] = {"batch_col": "site_id", "allow_quantile": allow_quantile}
+
+    replaced = harm.adapt_unseen_site(rows, overwrite=True, **options)
+    added = harm.adapt_unseen_site(renamed, **options)
+    np.testing.assert_allclose(
+        replaced.transform(rows)[FCOLS], added.transform(renamed)[FCOLS], atol=1e-10
+    )
+    # The input model keeps the first calibration
+    assert not np.allclose(harm.transform(rows)[FCOLS], replaced.transform(rows)[FCOLS])

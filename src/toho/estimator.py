@@ -1741,6 +1741,9 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         different mix of these covariates is not taken for a site effect. The training average is used
         for a row with a missing or unseen value, or for all rows if a column is absent, and a
         `TohoRegimeWarning` is raised.
+
+        `overwrite=True` replaces all that the model holds for a site. The site gets no quantile
+        stage if `allow_quantile=False` or if it has fewer than `quantile_auto_min_n` rows.
         """
         self._check_is_fitted()
         target = self if inplace else copy.deepcopy(self)
@@ -1861,13 +1864,13 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
             if scale is not None:
                 target.scale_site_offsets_[s] = np.mean(resid_s, axis=0) - scale.intercept
                 resid_s = scale.forward(resid_s, rows_s)
-            if (
-                quantile is not None
-                and allow_quantile
-                and quantile.quantile_map.adapt_site(
+            if quantile is not None and not allow_quantile:
+                quantile.quantile_map.remove_site(s)
+            elif quantile is not None:
+                quantile.quantile_map.adapt_site(
                     resid_s, s, min_n=target.quantile_auto_min_n, overwrite=overwrite
                 )
-            ):
+                # Without knots, the step leaves the rows as they are
                 resid_s = quantile.forward(resid_s, rows_s)
             parent_keys: list[str | None] | None = None
             if rows_s.parents is not None:

@@ -252,6 +252,7 @@ class QuantileBarycenterMap:
 
         Returns True if quantile knots were registered, or False if `n_cal < min_n` (in which case
         the site safely passes through Stage 2 unchanged and relies on affine double-shrinkage BW-OT).
+        In that case, `overwrite=True` also removes the earlier knots of the site.
         """
         if not self.is_fitted_ or self.target_knots_ is None:
             raise RuntimeError("QuantileBarycenterMap must be fitted before adapt_site().")
@@ -263,6 +264,7 @@ class QuantileBarycenterMap:
         arr = np.asarray(resid_cal, dtype=np.float64)
         n_s = int(arr.shape[0])
         if n_s < int(min_n):
+            self.remove_site(s_key)
             return False
 
         q_grid = np.linspace(0.01, 0.99, self.n_quantiles, dtype=np.float64)
@@ -278,6 +280,11 @@ class QuantileBarycenterMap:
         self.site_counts_[s_key] = n_s
         self.effective_shrinkage_weights_[s_key] = w_s
         return True
+
+    def remove_site(self, site_name: str) -> None:
+        """Remove the knots of a site, if it has any. Its rows then pass through unchanged."""
+        for fitted in (self.site_knots_, self.site_counts_, self.effective_shrinkage_weights_):
+            fitted.pop(str(site_name), None)
 
     def _iqr_indices(self) -> tuple[int, int]:
         q25 = int(round(0.25 * (self.n_quantiles - 1)))
