@@ -139,6 +139,11 @@ Each step is one commit with its tests. Do all of them on one branch.
 
 ## Acceptance tests
 
+The `small_site_*` presets of `simulate_cohort` generate the cohorts, and `benchmarks/small_sites.py` measures
+the error and the share of the coil effect that is left. In that script the coils are balanced at the small
+site, so leftover coil effects mostly cancel in its site error. Its crossed errors are therefore not
+comparable with the table above. Judge the coil effect by the share that is left.
+
 - **Error:** in every cell of both tables, the error with shrinkage is at most 0.005 above the error with
   `mean_shrinkage="none"`. For an offset SD of 0.3 or less and `n` of 3 or less, it is below half of it.
 - **Crossed bug:** rows of a site with 1, 3, 10 and 40 rows keep less than 5% of the coil effect.

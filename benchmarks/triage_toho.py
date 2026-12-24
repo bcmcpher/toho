@@ -1,4 +1,4 @@
-"""Comprehensive `toho`-only stress triage across all 21 simulation presets and real datasets on disk.
+"""Comprehensive `toho`-only stress triage across all simulation presets and real datasets on disk.
 
 Usage:
     .venv/bin/python -m benchmarks.triage_toho --part sim
@@ -219,7 +219,7 @@ def _fit_eval_toho(
 
 
 # ---------------------------------------------------------------------------
-# Part A: 21-preset simulation sweep
+# Part A: simulation sweep over all presets
 # ---------------------------------------------------------------------------
 
 
@@ -415,16 +415,17 @@ def run_simulation_triage(seeds: list[int]) -> list[dict[str, Any]]:
                 )
 
             if "coil_col" in cohort.metadata:
+                # A preset can cross coils with sites without having vendors.
+                batch_cols = [
+                    "site_id",
+                    *(cohort.metadata[k] for k in ("vendor_col", "coil_col") if k in cohort.metadata),
+                ]
                 configs.append(
                     (
                         "p32_crossed",
                         {
                             **base_kwargs,
-                            "site_col": [
-                                "site_id",
-                                cohort.metadata["vendor_col"],
-                                cohort.metadata["coil_col"],
-                            ],
+                            "site_col": batch_cols,
                         },
                     )
                 )
@@ -433,11 +434,7 @@ def run_simulation_triage(seeds: list[int]) -> list[dict[str, Any]]:
                         "p32_seq",
                         {
                             **base_kwargs,
-                            "site_col": [
-                                "site_id",
-                                cohort.metadata["vendor_col"],
-                                cohort.metadata["coil_col"],
-                            ],
+                            "site_col": batch_cols,
                             "multibatch_strategy": "sequential",
                         },
                     )
@@ -1259,7 +1256,7 @@ def run_real_triage() -> dict[str, Any]:
 
 def _print_sim_summary(rows: list[dict[str, Any]]) -> None:
     df = pd.DataFrame(rows)
-    print("\n=== PART A: 21-PRESET SIMULATION TRIAGE (mean over seeds) ===")
+    print("\n=== PART A: SIMULATION TRIAGE (mean over seeds) ===")
     for preset in list_simulation_presets():
         sub = df.loc[df["preset"] == preset]
         cols = ["model", "true_R2", "site_eta2", "site_rf_auc", "cov_frob", "fit_ms"]

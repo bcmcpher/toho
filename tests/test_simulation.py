@@ -7,6 +7,7 @@ import warnings
 import numpy as np
 import pandas as pd
 import pytest
+from benchmarks.metrics import batch_effect_kept, small_site_error
 
 from toho import (
     SimulatedCohort,
@@ -36,12 +37,15 @@ def test_shash_b_warp_unwarp_exact_inverse_and_standardized_moments() -> None:
 
 @pytest.mark.parametrize("preset_name", list_simulation_presets())
 def test_all_presets_generate_valid_cohorts_and_fit_toho(preset_name: str) -> None:
-    # Shrink sample counts slightly for fast parameterized smoke coverage across all 14 presets
+    # Shrink sample counts slightly for fast parameterized smoke coverage across all presets
     overrides: dict[str, object] = {"seed": 101}
     if preset_name == "high_dim":
         overrides["n_features"] = 24
     elif preset_name == "imbalanced_sites":
         overrides["n_train_per_site"] = [40, 25, 14, 7, 4]
+        overrides["n_test_per_site"] = 10
+    elif preset_name.startswith("small_site_"):
+        overrides["n_train_per_site"] = [20, 20, 20, 20, 20, 3]
         overrides["n_test_per_site"] = 10
     elif not preset_name.startswith("longitudinal_"):
         overrides["n_train_per_site"] = 20
@@ -157,6 +161,8 @@ def test_simulation_error_handling() -> None:
         simulate_cohort(site_affected_feature_frac=0.0)
     with pytest.raises(ValueError, match="lod_quantile"):
         simulate_cohort(lod_quantile=0.6)
+    with pytest.raises(ValueError, match="coil_site_imbalance"):
+        simulate_cohort(n_coils=2, coil_site_imbalance=1.2)
 
 
 def test_variable_site_counts_sparse_artifacts_dirty_qc_and_multimodal_invariants() -> None:
@@ -221,3 +227,108 @@ def test_variable_site_counts_sparse_artifacts_dirty_qc_and_multimodal_invariant
     assert set(c_mm.metadata["subtype_test"].tolist()).issubset({0, 1, 2})
     floors = c_mm.metadata["lod_floors"]
     assert np.all(c_mm.train_df[c_mm.feature_cols].to_numpy() >= floors[None, :] - 1e-12)
+
+
+# Mean of the observed features, weighted by a ramp from -1 to 1, before the small-site options were added
+PRESET_CHECKSUMS = {
+    "balanced_gaussian": 0.07037526846,
+    "bart_iqm": 0.03252279357,
+    "confounded": -0.1056454104,
+    "constrained_domains": 0.0257688165,
+    "cov_drift": -0.08979388378,
+    "crossed_multibatch": 0.07035017323,
+    "dirty_qc": -0.001576133401,
+    "disjoint_age": 0.01172483994,
+    "heteroscedastic": 0.04373935072,
+    "hierarchical_small_n": -0.00901566753,
+    "high_dim": 0.0005552923154,
+    "imbalanced_sites": -0.01912919198,
+    "longitudinal_crossed": 0.007330848471,
+    "longitudinal_nested": 0.02954025339,
+    "longitudinal_upgrades": 0.04687949108,
+    "multimodal_subtypes": -0.04438206935,
+    "pcn_shash": -0.07480412117,
+    "site_age_slope": 0.06545068901,
+    "small_n": -0.1233209622,
+    "sparse_artifacts": -1.003603274,
+    "unseen_iqm_sparse": 0.08100844883,
+}
+
+
+@pytest.mark.parametrize("preset_name", list(PRESET_CHECKSUMS))
+def test_preset_output_does_not_change(preset_name: str) -> None:
+    coh = simulate_cohort(preset_name)
+    x = coh.full_df[coh.feature_cols].to_numpy()
+    ramp = np.linspace(-1.0, 1.0, x.size).reshape(x.shape)
+    assert float(np.mean(x * ramp)) == pytest.approx(PRESET_CHECKSUMS[preset_name], rel=1e-7, abs=1e-9)
+
+
+@pytest.mark.parametrize("vendor_crossed", [False, True])
+def test_true_batch_shifts_explain_the_observed_offsets(vendor_crossed: bool) -> None:
+    # Without scale and covariance effects, observed minus true is exactly the sum of the shifts
+    coh = simulate_cohort(
+        n_sites=4,
+        n_train_per_site=30,
+        n_test_per_site=10,
+        n_unseen_sites=1,
+        n_unseen_per_site=10,
+        n_vendors=2,
+        vendor_crossed=vendor_crossed,
+        vendor_log_scale_sd=0.0,
+        n_coils=3,
+        site_log_scale_sd=0.0,
+        site_cov_rot=0.0,
+        site_affected_feature_frac=0.5,
+        feature_scale_log10_sd=1.0,
+        collinear_feature_pairs=2,
+        seed=9,
+    )
+    assert coh.unseen_df is not None and coh.x_true_unseen is not None
+    for df, x_true in ((coh.train_df, coh.x_true_train), (coh.unseen_df, coh.x_true_unseen)):
+        expected = coh.metadata["site_shifts"].loc[df["site_id"]].to_numpy()
+        expected = expected + coh.metadata["coil_shifts"].loc[df["coil"]].to_numpy()
+        if vendor_crossed:
+            expected = expected + coh.metadata["vendor_shifts"].loc[df["vendor"]].to_numpy()
+        assert np.allclose(df[coh.feature_cols].to_numpy() - x_true, expected, atol=1e-9)
+
+    # Offsets are not constant after a nonlinear mapping, so they are not reported
+    assert "site_shifts" not in simulate_cohort(domain="positive").metadata
+
+
+def test_coil_site_imbalance() -> None:
+    kwargs = {"n_sites": 4, "n_coils": 2, "n_train_per_site": 400, "n_test_per_site": 10, "seed": 3}
+    for imbalance, share in ((0.0, 0.5), (0.6, 0.8), (1.0, 1.0)):
+        df = simulate_cohort(coil_site_imbalance=imbalance, **kwargs).train_df
+        for s in range(4):
+            coils = df.loc[df["site_id"] == f"Site_{s}", "coil"]
+            assert float(np.mean(coils == f"Coil_{s % 2}")) == pytest.approx(share, abs=0.08)
+
+
+def test_small_site_presets_and_error_measures() -> None:
+    coh = simulate_cohort("small_site_crossed", seed=1)
+    assert coh.metadata["site_train_counts"]["Site_5"] == 3
+    sites = coh.test_df["site_id"].to_numpy()
+    coils = coh.test_df["coil"].to_numpy()
+    x_raw = coh.test_df[coh.feature_cols].to_numpy()
+    x_true = coh.x_true_test
+
+    assert small_site_error(x_true + 5.0, x_true, sites, "Site_5") == pytest.approx(0.0, abs=1e-12)
+    x_off = x_true + 0.5 * (sites == "Site_5")[:, None]
+    assert small_site_error(x_off, x_true, sites, "Site_5") == pytest.approx(0.25)
+    with pytest.raises(ValueError, match="Need rows"):
+        small_site_error(x_raw, x_true, sites, "Site_9")
+
+    small = sites == "Site_5"
+    coil_shifts = coh.metadata["coil_shifts"]
+    for share in (0.0, 0.4, 1.0):
+        x_part = x_true + share * (x_raw - x_true)
+        kept = batch_effect_kept(x_part[small], x_true[small], coils[small], coil_shifts)
+        assert kept == pytest.approx(share, abs=1e-9)
+    with pytest.raises(ValueError, match="two batch levels"):
+        one_coil = coils == "Coil_0"
+        batch_effect_kept(x_raw[one_coil], x_true[one_coil], coils[one_coil], coil_shifts)
+
+    # The small site of the nested preset shares a vendor with large sites
+    parents = simulate_cohort("small_site_crossed_parents", seed=1).train_df
+    vendor = parents.loc[parents["site_id"] == "Site_5", "vendor"].iloc[0]
+    assert parents.loc[parents["vendor"] == vendor, "site_id"].nunique() == 3

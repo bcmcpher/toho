@@ -31,6 +31,36 @@ def centered_truth_r2(x_pred: np.ndarray, x_true: np.ndarray) -> float:
     return float(np.mean(1.0 - ss_res[valid] / ss_tot[valid]))
 
 
+def small_site_error(x_harm: np.ndarray, x_true: np.ndarray, sites: np.ndarray, small_site: str) -> float:
+    """Mean squared offset left at `small_site`, relative to the mean of the other sites.
+
+    The offset of a site is the mean of `x_harm - x_true` over its rows, one value per feature. An offset
+    that is the same at all sites is not an error.
+    """
+    offsets = pd.DataFrame(np.asarray(x_harm) - np.asarray(x_true)).groupby(np.asarray(sites)).mean()
+    if small_site not in offsets.index or len(offsets) < 2:
+        raise ValueError(f"Need rows of {small_site!r} and of at least one other site.")
+    others = offsets.drop(index=small_site).mean()
+    return float(np.mean((offsets.loc[small_site] - others) ** 2))
+
+
+def batch_effect_kept(
+    x_harm: np.ndarray, x_true: np.ndarray, levels: np.ndarray, true_shifts: pd.DataFrame
+) -> float:
+    """Share of the true differences between batch levels that is left in `x_harm`.
+
+    The result is 0 if the effect is removed and 1 if it is unchanged. `true_shifts` has one row per level,
+    as in `cohort.metadata["coil_shifts"]`. Pass the rows of one site to measure the effect at that site.
+    """
+    left = pd.DataFrame(np.asarray(x_harm) - np.asarray(x_true)).groupby(np.asarray(levels)).mean()
+    if len(left) < 2:
+        raise ValueError("Need rows of at least two batch levels.")
+    left_c = left.to_numpy() - left.to_numpy().mean(axis=0)
+    true = true_shifts.loc[left.index].to_numpy(dtype=np.float64)
+    true_c = true - true.mean(axis=0)
+    return float(np.sum(left_c * true_c) / max(float(np.sum(true_c**2)), _EPS))
+
+
 def evaluate_cross_sectional_oos(
     raw_test_df: pd.DataFrame,
     harm_test_df: pd.DataFrame,
