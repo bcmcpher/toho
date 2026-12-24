@@ -1062,6 +1062,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 subjs_tr,
                 design,
                 slope_tr=slopes_tr,
+                n_fit_only=d_tr.shape[1] if d_tr is not None else 0,
             )
             beta = self.lme_.beta_
             effects = _RowEffects(
@@ -1073,11 +1074,16 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             )
             resid_tr = self._remove_effects(x_tr, effects, nuisance)
             site_intercepts = self.lme_.site_effects_
-            if d_tr is not None and beta is not None:
-                self.lme_.beta_ = beta[:n_c]
+            # The site statistics need the subject effects adjusted for the fit-only covariates.
+            # transform() must not, or a training row would contain its subject's own label.
+            self.lme_.release_fit_only_effects()
 
         self.beta_ = beta[:n_c] if (beta is not None and n_c > 0) else None
-        self.fit_only_beta_ = beta[n_c:] if (beta is not None and d_tr is not None) else None
+        self.fit_only_beta_ = None
+        if self.fit_only_encoder_ is not None:
+            self.fit_only_beta_ = (
+                beta[n_c:] if (beta is not None and d_tr is not None) else np.zeros((0, x_tr.shape[1]))
+            )
         return (resid_tr, c_tr, d_tr, site_intercepts)
 
     def _fit_single_site_core(
