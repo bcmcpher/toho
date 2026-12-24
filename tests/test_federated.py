@@ -246,3 +246,13 @@ def test_federated_npz_stats_file_exchange_round_trip(tmp_path: Path) -> None:
     bw_fed = aggregate_round2_stats(r2_loaded)
     assert bw_fed.is_fitted_
     assert sorted(bw_fed.site_maps_.keys()) == ["Site_0", "Site_1", "Site_2"]
+
+
+def test_federated_rejects_a_covariate_with_different_types_between_sites() -> None:
+    coh = simulate_cohort(n_sites=3, n_features=4, n_train_per_site=40, n_test_per_site=5, seed=705)
+    tables = _split_by_site(coh.train_df)
+    for i, tbl in enumerate(tables.values()):
+        is_patient = np.arange(len(tbl)) % 2
+        tbl["dx"] = is_patient if i == 1 else np.where(is_patient, "pat", "ctl")
+    with pytest.raises(ValueError, match=r"\['dx'\].*'Site_0' and 'Site_1'"):
+        fit_federated(tables, feature_cols=coh.feature_cols, covar_cols=["dx"])

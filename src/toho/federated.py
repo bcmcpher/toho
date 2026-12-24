@@ -620,6 +620,24 @@ def compute_site_schema_stats(
     )
 
 
+def _check_column_types(schema_stats: Sequence[SiteSchemaStats]) -> None:
+    """Raise an error if the sites do not have the same covariates, each with the same type."""
+    first = schema_stats[0]
+    for st in schema_stats[1:]:
+        for kind, cols, ref in (
+            ("numeric", st.numeric_cols, first.numeric_cols),
+            ("categorical", st.cat_cols, first.cat_cols),
+            ("spline", st.spline_cols, first.spline_cols),
+        ):
+            differ = sorted(set(cols) ^ set(ref))
+            if differ:
+                raise ValueError(
+                    f"Covariates {differ} are {kind} at only one of the sites {first.site_id!r} and "
+                    f"{st.site_id!r}. Use the same columns and the same coding at all sites, such as text "
+                    f"labels for categories."
+                )
+
+
 def build_shared_covariate_template(
     schema_stats: Sequence[SiteSchemaStats],
     *,
@@ -640,6 +658,7 @@ def build_shared_covariate_template(
             raise ValueError(
                 f"Feature column mismatch between sites: {schema_stats[0].site_id!r} vs {st.site_id!r}."
             )
+    _check_column_types(schema_stats)
 
     enc = CovariateDesignEncoder(
         covar_cols=covar_cols,
