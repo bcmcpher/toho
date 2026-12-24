@@ -54,7 +54,6 @@ from __future__ import annotations
 import copy
 import io
 import json
-import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -66,6 +65,7 @@ from scipy.special import ndtri
 from sklearn.covariance import LedoitWolf
 from sklearn.preprocessing import SplineTransformer
 
+from toho._warnings import warn_user
 from toho.covariates import (
     ConfoundedMode,
     CovariateDesignEncoder,
@@ -1391,7 +1391,7 @@ def fit_federated(
         equals the pooled fit with `robust=False` if the spline bounds are those of the pooled data
         and no site had its number of quantiles limited.
     """
-    from toho.estimator import TohoHarmonizer, TohoRegimeWarning
+    from toho.estimator import TohoHarmonizer
 
     if on_confounded not in ("error", "warn"):
         raise ValueError(f"on_confounded must be 'error' or 'warn'; got {on_confounded!r}.")
@@ -1490,7 +1490,7 @@ def fit_federated(
         r1_stats, template_enc.output_sources(), on_confounded=on_confounded
     )
     for conf_msg in fit_warnings:
-        warnings.warn(conf_msg, TohoRegimeWarning, stacklevel=2)
+        warn_user(conf_msg)
 
     r1_agg = aggregate_round1_stats(r1_stats, ridge_alpha=ridge_alpha, min_site_n=min_site_n)
     fitted_enc = _finalize_encoder_scaling(template_enc, r1_agg.cov_mean, r1_agg.cov_scale)
@@ -1508,7 +1508,7 @@ def fit_federated(
     small_msg = small_site_message(r1_agg.site_counts)
     if small_msg is not None:
         fit_warnings.append(small_msg)
-        warnings.warn(small_msg, TohoRegimeWarning, stacklevel=2)
+        warn_user(small_msg)
 
     q_rule = resolve_quantile_rule(
         quantile_pre,
@@ -1518,7 +1518,7 @@ def fit_federated(
     )
     if q_rule.message is not None:
         fit_warnings.append(q_rule.message)
-        warnings.warn(q_rule.message, TohoRegimeWarning, stacklevel=2)
+        warn_user(q_rule.message)
 
     # Optional quantile exchange (only when quantile_pre is True or candidate for 'auto')
     n_rounds = 2
@@ -1556,7 +1556,7 @@ def fit_federated(
                 )
             )
             fit_warnings.append(withheld_msg)
-            warnings.warn(withheld_msg, TohoRegimeWarning, stacklevel=2)
+            warn_user(withheld_msg)
         cand_qm: QuantileBarycenterMap | None = None
         if use_quantiles:
             cand_qm, skew_excess = aggregate_quantile_stats(
@@ -1595,7 +1595,7 @@ def fit_federated(
 
     if quantile_active and mean_shrinkage == "eb" and small_msg is not None:
         fit_warnings.append(MEAN_SHRINKAGE_OFF_MESSAGE)
-        warnings.warn(MEAN_SHRINKAGE_OFF_MESSAGE, TohoRegimeWarning, stacklevel=2)
+        warn_user(MEAN_SHRINKAGE_OFF_MESSAGE)
 
     # Round 2: Local standardized Ledoit-Wolf + exact pooled global Ledoit-Wolf sufficient stats
     r2_stats: list[SiteRound2Stats] = []

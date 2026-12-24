@@ -14,7 +14,6 @@ contains `harmonize_table()`.
 from __future__ import annotations
 
 import copy
-import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -25,7 +24,7 @@ import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.utils.validation import check_is_fitted
 
-from toho._warnings import TohoRegimeWarning
+from toho._warnings import TohoRegimeWarning, warn_user
 from toho.covariates import (
     ConfoundedMode,
     CovariateDesignEncoder,
@@ -150,8 +149,9 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         shrinking irrelevant nuisance features to zero.
     orthogonalize_nuisance : bool, default=True
         If True (default), projects nuisance features strictly orthogonal to `[1, C_bio]` on
-        training data before subtraction so protected biological covariates cannot be attenuated
-        when nuisance correlates with biology. If False, subtracts centered nuisance directly
+        training data before subtraction. On training rows, the removed effect is then uncorrelated
+        with the protected covariates, except where out-of-distribution damping changes it. New rows
+        have no such guarantee. If False, subtracts centered nuisance directly
         using the joint Frisch-Waugh-Lovell slope.
     batch_order : {"auto", "given"}, default="auto"
         Execution order for sequential multi-batch `site_col=[...]`. `"auto"` greedily selects the
@@ -542,7 +542,7 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
             on_confounded=self.on_confounded,
         ):
             self.fit_warnings_.append(msg)
-            warnings.warn(msg, TohoRegimeWarning, stacklevel=3)
+            warn_user(msg)
 
     def _unseen_batch_levels(
         self,
@@ -632,7 +632,7 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
             )
         if parts:
             # Level 5 is the caller: scikit-learn wraps transform() in one more frame
-            warnings.warn(" ".join(parts), TohoRegimeWarning, stacklevel=5)
+            warn_user(" ".join(parts))
 
     def _fit_effects(
         self,
@@ -742,7 +742,7 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
                 f"be estimated, so it is not removed."
             )
             self.fit_warnings_.append(msg)
-            warnings.warn(msg, TohoRegimeWarning, stacklevel=4)
+            warn_user(msg)
         if model.n_nuisance_features_ == 0:
             return False
         self.nuisance_model_ = model
@@ -776,7 +776,7 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         small_msg = small_site_message(self.site_counts_)
         if small_msg is not None:
             self.fit_warnings_.append(small_msg)
-            warnings.warn(small_msg, TohoRegimeWarning, stacklevel=2)
+            warn_user(small_msg)
 
         # Resolve robust estimation regime (auto-gated on gross training outlier rate/magnitude)
         use_robust = self._resolve_robust(x_tr, sites_tr)
@@ -790,7 +790,7 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         )
         if q_rule.message is not None:
             self.fit_warnings_.append(q_rule.message)
-            warnings.warn(q_rule.message, TohoRegimeWarning, stacklevel=2)
+            warn_user(q_rule.message)
         use_quantile = q_rule.active
 
         # Stage 1a: Biological covariate encoding (+ optional longitudinal LME random intercepts)
@@ -887,7 +887,7 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
             mean_shrinkage = "none"
             if small_msg is not None:
                 self.fit_warnings_.append(MEAN_SHRINKAGE_OFF_MESSAGE)
-                warnings.warn(MEAN_SHRINKAGE_OFF_MESSAGE, TohoRegimeWarning, stacklevel=2)
+                warn_user(MEAN_SHRINKAGE_OFF_MESSAGE)
 
         # Standardize residuals strictly on training set before covariance estimation
         if use_robust:
@@ -1446,12 +1446,10 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         if not self.lme_.predicts_new_subjects:
             stored = self.lme_.subject_to_idx_
             if inputs.subjects is None or any(str(u) not in stored for u in inputs.subjects):
-                warnings.warn(
+                warn_user(
                     "An earlier version of toho fitted this model, so it cannot predict the effects of "
                     "subjects that were not in training. Their effects are zero, which distorts their "
-                    "harmonized values. Refit the model.",
-                    TohoRegimeWarning,
-                    stacklevel=5,
+                    "harmonized values. Refit the model."
                 )
             return None
         # A row at an unknown site passes through unchanged. Its unknown site effect must not change
@@ -1534,11 +1532,9 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
                 problem += "The training average is used for these rows."
         if problem:
             # Level 3 is the caller of adapt_unseen_site()
-            warnings.warn(
+            warn_user(
                 f"{problem} If the mix of these covariates differs from the training data, their effect "
-                f"becomes part of the site effect.",
-                TohoRegimeWarning,
-                stacklevel=3,
+                f"becomes part of the site effect."
             )
         return effect
 
@@ -1882,7 +1878,7 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
 
         small_msg = small_site_message({s: target.site_counts_[s] for s in uniq_cal_sites})
         if small_msg is not None:
-            warnings.warn(small_msg, TohoRegimeWarning, stacklevel=2)
+            warn_user(small_msg)
         return target
 
     def _calibrate_longitudinal_effects(
@@ -2011,14 +2007,12 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         """Report that the loaded file holds no subject effects."""
         if any(lme.subjects_removed_ for lme in self._longitudinal_models()):
             # Level 3 is the caller of load()
-            warnings.warn(
+            warn_user(
                 "This model was saved without subject IDs and effects. The effect of each subject, also of "
                 "a training subject, is predicted from its rows in the call. Pass all visits of a subject "
                 "in one call. inverse_transform() does not restore the original values of output that the "
                 "unsaved model gave for only some visits of a subject. Save with include_subjects=True to "
-                "keep the training effects.",
-                TohoRegimeWarning,
-                stacklevel=3,
+                "keep the training effects."
             )
 
     @classmethod
