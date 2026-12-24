@@ -127,6 +127,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ft.add_argument("--covar-cols", type=str, default=None, help="Comma-separated covariate columns.")
     p_ft.add_argument(
+        "--fit-only-covar-cols",
+        type=str,
+        default=None,
+        help="Comma-separated covariates used to fit but not to transform. List prediction targets here.",
+    )
+    p_ft.add_argument(
         "--spline-cols",
         type=str,
         default=None,
@@ -402,6 +408,7 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> i
             raise ValueError("Provide --features or --features-prefix for `toho fit-transform`.")
         site_col_parsed = _parse_site_col(args.site_col)
         covars = _parse_csv_arg(args.covar_cols)
+        fit_only_covars = _parse_csv_arg(args.fit_only_covar_cols)
         splines = _parse_csv_arg(args.spline_cols)
         nuisance_cols = _parse_csv_arg(args.nuisance_cols)
         nuisance_splines = _parse_csv_arg(args.nuisance_spline_cols)
@@ -440,6 +447,7 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> i
             robust=_parse_quantile_pre(args.robust),
             domain_mode=args.domain_mode,
             on_confounded=args.on_confounded,
+            fit_only_covar_cols=fit_only_covars,
         )
         harm_df = harm.fit_transform(df)
         assert isinstance(harm_df, pd.DataFrame)
@@ -449,13 +457,14 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> i
             harm.save(args.save_model)
 
         all_nuis = list(dict.fromkeys(list(nuisance_cols or []) + list(nuisance_splines or []))) or None
+        report_covars = [*(covars or []), *(fit_only_covars or [])] or None
         if args.audit or args.audit_json is not None:
             audit = audit_harmonization(
                 df,
                 harm_df,
                 feature_cols=harm.feature_cols_,
                 site_col=site_col_parsed,
-                covar_cols=covars,
+                covar_cols=report_covars,
                 spline_cols=splines,
                 nuisance_cols=all_nuis,
                 run_classifiers=not args.no_classifiers,
@@ -480,7 +489,7 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> i
                 harm_df,
                 harm.feature_cols_,
                 site_col=plot_site_col,
-                covar_cols=covars,
+                covar_cols=report_covars,
                 spline_cols=splines,
                 subject_col=args.subject_col,
                 time_col=args.random_slope_col,

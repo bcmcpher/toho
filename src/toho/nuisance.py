@@ -408,9 +408,14 @@ class ContinuousNuisanceModel:
         nuis_data: pd.DataFrame | np.ndarray | None,
         c_tr: np.ndarray | None = None,
         *,
+        fit_only: np.ndarray | None = None,
         groups: np.ndarray | None = None,
     ) -> ContinuousNuisanceModel:
-        """Fit nuisance encoder, biological projection, OOD Mahalanobis guard, and SVD-GCV/LOSO slopes."""
+        """Fit nuisance encoder, biological projection, OOD Mahalanobis guard, and SVD-GCV/LOSO slopes.
+
+        The slopes are also adjusted for the covariates in `fit_only`. `predict_effect()` does not
+        need these.
+        """
         nuis_clipped = self._fit_and_clip(nuis_data)
         self.encoder_ = CovariateDesignEncoder(
             covar_cols=self.nuisance_cols,
@@ -436,8 +441,12 @@ class ContinuousNuisanceModel:
         self.w_orth_ = w_orth
 
         y_centered = resid_tr - np.mean(resid_tr, axis=0, keepdims=True)
+        m_fit = m_orth
+        if fit_only is not None:
+            adjust = fit_only if c_tr is None else np.hstack([c_tr, fit_only])
+            m_fit, _ = _fit_orthogonal_projection(m_tr, adjust)
         theta, alphas = _fit_ridge_svd_gcv(
-            m_orth,
+            m_fit,
             y_centered,
             ridge_alpha=self.ridge_alpha,
             groups=groups,

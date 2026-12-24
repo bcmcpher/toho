@@ -293,6 +293,7 @@ _PARAM_SPECS: dict[str, _ParamSpec] = {
     "domain_mode": _ParamSpec(write=_write_str_or_mapping, if_missing="none"),
     "return_features_only": _ParamSpec(read=bool),
     "on_confounded": _ParamSpec(if_missing="error"),
+    "fit_only_covar_cols": _ParamSpec(write=_names, if_missing=None),
 }
 
 
@@ -302,6 +303,33 @@ def _read_params(params: Mapping[str, Any]) -> dict[str, Any]:
         name: spec.read(params[name] if spec.if_missing is _REQUIRED else params.get(name, spec.if_missing))
         for name, spec in _PARAM_SPECS.items()
     }
+
+
+def _hstack(*blocks: np.ndarray | None) -> np.ndarray | None:
+    """Join design blocks that share rows. A single block is returned as it is."""
+    present = [b for b in blocks if b is not None]
+    return (np.hstack(present) if len(present) > 1 else present[0]) if present else None
+
+
+def _same_information(target: np.ndarray, column: np.ndarray) -> bool:
+    """Return True if `target` equals `column`, apart from a relabeling or a linear rescaling."""
+    known = ~(pd.isna(target) | pd.isna(column))
+    a, b = target[known], column[known]
+    codes_a, levels_a = pd.factorize(a)
+    codes_b, _ = pd.factorize(b)
+    if len(a) < 3 or len(levels_a) < 2:
+        return False
+    # Codes follow the order of appearance, so they are equal exactly if the values map one to one.
+    # That is always so when no value repeats, and then it says nothing.
+    if len(levels_a) <= len(a) / 2 and np.array_equal(codes_a, codes_b):
+        return True
+    try:
+        a_num, b_num = a.astype(np.float64), b.astype(np.float64)
+    except (TypeError, ValueError):
+        return False
+    if np.ptp(b_num) == 0.0 or not (np.all(np.isfinite(a_num)) and np.all(np.isfinite(b_num))):
+        return False
+    return bool(abs(np.corrcoef(a_num, b_num)[0, 1]) > 1.0 - 1e-10)
 
 
 @dataclass(frozen=True)
@@ -439,6 +467,13 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         Response when a covariate, or a combination of covariates, varies only between sites. Its
         effect cannot be separated from the site effect, so harmonization would remove it.
         Strong but incomplete confounding always gives a `TohoRegimeWarning`.
+    fit_only_covar_cols : Sequence[str], optional
+        Covariates that adjust the estimated site effects and the other slopes, but are not used in
+        `transform()`. List a prediction target here and not in `covar_cols`. With `covar_cols`,
+        `transform()` restores the effect from the row's own value, which leaks the target into the
+        features. Numeric columns enter linearly. The site map also rescales the effect of these
+        covariates, because it cannot tell it apart from other variation in a new row. Needs a
+        DataFrame for `X` or `covars`.
 
     Attributes
     ----------
@@ -529,6 +564,10 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
     # True on the internal stages of a multi-batch model. The outer model runs the input checks.
     _is_stage: bool = False
 
+    # Fitted effect of `fit_only_covar_cols`. Only adapt_unseen_site() uses it after fit().
+    fit_only_encoder_: CovariateDesignEncoder | None = None
+    fit_only_beta_: np.ndarray | None = None
+
     def __init__(
         self,
         feature_cols: Sequence[str] | None = None,
@@ -566,6 +605,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         domain_mode: DomainMode = "none",
         return_features_only: bool = False,
         on_confounded: ConfoundedMode = "error",
+        fit_only_covar_cols: Sequence[str] | None = None,
     ) -> None:
         self.feature_cols = feature_cols
         self.site_col = site_col
@@ -602,6 +642,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.domain_mode = domain_mode
         self.return_features_only = return_features_only
         self.on_confounded = on_confounded
+        self.fit_only_covar_cols = fit_only_covar_cols
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         """Restore a pickled harmonizer, and reject one that an earlier version wrote."""
@@ -612,7 +653,46 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 "This pickled or .joblib model was saved by an earlier version of toho and cannot be "
                 "used. Refit the model, and save it as .toho to keep it readable by later versions."
             )
-        super().__setstate__(state)
+        super().__setstate__({"fit_only_covar_cols": None, **state})
+
+    def _encode_covariates(
+        self, cov_input: pd.DataFrame | np.ndarray | None
+    ) -> tuple[CovariateDesignEncoder, np.ndarray | None, CovariateDesignEncoder | None, np.ndarray | None]:
+        """Fit the encoders. Return encoder and design of the protected, then the fit-only covariates."""
+        enc = CovariateDesignEncoder(
+            covar_cols=self.covar_cols, spline_cols=self.spline_cols, n_knots=self.n_knots
+        )
+        c_arr = enc.fit_transform(cov_input)
+        if not self.fit_only_covar_cols:
+            return (enc, c_arr, None, None)
+        if not isinstance(cov_input, pd.DataFrame):
+            raise ValueError(
+                "fit_only_covar_cols names columns, so covariates must be a DataFrame. Pass a DataFrame "
+                "as X or as covars."
+            )
+        fit_only_enc = CovariateDesignEncoder(covar_cols=self.fit_only_covar_cols)
+        return (enc, c_arr, fit_only_enc, fit_only_enc.fit_transform(cov_input))
+
+    def _check_target(self, y: Any, cov_input: pd.DataFrame | np.ndarray | None, n_rows: int) -> None:
+        """Raise if the prediction target `y` is also a protected covariate."""
+        targets = np.asarray(y)
+        if targets.ndim == 0 or targets.shape[0] != n_rows:
+            raise ValueError(f"y must have one value per row of X ({n_rows}); got shape {targets.shape}.")
+        columns: dict[str, np.ndarray] = {}
+        if isinstance(cov_input, pd.DataFrame):
+            names = dict.fromkeys([*(self.covar_cols or []), *(self.spline_cols or [])])
+            columns = {c: np.asarray(cov_input[c]) for c in names if c in cov_input.columns}
+        elif cov_input is not None:
+            arr = np.asarray(cov_input).reshape(n_rows, -1)
+            columns = {f"covars[:, {j}]": arr[:, j] for j in range(arr.shape[1])}
+        per_target = targets.reshape(n_rows, -1).T
+        found = [name for name, col in columns.items() if any(_same_information(t, col) for t in per_target)]
+        if found:
+            raise ValueError(
+                f"The prediction target y is also a protected covariate: {found}. transform() restores "
+                f"covariate effects from the covariate values of each row, so every harmonized row would "
+                f"contain a function of its own label. Move these columns to fit_only_covar_cols."
+            )
 
     def _check_confounding(
         self,
@@ -620,12 +700,11 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         batches: Mapping[str, np.ndarray],
     ) -> None:
         """Raise or warn when a covariate cannot be separated from the batch columns."""
-        enc = CovariateDesignEncoder(
-            covar_cols=self.covar_cols, spline_cols=self.spline_cols, n_knots=self.n_knots
-        )
-        c_arr = enc.fit_transform(cov_input)
+        enc, protected, fit_only_enc, fit_only = self._encode_covariates(cov_input)
+        c_arr = _hstack(protected, fit_only)
         if c_arr is None:
             return
+        sources = enc.output_sources() + (fit_only_enc.output_sources() if fit_only_enc is not None else [])
         dummies: list[np.ndarray] = []
         site_ss: dict[str, np.ndarray] = {}
         for col, labels in batches.items():
@@ -643,7 +722,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         for msg in check_site_confounding(
             resid.T @ resid,
             centered.T @ centered,
-            enc.output_sources(),
+            sources,
             site_ss,
             within_dof=c_arr.shape[0] - int(design_rank),
             on_confounded=self.on_confounded,
@@ -749,6 +828,12 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             raise ValueError(
                 f"Columns cannot appear in both protected covariates (covar_cols/spline_cols) "
                 f"and nuisance_cols/nuisance_spline_cols: {overlap}."
+            )
+        overlap = sorted((bio_cols | nuis_cols) & set(self.fit_only_covar_cols or []))
+        if overlap:
+            raise ValueError(
+                f"Columns in fit_only_covar_cols cannot also be in covar_cols, spline_cols, nuisance_cols "
+                f"or nuisance_spline_cols: {overlap}."
             )
 
     def _resolve_inputs(
@@ -929,51 +1014,64 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         slopes_tr: np.ndarray | None,
         *,
         robust: bool,
-    ) -> tuple[np.ndarray, np.ndarray | None, dict[str, np.ndarray]]:
-        """Fit Stage 1a (covariate and subject effects). Return residuals, design and site intercepts."""
-        self.covariate_encoder_ = CovariateDesignEncoder(
-            covar_cols=self.covar_cols,
-            spline_cols=self.spline_cols,
-            n_knots=self.n_knots,
-        )
-        c_tr = self.covariate_encoder_.fit_transform(cov_input)
+        nuisance: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, dict[str, np.ndarray]]:
+        """Fit Stage 1a: covariate, fit-only covariate and subject effects.
+
+        Returns the residuals, the design of the protected covariates, the design of the fit-only
+        covariates, and the site intercepts. The residuals exclude the fit-only effects, so that these
+        do not bias the site statistics. `transform()` leaves those effects in the data.
+        `nuisance` is a known nuisance effect in the units of the residuals, removed before the fit.
+        """
+        self.covariate_encoder_, c_tr, self.fit_only_encoder_, d_tr = self._encode_covariates(cov_input)
+        design = _hstack(c_tr, d_tr)
+        n_c = c_tr.shape[1] if c_tr is not None else 0
 
         self.use_longitudinal_ = subjs_tr is not None
         self.lme_ = None
         self.long_mu_ = None
         self.long_sd_ = None
         if subjs_tr is None:
-            resid_tr, self.beta_, site_intercepts = fit_covariate_and_site_effects(
-                x_tr,
+            resid_tr, beta, site_intercepts = fit_covariate_and_site_effects(
+                x_tr if nuisance is None else x_tr - nuisance,
                 sites_tr,
-                c_tr,
+                design,
                 ridge_alpha=self.ridge_alpha,
                 robust=robust,
                 huber_k=self.robust_huber_k,
             )
-            return (resid_tr, c_tr, site_intercepts)
+        else:
+            self.long_mu_ = np.mean(x_tr, axis=0)
+            sd_g = np.std(x_tr, axis=0)
+            self.long_sd_ = np.where(sd_g > _EPS, sd_g, 1.0)
+            z0_tr = (x_tr - self.long_mu_) / self.long_sd_
+            self.lme_ = LongitudinalLMEEffects(
+                n_passes=2,
+                ridge_alpha=self.ridge_alpha,
+                solver=self.lme_solver,
+            ).fit(
+                z0_tr if nuisance is None else z0_tr - nuisance,
+                sites_tr,
+                subjs_tr,
+                design,
+                slope_tr=slopes_tr,
+            )
+            beta = self.lme_.beta_
+            effects = _RowEffects(
+                design=design,
+                covariate=(
+                    design @ beta if (design is not None and beta is not None) else np.zeros_like(z0_tr)
+                ),
+                subject=self.lme_.predict_subject_effects(subjs_tr, x_tr.shape[1], slope_vals=slopes_tr),
+            )
+            resid_tr = self._remove_effects(x_tr, effects, nuisance)
+            site_intercepts = self.lme_.site_effects_
+            if d_tr is not None and beta is not None:
+                self.lme_.beta_ = beta[:n_c]
 
-        self.long_mu_ = np.mean(x_tr, axis=0)
-        sd_g = np.std(x_tr, axis=0)
-        self.long_sd_ = np.where(sd_g > _EPS, sd_g, 1.0)
-        z0_tr = (x_tr - self.long_mu_) / self.long_sd_
-        self.lme_ = LongitudinalLMEEffects(
-            n_passes=2,
-            ridge_alpha=self.ridge_alpha,
-            solver=self.lme_solver,
-        ).fit(z0_tr, sites_tr, subjs_tr, c_tr, slope_tr=slopes_tr)
-        beta = self.lme_.beta_
-        self.beta_ = beta if (beta is not None and beta.shape[0] > 0) else None
-        effects = _RowEffects(
-            design=c_tr,
-            covariate=(
-                c_tr @ self.beta_
-                if (c_tr is not None and self.beta_ is not None)
-                else np.zeros_like(z0_tr)
-            ),
-            subject=self.lme_.predict_subject_effects(subjs_tr, x_tr.shape[1], slope_vals=slopes_tr),
-        )
-        return (self._remove_effects(x_tr, effects), c_tr, self.lme_.site_effects_)
+        self.beta_ = beta[:n_c] if (beta is not None and n_c > 0) else None
+        self.fit_only_beta_ = beta[n_c:] if (beta is not None and d_tr is not None) else None
+        return (resid_tr, c_tr, d_tr, site_intercepts)
 
     def _fit_single_site_core(
         self,
@@ -1059,7 +1157,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.quantile_skew_excess_ = 0.0
 
         # Stage 1a: Biological covariate encoding (+ optional longitudinal LME random intercepts)
-        resid_tr, c_tr, site_intercepts = self._fit_effects(
+        resid_tr, c_tr, d_tr, site_intercepts = self._fit_effects(
             x_tr, sites_tr, cov_input, subjs_tr, slopes_tr, robust=use_robust
         )
 
@@ -1079,6 +1177,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 resid_tr,
                 nuis_input,
                 c_tr,
+                fit_only=d_tr,
                 groups=nuis_groups_tr if nuis_groups_tr is not None else sites_tr,
             )
             if nuis_mod.n_nuisance_features_ > 0:
@@ -1086,7 +1185,14 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 self.nuisance_active_ = True
                 self.nuisance_alphas_ = nuis_mod.alphas_
                 nuis_eff_tr = nuis_mod.predict_effect(nuis_input, c_tr, x_tr.shape[0], x_tr.shape[1])
-                resid_tr = resid_tr - nuis_eff_tr
+                if d_tr is None:
+                    resid_tr = resid_tr - nuis_eff_tr
+                else:
+                    # The first fit did not contain the nuisance columns, so the fit-only effect took
+                    # up any nuisance effect that correlates with it. Fit it again without that part.
+                    resid_tr, *_ = self._fit_effects(
+                        x_tr, sites_tr, cov_input, subjs_tr, slopes_tr, robust=use_robust, nuisance=nuis_eff_tr
+                    )
                 site_intercepts = {
                     str(s): (
                         _huber_location(resid_tr[sites_tr == s], k=self.robust_huber_k)
@@ -1121,13 +1227,13 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             scale_beta = fit_log_scale_effects(
                 e_tr,
                 sites_tr,
-                c_tr,
+                _hstack(c_tr, d_tr),
                 ridge_alpha=self.scale_ridge_alpha,
                 log_clip=self.scale_log_clip,
             )
             if scale_beta is not None:
                 self.heteroscedastic_active_ = True
-                self.scale_beta_ = scale_beta
+                self.scale_beta_ = scale_beta[: c_tr.shape[1]]
                 self.scale_target_intercept_ = target_int
                 self.scale_site_offsets_ = site_offsets
                 sigma_bio_tr = self._predict_bio_scale(c_tr)
@@ -1251,12 +1357,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             ref_map = {str(k): str(v) for k, v in self.reference_site.items()}
 
         # Encode covariates once for covariate-adjusted eta^2 auditing & joint mean FWL projection
-        c_eval_enc = CovariateDesignEncoder(
-            covar_cols=self.covar_cols,
-            spline_cols=self.spline_cols,
-            n_knots=self.n_knots,
-        )
-        c_eval = c_eval_enc.fit_transform(cov_input)
+        c_eval_enc, c_protected, _, c_fit_only = self._encode_covariates(cov_input)
+        c_eval = _hstack(c_protected, c_fit_only)
 
         def _measure_all_eta2(x_cur: np.ndarray) -> dict[str, float]:
             out: dict[str, float] = {}
@@ -1363,9 +1465,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 nuisance_cols=joint_cols,
                 ridge_alpha=1e-4,
                 orthogonalize_bio=False,
-            ).fit(x_cur, batch_df_tr, c_eval)
+            ).fit(x_cur, batch_df_tr, c_protected, fit_only=c_fit_only)
             mean_eff_tr = joint_mean_mod.predict_effect(
-                batch_df_tr, c_eval, x_tr.shape[0], x_tr.shape[1]
+                batch_df_tr, c_protected, x_tr.shape[0], x_tr.shape[1]
             )
             x_cur = x_cur - mean_eff_tr
             self.joint_batch_mean_model_ = joint_mean_mod
@@ -1586,7 +1688,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         X : DataFrame or ndarray of shape (n_samples, n_features)
             Training table or 2D feature array. Must contain finite values and at least one row.
         y : Any, optional
-            Ignored; accepted for `scikit-learn` pipeline compatibility.
+            Prediction target, as passed by a `scikit-learn` `Pipeline`. It is not used in the fit.
+            It is compared with `covar_cols` and `spline_cols`, because a target that is also a
+            protected covariate leaks into the harmonized features.
         sites : Sequence, ndarray, or Mapping, optional
             Site labels when passing a NumPy array (or overriding `site_col` on a DataFrame).
             For multi-batch NumPy inputs, may be a mapping `{batch_name: array}` or 2D array.
@@ -1610,9 +1714,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         ValueError
             If `X`, covariates, nuisance, `sites`, `subjects`, or `random_slopes` contain
             missing/non-finite values, missing column names, empty rows, or invalid parameter
-            combinations.
+            combinations. If `y` holds the same information as a protected covariate.
         """
-        del y
         x_tr, sites_tr, batch_dict, cov_input, nuis_input, subjs_tr, slopes_tr, fcols = (
             self._resolve_inputs(
                 X,
@@ -1628,6 +1731,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             raise ValueError("Input feature matrix X must contain at least one sample.")
         if not np.all(np.isfinite(x_tr)):
             raise ValueError("Input feature matrix contains NaN or Inf values.")
+        if y is not None:
+            self._check_target(y, cov_input, x_tr.shape[0])
         if slopes_tr is not None and subjs_tr is None:
             raise ValueError(
                 "random_slope_col / random_slopes requires subject_col (or subjects=...) for longitudinal mode."
@@ -1668,6 +1773,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.feature_domains_ = list(self.domain_link_.feature_domains_)
         x_work = self.domain_link_.forward(x_tr)
         self.batch_skipped_levels_ = {}
+        self.fit_only_encoder_ = None
+        self.fit_only_beta_ = None
 
         if not self._is_stage:
             if batch_dict is not None:
@@ -1736,7 +1843,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 raise ValueError(f"robust must be True, False, or 'auto'; got {self.robust!r}.")
             self.robust_active_ = use_robust_sf
 
-            resid_tr, c_tr, _ = self._fit_effects(
+            resid_tr, c_tr, d_tr, _ = self._fit_effects(
                 x_work, dummy_sites, cov_input, subjs_tr, slopes_tr, robust=use_robust_sf
             )
 
@@ -1747,7 +1854,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 ridge_alpha=self.nuisance_ridge_alpha,
                 orthogonalize_bio=self.orthogonalize_nuisance,
                 clip_quantiles=self.nuisance_clip_quantiles,
-            ).fit(resid_tr, nuis_input, c_tr, groups=nuis_groups_tr)
+            ).fit(resid_tr, nuis_input, c_tr, fit_only=d_tr, groups=nuis_groups_tr)
             if nuis_only.n_nuisance_features_ == 0:
                 raise ValueError(
                     "Site-ID-free mode (site_col=None) encoded 0 nuisance features; check nuisance_cols / nuisance."
@@ -1970,7 +2077,10 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         subjects: Sequence[Any] | np.ndarray | None = None,
         random_slopes: Sequence[Any] | np.ndarray | None = None,
     ) -> pd.DataFrame | np.ndarray:
-        """Apply frozen training harmonization maps to `X` with zero test leakage.
+        """Apply frozen training harmonization maps to `X`. No statistic is estimated on `X`.
+
+        The output of a row depends on its own `covar_cols` and `spline_cols` values. Never list a
+        prediction target there; use `fit_only_covar_cols`, which this method ignores.
 
         Unseen sites pass through flat categorical BW-OT unchanged (until registered via
         `adapt_unseen_site()`) and raise a `TohoRegimeWarning`, receive automatic zero-shot parent-level transport in Hierarchical
@@ -2219,6 +2329,10 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         In Hierarchical `BW-OT` (`nested_hierarchical`), automatically blends each unseen site's
         calibration covariance toward its known parent (e.g., vendor) covariance prior rather than
         the flat global pooled covariance.
+
+        The rows of `X_cal` are training data. Include the `fit_only_covar_cols` columns, so that a
+        different mix of these covariates is not taken for a site effect. Without them, a
+        `TohoRegimeWarning` is raised and the training average is assumed.
         """
         self._check_is_fitted()
         target = self if inplace else copy.deepcopy(self)
@@ -2343,6 +2457,19 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         resid_all = target._remove_effects(
             x_cal, effects, target._nuisance_effect(n_cal, nuis_input, effects)
         )
+        if target.fit_only_encoder_ is not None and target.fit_only_beta_ is not None:
+            columns = list(target.fit_only_covar_cols or [])
+            if isinstance(cov_input, pd.DataFrame) and all(c in cov_input.columns for c in columns):
+                fit_only = target.fit_only_encoder_.transform(cov_input)
+                assert fit_only is not None
+                resid_all = resid_all - fit_only @ target.fit_only_beta_
+            else:
+                warnings.warn(
+                    f"The calibration data do not have all fit_only_covar_cols {columns}. If their mix "
+                    f"differs from the training data, their effect becomes part of the site effect.",
+                    TohoRegimeWarning,
+                    stacklevel=2,
+                )
 
         sigma_bio_all: np.ndarray | None = (
             target._predict_bio_scale(effects.design)
@@ -2474,6 +2601,12 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         if self.beta_ is not None:
             raw_arrays["beta"] = self.beta_
 
+        fit_only_meta: dict[str, Any] | None = None
+        if self.fit_only_encoder_ is not None and self.fit_only_beta_ is not None:
+            fit_only_meta, fit_only_arrays = self.fit_only_encoder_.to_state()
+            raw_arrays.update({f"fit_only__{k}": v for k, v in fit_only_arrays.items()})
+            raw_arrays["fit_only__beta"] = self.fit_only_beta_
+
         nuis_meta: dict[str, Any] | None = None
         if self.nuisance_active_ and self.nuisance_model_ is not None:
             nuis_meta, nuis_arrays = self.nuisance_model_.to_state(prefix="nuis_")
@@ -2513,6 +2646,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             "fitted": fitted_meta,
             "domain_link": dom_meta,
             "covariate_encoder": cov_meta,
+            "fit_only_encoder": fit_only_meta,
             "nuisance_model": nuis_meta,
             "bw_map": bw_meta,
             "quantile_map": q_meta,
@@ -2654,6 +2788,12 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         obj.covariate_encoder_ = CovariateDesignEncoder.from_state(
             meta["covariate_encoder"], local_arrays
         )
+        fit_only_meta = meta.get("fit_only_encoder")
+        if fit_only_meta is not None:
+            fo_prefix = "fit_only__"
+            fo_arrays = {k[len(fo_prefix) :]: v for k, v in local_arrays.items() if k.startswith(fo_prefix)}
+            obj.fit_only_encoder_ = CovariateDesignEncoder.from_state(fit_only_meta, fo_arrays)
+            obj.fit_only_beta_ = np.asarray(fo_arrays["beta"], dtype=np.float64)
         nuis_meta = meta.get("nuisance_model")
         if nuis_meta is not None:
             obj.nuisance_model_ = ContinuousNuisanceModel.from_state(nuis_meta, local_arrays)
@@ -2799,7 +2939,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
     ) -> tuple[TohoHarmonizer, FederatedFitReport]:
         """Fit a `TohoHarmonizer` across decentralized site tables with zero subject rows shared.
 
-        Convenience classmethod delegating to `toho.federated.fit_federated()`.
+        Convenience classmethod delegating to `toho.federated.fit_federated()`. It does not support
+        `fit_only_covar_cols`: do not list a prediction target in `covar_cols` or `spline_cols`.
 
         Parameters
         ----------
@@ -2872,6 +3013,7 @@ def harmonize_table(
     robust: RobustMode = "auto",
     domain_mode: DomainMode = "none",
     on_confounded: ConfoundedMode = "error",
+    fit_only_covar_cols: Sequence[str] | None = None,
     return_diagnostics: Literal[False] = False,
     run_audit_classifiers: bool = True,
 ) -> pd.DataFrame: ...
@@ -2906,6 +3048,7 @@ def harmonize_table(
     robust: RobustMode = "auto",
     domain_mode: DomainMode = "none",
     on_confounded: ConfoundedMode = "error",
+    fit_only_covar_cols: Sequence[str] | None = None,
     return_diagnostics: Literal[True],
     run_audit_classifiers: bool = True,
 ) -> tuple[pd.DataFrame, HarmonizationAudit]: ...
@@ -2939,6 +3082,7 @@ def harmonize_table(
     robust: RobustMode = "auto",
     domain_mode: DomainMode = "none",
     on_confounded: ConfoundedMode = "error",
+    fit_only_covar_cols: Sequence[str] | None = None,
     return_diagnostics: bool = False,
     run_audit_classifiers: bool = True,
 ) -> pd.DataFrame | tuple[pd.DataFrame, HarmonizationAudit]:
@@ -2975,6 +3119,7 @@ def harmonize_table(
         robust=robust,
         domain_mode=domain_mode,
         on_confounded=on_confounded,
+        fit_only_covar_cols=fit_only_covar_cols,
     )
     harm_out = harm.fit_transform(df)
     assert isinstance(harm_out, pd.DataFrame)
@@ -2986,7 +3131,7 @@ def harmonize_table(
         harm_out,
         feature_cols=harm.feature_cols_,
         site_col=site_col,
-        covar_cols=covar_cols,
+        covar_cols=[*(covar_cols or []), *(fit_only_covar_cols or [])] or None,
         spline_cols=spline_cols,
         nuisance_cols=list(dict.fromkeys(list(nuisance_cols or []) + list(nuisance_spline_cols or [])))
         or None,
