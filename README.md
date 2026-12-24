@@ -12,7 +12,7 @@ It implements **Double-Shrinkage Bures-Wasserstein Optimal Transport (`BW-OT`)**
 ## Why `toho`?
 
 1. **Full multivariate covariance alignment with minimum biological distortion:** Aligns every site's mean and $P \times P$ covariance onto the unique Bures-Wasserstein Fréchet barycenter $\mathbf{B}$ (or a user-specified `reference_site`) using the symmetric positive-definite Monge-Brenier optimal transport map $\mathbf{A}_s = \tilde{\Sigma}_s^{-1/2}(\tilde{\Sigma}_s^{1/2}\mathbf{B}\tilde{\Sigma}_s^{1/2})^{1/2}\tilde{\Sigma}_s^{-1/2}$, minimizing $\mathbb{E}\|\mathbf{Z} - T_s(\mathbf{Z})\|_2^2$.
-2. **Small-$N$ out-of-sample stability:** Double covariance shrinkage (per-site Ledoit-Wolf shrinkage blended with pooled global Ledoit-Wolf covariance by $\alpha_s = \min(1, n_s / \max(2P, 12))$) prevents covariance collapse when $n_{\text{site}} \ll P$.
+2. **Small-$N$ out-of-sample stability:** Double covariance shrinkage (per-site Ledoit-Wolf shrinkage blended with pooled global Ledoit-Wolf covariance by $\alpha_s = \min(1, n_s / \max(2P, 12))$) prevents covariance collapse when $n_{\text{site}} \ll P$. The pooled covariance is computed within site. Empirical-Bayes shrinkage of the site means (`mean_shrinkage="eb"`) moves a small site only as far as its rows support.
 3. **Automatic non-Gaussian regime guardrail (`quantile_pre="auto"`):** Automatically applies monotone Empirical-Bayes shrunk 1D Wasserstein-1 marginal quantile pre-alignment (`Shrink-Quantile`) when $\min_s n_s \ge 25$, and falls back safely to pure affine `BW-OT` when small sites are present.
 4. **Strict train/test isolation by default:** Native `sklearn` `BaseEstimator` / `TransformerMixin` plugs directly into `Pipeline` and `cross_val_score` with zero test leakage; longitudinal mode restores random intercepts only for returning subjects (`u = 0` for unseen test subjects).
 5. **Exact analytical invertibility & safe serialization:** Supports `.inverse_transform()` and pickle-free `.toho` / `.npz` model serialization (`save()` / `TohoHarmonizer.load()`).
@@ -190,7 +190,7 @@ toho adapt --model cohort_model.toho --calibration new_site_cal.tsv --out-model 
 
 | Regime | Recommended Configuration |
 | :--- | :--- |
-| **Small-$N$ sites** ($\min_s n_s < 25$) | `quantile_pre=False` (or `"auto"`) + `cov_shrinkage="double"` |
+| **Small-$N$ sites** ($\min_s n_s < 25$) | `quantile_pre=False` (or `"auto"`) + `cov_shrinkage="double"`. Shrunk means leave part of a small site's offset in place, so its site $\eta^2$ can rise while its error falls. Use `mean_shrinkage="none"` to remove the full sample offset. Sites with fewer than 5 rows give a warning. |
 | **Skewed / non-Gaussian features** ($\min_s n_s \ge 25$) | `quantile_pre="auto"` (skewness-aware `Shrink-Quantile + BW-OT`) |
 | **Heteroscedastic biological variance** (lifespan/sex) | Add `heteroscedastic=True` (`BW-OT-LS`) |
 | **Longitudinal / repeated measures** | Add `subject_col="subject_id"` (+ `lme_solver="reml"`, `random_slope_col="time"`) |
