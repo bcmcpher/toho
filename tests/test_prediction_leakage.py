@@ -9,13 +9,14 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import sparse
 from sklearn.base import clone
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import cross_val_score
 from sklearn.pipeline import Pipeline
 
-from toho import TohoHarmonizer, TohoRegimeWarning, harmonize_table
+from toho import TohoHarmonizer, TohoRegimeWarning, extract_site_harmonizer, harmonize_table
 from toho.cli import main as cli_main
 
 FCOLS = [f"f{j}" for j in range(4)]
@@ -186,6 +187,8 @@ def _targets(df: pd.DataFrame) -> dict[str, tuple[str, Any]]:
         "categorical": ("dx", dx.astype("category")),
         "missing": ("dx", dx.where(np.arange(len(df)) > 5)),
         "column_of_2d": ("dx", np.column_stack([np.arange(len(df)) % 7, dx == "PT"])),
+        "sparse": ("dx", sparse.csr_matrix((dx == "PT").to_numpy(dtype=float)[:, None])),
+        "sparse_multilabel": ("dx", sparse.coo_matrix(np.column_stack([np.arange(len(df)) % 7, dx == "PT"]))),
         "spline": ("age", df["age"].astype(np.float32)),
         "rescaled": ("age", (df["age"] - 50.0) / 10.0),
     }
@@ -207,6 +210,7 @@ def test_target_check_accepts_other_targets_and_array_input() -> None:
     for y in (rng.normal(size=len(df)), rng.integers(0, 2, len(df)), np.arange(len(df)), np.ones(len(df))):
         model.fit(df, y)
     _model().fit(df, df["dx"])
+    model.fit(df, sparse.random(len(df), 3, density=0.3, random_state=0, format="csr"))
 
     x, sites, dx = df[FCOLS].to_numpy(), df["site_id"], (df["dx"] == "PT").to_numpy(dtype=float)
     covars = np.column_stack([df["age"], dx])
@@ -277,3 +281,70 @@ def test_no_warning_for_an_unlabeled_test_table() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         harm.transform(df.drop(columns="dx"))
+
+
+@pytest.mark.parametrize("repeats", [1, 3])
+@pytest.mark.parametrize("mode", ["ridge_blup", "reml_slope", "longitudinal_nuisance", "nested_subjects"])
+def test_training_subjects_that_differ_only_in_label_get_the_same_output(mode: str, repeats: int) -> None:
+    modes = MODES | {"nested_subjects": {"subject_col": "subject", **MODES["nested"]}}
+    df = _table(n=160 * repeats)
+    df["subject"] = [f"P{i % 160}" for i in range(len(df))]
+    df["dx"] = np.where(df["subject"].str[1:].astype(int) % 3 == 0, "PT", "HC")
+    twin = df.assign(subject=df["subject"] + "b", dx=np.where(df["dx"] == "PT", "HC", "PT"))
+    twin = twin[twin["subject"].str[1:-1].astype(int) < 40]
+    out = _model(**modes[mode]).fit_transform(pd.concat([df, twin], ignore_index=True))[FCOLS].to_numpy()
+    np.testing.assert_allclose(out[len(df) :], out[twin.index], atol=1e-10)
+
+
+@pytest.mark.parametrize(("value", "message"), [(None, "missing values"), ("MCI", "not seen.*'MCI': 100")])
+def test_calibration_rows_without_a_known_label_get_the_training_average(value: Any, message: str) -> None:
+    df = _table(2, n=1600)
+    new = df[df["site_id"] == "S3"]
+    model = _model().fit(df[df["site_id"] != "S3"])
+    partial = new.assign(dx=np.where(np.arange(len(new)) < 100, value, new["dx"]))
+    with pytest.warns(TohoRegimeWarning, match=message):
+        adapted = model.adapt_unseen_site(partial)
+
+    # The same as removing the known effect by hand and giving no labels at all
+    assert model.fit_only_encoder_ is not None and model.fit_only_beta_ is not None
+    design = model.fit_only_encoder_.transform(new)
+    assert design is not None
+    effect = design @ model.fit_only_beta_
+    effect[:100] = 0.0
+    by_hand = new.drop(columns="dx")
+    by_hand[FCOLS] = by_hand[FCOLS] - effect
+    with pytest.warns(TohoRegimeWarning, match="do not have all"):
+        expected = model.adapt_unseen_site(by_hand)
+    np.testing.assert_allclose(adapted.transform(new)[FCOLS], expected.transform(new)[FCOLS], atol=1e-10)
+
+
+@pytest.mark.parametrize("alpha", [0.0, "gcv"])
+@pytest.mark.parametrize("orthogonalize", [True, False])
+def test_nuisance_that_is_collinear_with_the_target_is_not_removed(alpha: Any, orthogonalize: bool) -> None:
+    df = _table()
+    kwargs: dict[str, Any] = {"nuisance_ridge_alpha": alpha, "orthogonalize_nuisance": orthogonalize}
+    alone = _model(nuisance_cols=["iqm"], **kwargs).fit(df)
+    df["dose"] = 3.0 * (df["dx"] == "PT") + 1.0
+    with pytest.warns(TohoRegimeWarning, match=r"\['dose'\] are collinear.*\['dx'\]"):
+        both = _model(nuisance_cols=["iqm", "dose"], **kwargs).fit(df)
+    assert both.nuisance_model_ is not None and both.nuisance_model_.theta_ is not None
+    assert alone.nuisance_model_ is not None and alone.nuisance_model_.theta_ is not None
+    np.testing.assert_allclose(both.nuisance_model_.theta_[1], 0.0, atol=1e-6)
+    np.testing.assert_allclose(both.nuisance_model_.theta_[0], alone.nuisance_model_.theta_[0], atol=1e-6)
+
+
+def test_site_export_does_not_contain_the_pooled_target_effect(tmp_path: Path) -> None:
+    df = _table()
+    model = _model().fit(df[df["site_id"] != "S3"])
+    scoped = extract_site_harmonizer(model, "S0")
+    scoped.save(tmp_path / "s.toho")
+    loaded = TohoHarmonizer.load(tmp_path / "s.toho")
+    with np.load(tmp_path / "s.toho") as data:
+        assert not [k for k in data.files if k.startswith("fit_only")]
+        assert "PT" not in bytes(data["__toho_meta_json__"].tolist()).decode()
+    own = df[df["site_id"] == "S0"]
+    for export in (scoped, loaded):
+        pd.testing.assert_frame_equal(export.transform(own), model.transform(own))
+        with pytest.warns(TohoRegimeWarning, match="does not contain the effect of fit_only_covar_cols"):
+            export.adapt_unseen_site(df[df["site_id"] == "S3"])
+    assert model.fit_only_beta_ is not None  # the original is unchanged

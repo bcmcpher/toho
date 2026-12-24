@@ -73,8 +73,11 @@ Use `fit_only_covar_cols` for the target:
 - Numeric columns enter linearly.
 - `fit()` raises an error if `y` holds the same information as a column in `covar_cols` or
   `spline_cols`. It does not detect a target that is only derived from a covariate, such as an age group.
-- With `subject_col`, put all rows of a subject in one fold. The random effect of a training subject
-  depends on that subject's label.
+- With `subject_col`, the random effect of a training subject does not contain that subject's label. Still
+  put all rows of a subject in one fold, because its rows resemble each other.
+- `adapt_unseen_site()` uses these columns if the calibration data have them. It warns, and uses the
+  training average, if a value is missing or was not seen in `fit()`.
+- A model from `extract_site_harmonizer()` does not contain the effect of these columns.
 - `fit_federated()` does not support `fit_only_covar_cols`.
 
 

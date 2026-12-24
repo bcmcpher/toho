@@ -51,10 +51,16 @@ pipelines have zero test leakage. A user who combines the two gets this error.
   sequential, longitudinal and site-free.
 - With nuisance columns, the effects are fitted a second time after the nuisance effect is known.
   Without this step, the fit-only effect takes up a part of a correlated nuisance effect.
+- The stored random effect of a training subject does not contain the subject's own fit-only values. The
+  site statistics are estimated first, with effects that are adjusted for these values. The random
+  effects are then computed again without the adjustment, with the same variance components. Two training
+  subjects that differ only in the label get the same output.
+- The nuisance slopes ignore directions that the covariates explain almost completely.
 - The `y` check also finds relabeled categories and linearly rescaled values. It does not find a target
   that is only derived from a covariate.
-- `adapt_unseen_site` uses the fit-only columns if the calibration data have them, and warns if not. The
-  fitted effect is therefore stored in the model file. The schema version did not change.
+- `adapt_unseen_site` uses the fit-only columns if the calibration data have them, and warns if not. Rows
+  with a missing or unseen value get the training average. The fitted effect is therefore stored in the
+  model file, but `extract_site_harmonizer` removes it. The schema version did not change.
 - The audit in `harmonize_table` and the CLI adjusts for the fit-only columns as covariates.
 - `fit_federated` does not have the parameter. Array covariates are rejected with it.
 
@@ -72,7 +78,7 @@ The patient effect after harmonization is 1.00.
 
 ## Limits
 
-- In longitudinal mode, the random effect of a training subject depends on that subject's label. All
-  rows of a subject must be in one fold.
+- In longitudinal mode, all rows of a subject must be in one fold, because its rows resemble each other.
+- If covariates explain a nuisance column completely, its effect stays in the data, with a warning.
 - Numeric fit-only columns enter linearly.
 - A target in `nuisance_cols` also leaks, and is not checked.
