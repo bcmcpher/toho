@@ -1,6 +1,6 @@
 # Fit-only covariates in the federated fit
 
-Status: planned, 2026-12-24. Closes the backlog item "`fit_federated` has no `fit_only_covar_cols`".
+Status: implemented, 2026-12-24. Closes the backlog item "`fit_federated` has no `fit_only_covar_cols`".
 
 ## Problem
 
@@ -65,8 +65,16 @@ removes the fit-only effect, and `serialization.py` already stores it.
 - A column in two roles, a NumPy table and a mixed column type each raise an error.
 - Without `fit_only_covar_cols`, the output and the payload sizes do not change.
 
-## Decision to confirm
+## Decision
 
-Pairs of categories: keep the risk documented, or refuse small pairs such as diagnosis by sex.
-Recommendation: keep it documented. A pair check would refuse many small sites, it would also change fits
-with `covar_cols` only, and this module is a proof of concept.
+Pairs of categories: the risk is documented, and small pairs such as diagnosis by sex are not refused. A
+pair check would refuse many small sites, it would also change fits with `covar_cols` only, and this
+module is a proof of concept.
+
+## As built
+
+- The type check also raises an error if the sites do not list the same covariates.
+- Each site sends a second schema message for the fit-only columns. It repeats the feature names.
+- `fit_federated` now creates the model object first, because `check_column_roles` needs it.
+- Without `fit_only_covar_cols`, the output and the payload sizes are identical to those of `b98cbb9` in
+  three fits, one for each quantile mode.

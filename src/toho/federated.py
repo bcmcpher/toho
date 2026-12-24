@@ -12,6 +12,7 @@ The coordinator receives these statistics of each site separately. No table row 
   the bounds of each spline covariate. The bounds are rounded outward, or supplied by the user.
 - **Round 1:** the sums of the features and of their squares, the covariate means, and the centered
   cross-products `C^T C` and `C^T X`. The coordinator solves the pooled ridge system for the slopes.
+  `C` includes the columns of `fit_only_covar_cols`, such as a diagnosis.
 - **Quantile exchange (only when `quantile_pre` applies):** a few quantiles of each feature, and the mean
   absolute skewness. Then the sums of the aligned residuals and of their squares.
 - **Round 2:** the mean, the covariance and the scatter of the standardized residuals, and the sum of
@@ -30,8 +31,10 @@ Remaining risks
 ---------------
 - Repeated fits: the difference between two fits with and without a person gives the data of that person.
 - Combinations: `C^T C` gives the number of people in each pair of categories, however small.
+  With a diagnosis in `C`, this includes the number of patients of each sex, even if it is one.
   Several statistics together can narrow down the values of a person in a small group.
   The columns are checked one by one, so a combination of columns can still single out a person.
+- Round 1 gives the mean features of the people in each category at each site, such as the patients.
 - An influential person below the 80% limit: the cross-products still give a rough estimate of the
   features of that person. Two to four people who are far from all others are not detected.
 - A site with few rows relative to the number of features: its mean, scatter and cross-products
@@ -1337,6 +1340,7 @@ def fit_federated(
     site_col: str = "site_id",
     covar_cols: Sequence[str] | None = None,
     spline_cols: Sequence[str] | None = None,
+    fit_only_covar_cols: Sequence[str] | None = None,
     quantile_pre: bool | Literal["auto"] = False,
     quantile_auto_min_n: int = 25,
     quantile_auto_min_skew: float = 0.35,
@@ -1366,6 +1370,10 @@ def fit_federated(
         Local dataset of each site.
     feature_cols, site_col, covar_cols, spline_cols : optional
         Column specifications matching `TohoHarmonizer`.
+    fit_only_covar_cols : sequence of str, optional
+        Covariates that are used in the fit, but not by `transform()`, as in `TohoHarmonizer`. Put a
+        prediction target such as a diagnosis here. Requires DataFrames. Each site sends the same
+        statistics for these columns as for `covar_cols`.
     quantile_pre : bool or "auto", default=False
         Controls optional aggregate quantile exchange (`False` uses strictly 2 rounds).
     quantile_auto_min_n : int, default=25
@@ -1410,12 +1418,36 @@ def fit_federated(
         equals the pooled fit with `robust=False` if the spline bounds are those of the pooled data
         and no site had its number of quantiles limited.
     """
-    from toho.estimator import TohoHarmonizer
+    from toho.estimator import TohoHarmonizer, _hstack
+    from toho.inputs import check_column_roles
 
     if on_confounded not in ("error", "warn"):
         raise ValueError(f"on_confounded must be 'error' or 'warn'; got {on_confounded!r}.")
     if not site_tables:
         raise ValueError("site_tables must contain at least one site.")
+    harm = TohoHarmonizer(
+        feature_cols=feature_cols,
+        site_col=site_col,
+        covar_cols=covar_cols,
+        spline_cols=spline_cols,
+        fit_only_covar_cols=fit_only_covar_cols,
+        quantile_pre=quantile_pre,
+        quantile_auto_min_n=quantile_auto_min_n,
+        quantile_auto_min_skew=quantile_auto_min_skew,
+        n_quantiles=n_quantiles,
+        quantile_shrinkage_n0=quantile_shrinkage_n0,
+        cov_shrinkage=cov_shrinkage,
+        mean_shrinkage=mean_shrinkage,
+        reference_site=reference_site,
+        n_knots=n_knots,
+        ridge_alpha=ridge_alpha,
+        barycenter_iter=barycenter_iter,
+        robust=False,
+        domain_mode="none",
+        return_features_only=return_features_only,
+        on_confounded=on_confounded,
+    )
+    check_column_roles(harm)
 
     ordered_sites = sorted(str(k) for k in site_tables)
     per_site_bytes: dict[str, int] = {s: 0 for s in ordered_sites}
@@ -1426,9 +1458,11 @@ def fit_federated(
     c_raw_by_site: dict[str, np.ndarray | None] = {}
     fcols: list[str]
     template_enc: CovariateDesignEncoder
+    fit_only_template: CovariateDesignEncoder | None = None
 
     if is_df_mode:
         schema_list: list[SiteSchemaStats] = []
+        fit_only_schemas: list[SiteSchemaStats] = []
         for s in ordered_sites:
             tbl = site_tables[s]
             if not isinstance(tbl, pd.DataFrame):
@@ -1446,18 +1480,39 @@ def fit_federated(
             )
             per_site_bytes[s] += len(st_schema.to_bytes())
             schema_list.append(st_schema)
+            if fit_only_covar_cols:
+                st_fit_only = compute_site_schema_stats(
+                    s,
+                    tbl,
+                    feature_cols=feature_cols,
+                    site_col=site_col,
+                    covar_cols=fit_only_covar_cols,
+                    min_site_n=min_site_n,
+                    min_cell_n=min_cell_n,
+                )
+                per_site_bytes[s] += len(st_fit_only.to_bytes())
+                fit_only_schemas.append(st_fit_only)
         fcols, template_enc = build_shared_covariate_template(
             schema_list,
             covar_cols=covar_cols,
             spline_cols=spline_cols,
             n_knots=n_knots,
         )
+        if fit_only_schemas:
+            _, fit_only_template = build_shared_covariate_template(
+                fit_only_schemas, covar_cols=fit_only_covar_cols
+            )
         for s in ordered_sites:
             tbl_df = site_tables[s]
             assert isinstance(tbl_df, pd.DataFrame)
             x_by_site[s] = tbl_df[fcols].to_numpy(dtype=np.float64)
-            c_raw_by_site[s] = template_enc.transform(tbl_df)
+            c_raw_by_site[s] = _hstack(
+                template_enc.transform(tbl_df),
+                fit_only_template.transform(tbl_df) if fit_only_template is not None else None,
+            )
     else:
+        if fit_only_covar_cols:
+            raise ValueError("fit_only_covar_cols names columns, so each site table must be a DataFrame.")
         _check_spline_bounds(spline_bounds, [])
         n_p_ref: int | None = None
         n_c_ref: int | None = None
@@ -1491,6 +1546,12 @@ def fit_federated(
         template_enc.n_features_out_ = int(n_c_ref or 0)
         template_enc.is_fitted_ = True
 
+    # The design holds the protected covariates, then the fit-only covariates
+    n_c = template_enc.n_features_out_
+    sources = template_enc.output_sources()
+    if fit_only_template is not None:
+        sources += fit_only_template.output_sources()
+
     # Round 1: Local covariate & feature cross-product sufficient statistics
     r1_stats: list[SiteRound1Stats] = []
     for s in ordered_sites:
@@ -1500,21 +1561,18 @@ def fit_federated(
             c_raw_by_site[s],
             min_site_n=min_site_n,
             min_cell_n=min_cell_n,
-            sources=template_enc.output_sources() if c_raw_by_site[s] is not None else None,
+            sources=sources if c_raw_by_site[s] is not None else None,
         )
         per_site_bytes[s] += len(st1.to_bytes())
         r1_stats.append(st1)
 
-    fit_warnings: list[str] = _check_round1_confounding(
-        r1_stats, template_enc.output_sources(), on_confounded=on_confounded
-    )
+    fit_warnings: list[str] = _check_round1_confounding(r1_stats, sources, on_confounded=on_confounded)
     for conf_msg in fit_warnings:
         warn_user(conf_msg)
 
     r1_agg = aggregate_round1_stats(r1_stats, ridge_alpha=ridge_alpha, min_site_n=min_site_n)
-    fitted_enc = _finalize_encoder_scaling(template_enc, r1_agg.cov_mean, r1_agg.cov_scale)
 
-    # Local covariate residualization at each site using broadcast beta
+    # Local covariate residualization at each site using broadcast beta, with the fit-only effects
     resid_by_site: dict[str, np.ndarray] = {}
     for s in ordered_sites:
         if r1_agg.beta is not None and c_raw_by_site[s] is not None:
@@ -1635,33 +1693,20 @@ def fit_federated(
         mean_shrinkage="none" if quantile_active else mean_shrinkage,
     )
 
-    # Assemble standard TohoHarmonizer instance identical to pooled .fit()
-    harm = TohoHarmonizer(
-        feature_cols=feature_cols,
-        site_col=site_col,
-        covar_cols=covar_cols,
-        spline_cols=spline_cols,
-        quantile_pre=quantile_pre,
-        quantile_auto_min_n=quantile_auto_min_n,
-        quantile_auto_min_skew=quantile_auto_min_skew,
-        n_quantiles=n_quantiles,
-        quantile_shrinkage_n0=quantile_shrinkage_n0,
-        cov_shrinkage=cov_shrinkage,
-        mean_shrinkage=mean_shrinkage,
-        reference_site=reference_site,
-        n_knots=n_knots,
-        ridge_alpha=ridge_alpha,
-        barycenter_iter=barycenter_iter,
-        robust=False,
-        domain_mode="none",
-        return_features_only=return_features_only,
-        on_confounded=on_confounded,
-    )
+    # Store the same fitted attributes as a pooled .fit()
     harm._reset_fitted(fcols)
     harm.site_counts_ = dict(r1_agg.site_counts)
     harm.fit_warnings_ = fit_warnings
-    harm.covariate_encoder_ = fitted_enc
-    harm.beta_ = r1_agg.beta
+    beta, cov_mean, cov_scale = (r1_agg.beta, r1_agg.cov_mean, r1_agg.cov_scale)
+    if beta is None or cov_mean is None or cov_scale is None:
+        beta, cov_mean, cov_scale = (np.zeros((0, len(fcols))), np.zeros(0), np.ones(0))
+    harm.covariate_encoder_ = _finalize_encoder_scaling(template_enc, cov_mean[:n_c], cov_scale[:n_c])
+    harm.beta_ = beta[:n_c] if n_c > 0 else None
+    if fit_only_template is not None:
+        harm.fit_only_encoder_ = _finalize_encoder_scaling(
+            fit_only_template, cov_mean[n_c:], cov_scale[n_c:]
+        )
+        harm.fit_only_beta_ = beta[n_c:]
     harm.quantile_skew_excess_ = quantile_skew_excess
     harm.quantile_active_ = quantile_active
     harm.quantile_map_ = quantile_map
