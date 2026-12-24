@@ -3155,7 +3155,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             Write the IDs and the stored effects of the training subjects of a longitudinal model.
             Without them, the loaded model predicts the effect of a training subject from the rows in
             the call, as for a new subject. The output is the same if the call has all training rows of
-            the subject. `load()` gives a warning for such a file.
+            the subject. `load()` gives a warning for such a file. Set this to `True` to use
+            `inverse_transform()` on output that this model gave for only some visits of a subject, or to
+            save a site export with subjects who were also at another site.
 
         Returns
         -------
@@ -3233,7 +3235,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             warnings.warn(
                 "This model was saved without subject IDs and effects. The effect of each subject, also of "
                 "a training subject, is predicted from its rows in the call. Pass all visits of a subject "
-                "in one call. Save with include_subjects=True to keep the training effects.",
+                "in one call. inverse_transform() does not restore the original values of output that the "
+                "unsaved model gave for only some visits of a subject. Save with include_subjects=True to "
+                "keep the training effects.",
                 TohoRegimeWarning,
                 stacklevel=3,
             )

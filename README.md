@@ -158,7 +158,9 @@ new_site_h = adapted.transform(new_site_test_df)
 With `subject_col`, the model holds the ID and the effect of each training subject. `save()` leaves these
 out by default, and `load()` then gives a warning. The loaded model predicts the effect of a training
 subject from the rows in the call. The output is the same if the call has all training rows of the
-subject. To keep the subjects, use `save(path, include_subjects=True)` or `--include-subjects`.
+subject. To keep the subjects, use `save(path, include_subjects=True)` or `--include-subjects`. Do this if
+you want to invert output that the model gave for only some visits of a subject. Also do this to save a site
+export with subjects who were at another site too.
 
 ### 4. 2-Round Federated Harmonization (Experimental)
 
@@ -180,7 +182,7 @@ fed_harm, report = TohoHarmonizer.fit_federated(
     min_cell_n=5,  # smallest group that a covariate may single out
     spline_bounds={"age": (20, 90)},  # optional; the default is the rounded range of each site
 )
-# Export a model without the statistics, names and subjects of the other hospitals
+# Export a model without the statistics, site names and subjects of the other hospitals
 harm_a = extract_site_harmonizer(fed_harm, "Hospital_A")
 ```
 
@@ -193,11 +195,14 @@ aligned residuals and their squares.
 **Limits:**
 
 - A site with a rare category gets an error, because `C^T X` would contain the features of those people.
-  The same applies to any covariate column that singles out fewer than `min_cell_n` rows. A spline has such
-  a column if only a few people are in its first or last segment. This is frequent at sites with fewer than
-  30 rows. Use the covariate in `covar_cols` only, or give narrower `spline_bounds`.
+  The same applies to any covariate column that singles out fewer than `min_cell_n` rows, or in which one
+  person gives more than 80% of the variation.
+- A spline often has such a column, because few people are in its first or last segment. In simulations with
+  normally distributed ages, 71% of sites with 30 rows and 32% with 100 rows got this error. Use the
+  covariate in `covar_cols` only, or give narrower `spline_bounds` that leave several people outside at each
+  end. The spline continues linearly there. With one person outside, narrower bounds do not help.
 - A site sends fewer quantiles if it has fewer than about `min_cell_n * n_quantiles` rows. A site with fewer
-  than about `4 * min_cell_n` rows sends none.
+  than `4 * min_cell_n` rows sends none. The quantile stage needs at least two sites that send quantiles.
 
 **Remaining risks:**
 
@@ -206,6 +211,8 @@ aligned residuals and their squares.
 - The statistics of a site with few rows and many features constrain its rows strongly.
 - A quantile can be the exact value of one person.
 - The coordinator sees the statistics of each site separately.
+- Two to four people who are far from all others in a covariate are not detected.
+- An export keeps the names of all covariate categories, also of those that occur only at other hospitals.
 - An export keeps pooled values. With few sites, or few sites per vendor, these allow conclusions about the others.
 
 **Relation to a pooled fit:** the federated estimates are not robust to outliers. The result equals

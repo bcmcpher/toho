@@ -107,9 +107,40 @@ def test_spline_segment_with_one_person_is_refused() -> None:
     kwargs: dict[str, Any] = {"feature_cols": FEATURES, "covar_cols": ["age"]}
     with pytest.raises(ValueError, match="site 'A': covariate 'age' singles out 1 row"):
         fit_federated(tables, spline_cols=["age"], **kwargs)
-    # Both remedies in the message work
+    # The remedy in the message works
     fit_federated(tables, **kwargs)
-    fit_federated(tables, spline_cols=["age"], spline_bounds={"age": (20.0, 60.0)}, **kwargs)
+    # Bounds with one person outside do not help, because the spline continues linearly to that person
+    with pytest.raises(ValueError, match="covariate 'age' singles out 1 row"):
+        fit_federated(tables, spline_cols=["age"], spline_bounds={"age": (20.0, 60.0)}, **kwargs)
+
+
+def test_bounds_with_several_people_outside_are_a_remedy() -> None:
+    table = _site(n=100).assign(age=np.random.default_rng(0).normal(45.0, 15.0, size=100))
+    table.loc[0, "age"] = 95.0
+    kwargs: dict[str, Any] = {"feature_cols": FEATURES, "covar_cols": ["age"], "spline_cols": ["age"]}
+    with pytest.raises(ValueError, match="covariate 'age' singles out"):
+        fit_federated({"A": table}, **kwargs)
+    fit_federated({"A": table}, spline_bounds={"age": (25.0, 65.0)}, **kwargs)
+
+
+def test_person_who_dominates_a_column_is_refused() -> None:
+    table = _site(n=60)
+    x = table[FEATURES].to_numpy()
+    score = table["age"].to_numpy().copy()
+    score[0] = 999.0
+    stats = compute_site_round1_stats("A", x, score[:, None], min_cell_n=0)
+    assert stats.ctx_centered is not None
+    far = score[0] - score.mean()
+    # The attack without the limit estimates the features of this person
+    np.testing.assert_allclose(stats.ctx_centered[0] / far + x.mean(axis=0), x[0], atol=0.3)
+    with pytest.raises(ValueError, match="singles out 1 row"):
+        compute_site_round1_stats("A", x, score[:, None])
+
+
+def test_common_value_of_a_very_small_site_is_refused() -> None:
+    x = np.random.default_rng(7).normal(size=(7, 3))
+    with pytest.raises(ValueError, match=r"singles out 4 row"):
+        compute_site_round1_stats("A", x, np.array([[0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0]]).T)
 
 
 def test_small_site_with_distinct_values_is_accepted() -> None:
@@ -143,17 +174,16 @@ def test_quantiles_do_not_give_the_values_of_a_small_site() -> None:
 
 @pytest.mark.parametrize("min_cell_n", [1, 3, 5, 10])
 def test_enough_rows_lie_between_two_quantiles(min_cell_n: int) -> None:
-    for n in [*range(5, 160), 500, 511, 600, 5000]:
+    for n in [*range(5, 1200), 5000]:
         probs = _quantile_probs(n, 101, min_cell_n)
         if len(probs) == 0:
-            assert n < 5 * min_cell_n
+            assert n < 4 * min_cell_n
             continue
         edges = np.concatenate([[-1.0], probs * (n - 1), [float(n)]])
         ranks = np.arange(n)
         # A rank that coincides with a quantile counts for the interval on its left
         inside = [np.sum((ranks > a + 1e-9) & (ranks <= b + 1e-9)) for a, b in zip(edges, edges[1:], strict=False)]
-        assert min(inside[1:-1]) >= min_cell_n - 1, (n, inside)
-        assert min(inside[0], inside[-1]) >= min(min_cell_n, 0.01 * n) - 1, (n, inside)
+        assert min(inside) >= min_cell_n, (n, inside)
 
 
 def test_sites_too_small_for_quantiles_skip_the_stage() -> None:
@@ -167,6 +197,21 @@ def test_sites_too_small_for_quantiles_skip_the_stage() -> None:
     with pytest.raises(ValueError, match="reference_site='C' sent no quantiles"), warnings.catch_warnings():
         warnings.simplefilter("ignore")
         fit_federated(tables, feature_cols=FEATURES, quantile_pre=True, reference_site="C")
+
+
+def test_auto_rule_leaves_the_stage_out_if_the_reference_sent_no_quantiles() -> None:
+    tables = {s: _site(n, seed=n)[FEATURES] for s, n in {"A": 80, "B": 60, "C": 15}.items()}
+    with pytest.warns(TohoRegimeWarning, match="The quantile stage is off"):
+        fed, _ = fit_federated(tables, feature_cols=FEATURES, quantile_pre="auto", reference_site="C")
+    assert not fed.quantile_active_
+
+
+def test_one_site_with_quantiles_leaves_the_stage_out() -> None:
+    tables = {s: _site(n, seed=n)[FEATURES] for s, n in {"A": 80, "B": 12, "C": 13, "D": 14}.items()}
+    with pytest.warns(TohoRegimeWarning, match="The quantile stage is off"):
+        fed, _ = fit_federated(tables, feature_cols=FEATURES, quantile_pre=True)
+    assert not fed.quantile_active_ and fed.bw_map_ is not None
+    assert fed.bw_map_.tau2_ is not None  # the shrinkage of the site means stays on
 
 
 def test_no_site_with_quantiles_leaves_the_stage_out() -> None:
@@ -194,7 +239,10 @@ def test_pooled_and_federated_use_the_same_quantile_rule(sizes: list[int], quant
         pooled = TohoHarmonizer(robust=False, **kwargs).fit(df)
         fed, _ = fit_federated(tables, min_cell_n=0, **kwargs)
         limited, _ = fit_federated(tables, **kwargs)
-    assert fed.quantile_active_ == limited.quantile_active_ == pooled.quantile_active_
+    assert fed.quantile_active_ == pooled.quantile_active_
+    # With the limits, the stage also needs two sites that can send quantiles
+    one_sender = quantile_pre is True and sizes == [540, 12, 14, 16]
+    assert limited.quantile_active_ == (pooled.quantile_active_ and not one_sender)
     assert fed.quantile_skew_excess_ == pytest.approx(pooled.quantile_skew_excess_, abs=1e-9)
     assert fed.fit_warnings_ == pooled.fit_warnings_
     np.testing.assert_allclose(fed.transform(df)[FEATURES], pooled.transform(df)[FEATURES], atol=1e-6)
@@ -275,7 +323,7 @@ def test_saved_file_has_no_subject_ids(site_col: Any, suffix: str, tmp_path: Pat
     assert b"sub-" not in content
     with pytest.warns(TohoRegimeWarning, match="saved without subject IDs"):
         loaded = TohoHarmonizer.load(path)
-    # All training rows of a subject give the stored effect
+    # All training rows of a subject give the stored effect. Output for some of the rows is not restored.
     out = harm.transform(df)
     np.testing.assert_allclose(loaded.transform(df)[FEATURES], out[FEATURES], atol=1e-10)
     np.testing.assert_allclose(loaded.inverse_transform(out)[FEATURES], df[FEATURES], atol=1e-8)

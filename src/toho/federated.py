@@ -21,21 +21,26 @@ Limits on small groups
 ----------------------
 - `min_site_n`: a site with fewer rows sends nothing.
 - `min_cell_n`: a site refuses to send cross-products if a category, or any other column of the covariate
-  design, singles out fewer rows. It also limits the number of quantiles, so that at least this number of
-  rows lies between two of them and outside the first and the last.
+  design, singles out fewer rows. A site also refuses if one row gives more than 80% of the sum of
+  squares of a column about its mean, such as a person far from all others. `min_cell_n` also limits the number of
+  quantiles, so that at least this number of rows lies between two of them and outside the first and the
+  last.
 
 Remaining risks
 ---------------
 - Repeated fits: the difference between two fits with and without a person gives the data of that person.
 - Combinations: `C^T C` gives the number of people in each pair of categories, however small.
   Several statistics together can narrow down the values of a person in a small group.
+  The columns are checked one by one, so a combination of columns can still single out a person.
+- An influential person below the 80% limit: the cross-products still give a rough estimate of the
+  features of that person. Two to four people who are far from all others are not detected.
 - A site with few rows relative to the number of features: its mean, scatter and cross-products
   constrain the rows strongly.
 - A quantile can be the exact value of one person, such as the median of an odd number of rows.
 - The limits use the columns as given. A category that the caller has coded as separate numeric columns
   is checked column by column, and its omitted level is not checked.
 - The coordinator and the fitted model hold the statistics of every site. `extract_site_harmonizer()`
-  gives a model for one site, but pooled values remain in it.
+  gives a model for one site, but pooled values remain in it, and the names of all covariate categories.
 
 Relation to the pooled fit
 --------------------------
@@ -96,6 +101,10 @@ if TYPE_CHECKING:
 
 _EPS = 1e-8
 
+# Largest part of the sum of squares of a covariate column that one row may give. At 80%, the features of
+# this person can be estimated with a standard error of 0.5 SD. The site mean alone has an error of 1 SD.
+_MAX_DOMINANCE = 0.8
+
 
 def _serialize_stats_npz(meta: dict[str, Any], arrays: dict[str, np.ndarray]) -> bytes:
     """Serialize metadata JSON and float64 arrays into a pickle-free compressed `.npz` byte buffer."""
@@ -131,8 +140,8 @@ def _small_cell_error(site_id: str, what: str, n_rows: int, min_cell_n: int) -> 
     return ValueError(
         f"Privacy disclosure guardrail triggered for site {site_id!r}: {what} singles out {n_rows} "
         f"row(s) < min_cell_n={min_cell_n}, so the cross-products would expose them. Merge rare "
-        f"categories, or remove these rows or this covariate. For a spline covariate, use covar_cols "
-        f"instead, or give narrower spline_bounds."
+        f"categories, or remove these rows or this covariate. For a spline covariate, use only covar_cols "
+        f"instead, or give narrower spline_bounds that leave several rows outside at each end."
     )
 
 
@@ -153,6 +162,8 @@ def _check_design_cells(
 
     A column does that if all other rows share one value. The centered cross-product with the features
     then contains only those rows. An example is the end segment of a spline that holds one old person.
+    A column in which all values differ has no common value and passes this test. A second test refuses a
+    column if one row gives nearly all of its sum of squares, such as a person far from all others.
     The columns of one source also give `1 - sum`, which is the omitted category or spline column.
     """
     names = list(sources) if sources is not None else [f"column {j}" for j in range(c_arr.shape[1])]
@@ -168,8 +179,11 @@ def _check_design_cells(
             counts = np.unique(np.round((col - col[0]) / scale, 9), return_counts=True)[1]
             n_common = int(np.max(counts))
             n_other = len(col) - n_common
-            if n_other < min_cell_n and (n_other < n_common or len(counts) == 2):
+            if n_common > 1 and n_other < min_cell_n:
                 raise _small_cell_error(site_id, f"covariate {name!r}", n_other, min_cell_n)
+            squares = ((col - np.mean(col)) / scale) ** 2
+            if min_cell_n > 1 and np.max(squares) > _MAX_DOMINANCE * np.sum(squares):
+                raise _small_cell_error(site_id, f"covariate {name!r}", 1, min_cell_n)
 
 
 def _round_outward(low: float, high: float) -> tuple[float, float]:
@@ -188,14 +202,16 @@ def _quantile_probs(n_rows: int, n_quantiles: int, min_cell_n: int) -> np.ndarra
     """Return the probabilities of the quantiles that a site may send, or none for a small site.
 
     At least `min_cell_n` rows lie between two quantiles, below the first and above the last one.
+    `np.quantile` puts probability `p` at the rank `p * (n_rows - 1)`, counted from 0.
     """
     full = np.linspace(0.01, 0.99, max(5, int(n_quantiles)), dtype=np.float64)
     if min_cell_n <= 0:
         return full
-    tail = max(0.01, float(min_cell_n) / float(n_rows))
-    n_probs = 1 + int(np.floor((1.0 - 2.0 * tail) * n_rows / min_cell_n + 1e-9))
-    if n_probs < 3:
+    if n_rows < 4 * min_cell_n:
         return np.empty(0, dtype=np.float64)
+    # The first quantile lies halfway between two rows, with `min_cell_n` rows below it
+    tail = max(0.01, (min_cell_n - 0.5) / (n_rows - 1.0))
+    n_probs = 1 + int(np.floor((1.0 - 2.0 * tail) * (n_rows - 1.0) / min_cell_n + 1e-9))
     if tail == 0.01 and n_probs >= len(full):
         return full
     return np.linspace(tail, 1.0 - tail, min(n_probs, len(full)), dtype=np.float64)
@@ -938,7 +954,7 @@ def compute_site_quantile_stats(
     """Compute the quantiles of each feature and the mean absolute skewness of one site.
 
     The number of quantiles is at most `n_quantiles`. It is smaller if fewer than `min_cell_n` rows would
-    lie between two of them. A site with fewer than about `4 * min_cell_n` rows sends none.
+    lie between two of them. A site with fewer than `4 * min_cell_n` rows sends none.
     """
     arr = np.asarray(resid_site, dtype=np.float64)
     n_s = int(arr.shape[0])
@@ -1195,13 +1211,15 @@ def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHar
     The copy gives the same `transform()` and `inverse_transform()` output for the rows of `site_id`. The
     exception is a training subject of another site who later has a row at this one. The copy has no
     stored effect for that subject, and predicts it from the rows in the call. It
-    has no means, covariances, quantile knots, maps, names or fit warnings of other sites.
+    has no means, covariances, quantile knots, maps, names or fit warnings of other sites. It keeps the
+    names of all covariate categories, also of those that occur only at other sites.
 
     - A model with nested site columns keeps the parent batches of the site, such as its vendor. Their
       statistics include the other sites of the same parent. Other parent batches are removed.
     - A model with `subject_col` keeps the subjects who have a training row at the site. The stored effect of
       a subject who was also at another site depends on the rows from there. `save()` leaves out the
-      subjects by default.
+      subjects by default. The loaded model then gives a different output for such a subject, because the
+      rows from the other site are absent. Save with `include_subjects=True` to keep the output.
 
     The export also drops the between-site and within-site variances, so `adapt_unseen_site()` on it uses
     the sample mean of a new site. It keeps pooled quantities (the target, the pooled covariance, the
@@ -1524,15 +1542,24 @@ def fit_federated(
             per_site_bytes[s] += len(qs.to_bytes())
             q_stats_list.append(qs)
         withheld = [st.site_id for st in q_stats_list if len(st.probs) == 0]
+        # The quantiles of one site alone align nothing, but an active stage turns off the mean shrinkage
+        use_quantiles = not withheld or len(q_stats_list) - len(withheld) >= 2
+        if reference_site in withheld:
+            # An explicit request with this reference gives an error in aggregate_quantile_stats()
+            use_quantiles = quantile_pre != "auto"
         if withheld:
             withheld_msg = (
                 f"Sites {withheld} have too few rows to send quantiles with min_cell_n={min_cell_n}. "
-                f"They skip the quantile stage."
+                + (
+                    "They skip the quantile stage."
+                    if use_quantiles
+                    else "The quantile stage is off, because it needs the reference site and at least two sites."
+                )
             )
             fit_warnings.append(withheld_msg)
             warnings.warn(withheld_msg, TohoRegimeWarning, stacklevel=2)
         cand_qm: QuantileBarycenterMap | None = None
-        if len(withheld) < len(q_stats_list) or reference_site is not None:
+        if use_quantiles:
             cand_qm, skew_excess = aggregate_quantile_stats(
                 q_stats_list,
                 n_quantiles=n_quantiles,
