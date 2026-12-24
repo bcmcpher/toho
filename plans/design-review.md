@@ -17,7 +17,30 @@ Nothing in `src/` has changed. The specs need sign-off before implementation.
 Specs 1 and 2 come first because they give wrong scientific conclusions silently, and their checks
 are small. Spec 4 changes numerical output for most users, so it needs a schema version increase.
 
+## Order of work
+
+Two refactors change structure only. They stay separate from the specs that change behavior.
+
+1. `identifiability-and-input-checks`
+2. [refactor-shared-paths](refactor-shared-paths.md)
+3. Three tracks that can run at the same time, each in its own worktree:
+
+   | Track | Specs, in order | Main files |
+   | :-- | :-- | :-- |
+   | A | `prediction-target-leakage`, then `unseen-subject-harmonization` | `estimator.py`, `longitudinal.py` |
+   | B | `site-moment-estimation`, then `federated-disclosure` | `transport.py`, `federated.py` |
+   | C | `audit-grouping` | `diagnostics.py`, `benchmarks/` |
+
+4. [refactor-stage-structure](refactor-stage-structure.md)
+
+Specs in one track edit the same code, so they run in sequence. The tracks still share the CLI,
+`harmonize_table` and the schema version. Merge one branch at a time, and rebase the others.
+Tracks A and B both change longitudinal output. After the second of them merges, rerun the
+acceptance tests of both.
+
 ## Smaller findings without a spec
+
+`refactor-shared-paths` and `refactor-stage-structure` cover the first five of these.
 
 - `estimator.py` is 2,928 lines. `transform`, `inverse_transform` and `adapt_unseen_site` each
   repeat the residualization steps. The stage constructor call occurs three times, and each copy
