@@ -1043,10 +1043,23 @@ def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHar
     knots, Monge-Brenier maps, or fit warnings, and removes the name of another site that was the
     `reference_site`. Preserves exact `transform()`,
     `inverse_transform()`, and `.toho` serialization for `site_id`.
+
+    Raises `ValueError` for a nested or longitudinal model. Those hold the statistics of other parent
+    batches, or the IDs and effects of subjects at other sites, which this function cannot remove.
     """
     harmonizer._check_is_fitted()
     if harmonizer.bw_map_ is None:
         raise ValueError("extract_site_harmonizer requires a single-site fitted TohoHarmonizer.")
+    if harmonizer.parent_cols_:
+        raise ValueError(
+            "extract_site_harmonizer does not support nested site columns: the export would contain "
+            f"the statistics of every level of {harmonizer.parent_cols_}."
+        )
+    if harmonizer.lme_ is not None:
+        raise ValueError(
+            "extract_site_harmonizer does not support a model fitted with subject_col: the export "
+            "would contain the subject IDs and subject effects of every site."
+        )
     s_key = str(site_id)
     if s_key not in harmonizer.bw_map_.site_maps_:
         raise ValueError(f"Site {s_key!r} is not present in this TohoHarmonizer.")
