@@ -278,6 +278,11 @@ def model_to_state(
     return (meta, arrays)
 
 
+def _with_prefix(arrays: dict[str, np.ndarray], prefix: str) -> dict[str, np.ndarray]:
+    """Return the arrays whose name starts with `prefix`, without the prefix in the name."""
+    return {k[len(prefix) :]: v for k, v in arrays.items() if k.startswith(prefix)} if prefix else arrays
+
+
 def model_from_state(
     cls: type[TohoHarmonizer],
     meta: dict[str, Any],
@@ -287,8 +292,7 @@ def model_from_state(
     """Reconstruct a fitted `TohoHarmonizer` from deserialized metadata + arrays."""
     obj = cls(**read_params(meta["params"]))
     fitted = meta["fitted"]
-    obj.feature_cols_ = list(fitted["feature_cols_"])
-    obj.n_features_in_ = int(fitted["n_features_in_"])
+    obj._reset_fitted(list(fitted["feature_cols_"]))
     obj.site_counts_ = {str(k): int(v) for k, v in fitted["site_counts_"].items()}
     obj.quantile_active_ = bool(fitted["quantile_active_"])
     obj.quantile_skew_excess_ = float(fitted.get("quantile_skew_excess_", 0.0))
@@ -298,21 +302,11 @@ def model_from_state(
     obj.robust_active_ = bool(fitted.get("robust_active_", False))
     obj.robust_outlier_frac_ = float(fitted.get("robust_outlier_frac_", 0.0))
     obj.robust_max_z_ = float(fitted.get("robust_max_z_", 0.0))
-    dom_meta_in = meta.get("domain_link")
-    local_arrays_all = (
-        {k[len(prefix) :]: v for k, v in arrays.items() if k.startswith(prefix)}
-        if prefix
-        else arrays
-    )
-    if dom_meta_in is not None:
-        obj.domain_link_ = DomainLinkTransform.from_state(dom_meta_in, local_arrays_all)
-    else:
-        obj.domain_link_ = DomainLinkTransform(domain_mode="none").fit(
-            np.zeros((1, obj.n_features_in_), dtype=np.float64),
-            feature_names=obj.feature_cols_,
-        )
-    obj.domain_active_ = obj.domain_link_.active_
-    obj.feature_domains_ = list(obj.domain_link_.feature_domains_)
+    local_arrays = _with_prefix(arrays, prefix)
+    if meta.get("domain_link") is not None:
+        obj.domain_link_ = DomainLinkTransform.from_state(meta["domain_link"], local_arrays)
+        obj.domain_active_ = obj.domain_link_.active_
+        obj.feature_domains_ = list(obj.domain_link_.feature_domains_)
     obj.has_site_ = bool(fitted.get("has_site_", True))
     obj.is_multibatch_ = bool(fitted.get("is_multibatch_", False))
     obj.multibatch_topology_ = str(
@@ -323,9 +317,7 @@ def model_from_state(
     )
     obj.parent_cols_ = list(fitted.get("parent_cols_", []))
     obj.leaf_site_col_ = fitted.get("leaf_site_col_")
-    obj.parent_cov_weights_ = {
-        str(k): float(v) for k, v in fitted.get("parent_cov_weights_", {}).items()
-    }
+    obj.parent_cov_weights_ = {str(k): float(v) for k, v in fitted.get("parent_cov_weights_", {}).items()}
     obj.batch_cov_relevances_ = {
         str(k): float(v) for k, v in fitted.get("batch_cov_relevances_", {}).items()
     }
@@ -339,124 +331,58 @@ def model_from_state(
     obj.batch_stage_cols_ = list(fitted.get("batch_stage_cols_", []))
     raw_pcols = fitted.get("batch_stage_parent_cols_")
     obj.batch_stage_parent_cols_ = (
-        [list(pc) for pc in raw_pcols]
-        if raw_pcols is not None
-        else [[] for _ in obj.batch_stage_cols_]
+        [list(pc) for pc in raw_pcols] if raw_pcols is not None else [[] for _ in obj.batch_stage_cols_]
     )
     obj.batch_variance_history_ = [
-        {str(k): float(v) for k, v in rec.items()}
-        for rec in fitted.get("batch_variance_history_", [])
+        {str(k): float(v) for k, v in rec.items()} for rec in fitted.get("batch_variance_history_", [])
     ]
     obj.fit_warnings_ = list(fitted["fit_warnings_"])
 
     if obj.is_multibatch_ and obj.multibatch_topology_ != "nested_hierarchical":
-        stage_metas = meta.get("batch_stages", [])
         obj.batch_stages_ = [
             model_from_state(cls, st_meta, arrays, prefix=f"{prefix}stage_{idx}__")
-            for idx, st_meta in enumerate(stage_metas)
+            for idx, st_meta in enumerate(meta.get("batch_stages", []))
         ]
         for st in obj.batch_stages_:
             st._is_stage = True
         nuis_stages = [st for st in obj.batch_stages_ if st.nuisance_active_]
         obj.nuisance_alphas_ = nuis_stages[0].nuisance_alphas_ if nuis_stages else None
-        mb_cov_meta = meta.get("mb_covariate_encoder")
-        if mb_cov_meta is not None:
-            cov_prefix = f"{prefix}mb_cov__"
-            cov_arrs = {
-                k[len(cov_prefix) :]: v for k, v in arrays.items() if k.startswith(cov_prefix)
-            }
-            obj.covariate_encoder_ = CovariateDesignEncoder.from_state(mb_cov_meta, cov_arrs)
-        else:
-            obj.covariate_encoder_ = CovariateDesignEncoder(
-                covar_cols=obj.covar_cols,
-                spline_cols=obj.spline_cols,
-                n_knots=obj.n_knots,
-            ).fit(None)
-        jbm_meta = meta.get("joint_batch_mean_model")
-        obj.joint_batch_mean_model_ = (
-            ContinuousNuisanceModel.from_state(jbm_meta, arrays)
-            if jbm_meta is not None
-            else None
-        )
-        obj.nuisance_model_ = None
-        obj.lme_ = None
-        obj.long_mu_ = None
-        obj.long_sd_ = None
-        obj.beta_ = None
-        obj.scale_beta_ = None
-        obj.scale_target_intercept_ = None
-        obj.scale_site_offsets_ = {}
-        obj.quantile_map_ = None
-        obj.resid_mean_ = np.zeros(obj.n_features_in_, dtype=np.float64)
-        obj.resid_scale_ = np.ones(obj.n_features_in_, dtype=np.float64)
-        obj.bw_map_ = None
+        if meta.get("mb_covariate_encoder") is not None:
+            obj.covariate_encoder_ = CovariateDesignEncoder.from_state(
+                meta["mb_covariate_encoder"], _with_prefix(local_arrays, "mb_cov__")
+            )
+        if meta.get("joint_batch_mean_model") is not None:
+            obj.joint_batch_mean_model_ = ContinuousNuisanceModel.from_state(
+                meta["joint_batch_mean_model"], arrays
+            )
         obj.is_fitted_ = True
         return obj
 
-    obj.joint_batch_mean_model_ = None
-
-    local_arrays = (
-        {k[len(prefix) :]: v for k, v in arrays.items() if k.startswith(prefix)}
-        if prefix
-        else arrays
-    )
-    obj.batch_stages_ = []
     obj.resid_mean_ = np.asarray(local_arrays["resid_mean"], dtype=np.float64)
     obj.resid_scale_ = np.asarray(local_arrays["resid_scale"], dtype=np.float64)
-    obj.beta_ = (
-        np.asarray(local_arrays["beta"], dtype=np.float64) if fitted["has_beta"] else None
-    )
-
-    obj.covariate_encoder_ = CovariateDesignEncoder.from_state(
-        meta["covariate_encoder"], local_arrays
-    )
-    fit_only_meta = meta.get("fit_only_encoder")
-    if fit_only_meta is not None:
-        fo_prefix = "fit_only__"
-        fo_arrays = {k[len(fo_prefix) :]: v for k, v in local_arrays.items() if k.startswith(fo_prefix)}
-        obj.fit_only_encoder_ = CovariateDesignEncoder.from_state(fit_only_meta, fo_arrays)
+    if fitted["has_beta"]:
+        obj.beta_ = np.asarray(local_arrays["beta"], dtype=np.float64)
+    obj.covariate_encoder_ = CovariateDesignEncoder.from_state(meta["covariate_encoder"], local_arrays)
+    if meta.get("fit_only_encoder") is not None:
+        fo_arrays = _with_prefix(local_arrays, "fit_only__")
+        obj.fit_only_encoder_ = CovariateDesignEncoder.from_state(meta["fit_only_encoder"], fo_arrays)
         obj.fit_only_beta_ = np.asarray(fo_arrays["beta"], dtype=np.float64)
-    nuis_meta = meta.get("nuisance_model")
-    if nuis_meta is not None:
-        obj.nuisance_model_ = ContinuousNuisanceModel.from_state(nuis_meta, local_arrays)
+    if meta.get("nuisance_model") is not None:
+        obj.nuisance_model_ = ContinuousNuisanceModel.from_state(meta["nuisance_model"], local_arrays)
         obj.nuisance_alphas_ = obj.nuisance_model_.alphas_
-    else:
-        obj.nuisance_model_ = None
-        obj.nuisance_alphas_ = None
-
     if meta.get("bw_map") is not None:
         obj.bw_map_ = BuresWassersteinMap.from_state(meta["bw_map"], local_arrays)
-    else:
-        obj.bw_map_ = None
-
     if meta.get("quantile_map") is not None:
         obj.quantile_map_ = QuantileBarycenterMap.from_state(meta["quantile_map"], local_arrays)
-    else:
-        obj.quantile_map_ = None
-
     if meta.get("lme") is not None:
         obj.lme_ = LongitudinalLMEEffects.from_state(meta["lme"], local_arrays)
         obj.long_mu_ = np.asarray(local_arrays["long_mu"], dtype=np.float64)
         obj.long_sd_ = np.asarray(local_arrays["long_sd"], dtype=np.float64)
-    else:
-        obj.lme_ = None
-        obj.long_mu_ = None
-        obj.long_sd_ = None
-
-    scale_meta = meta.get("scale_model")
-    if scale_meta is not None:
-        scale_sites = list(scale_meta["site_names"])
+    if meta.get("scale_model") is not None:
         offs = np.asarray(local_arrays["scale_site_offsets"], dtype=np.float64)
         obj.scale_beta_ = np.asarray(local_arrays["scale_beta"], dtype=np.float64)
-        obj.scale_target_intercept_ = np.asarray(
-            local_arrays["scale_target_intercept"], dtype=np.float64
-        )
-        obj.scale_site_offsets_ = {s: offs[i] for i, s in enumerate(scale_sites)}
-    else:
-        obj.scale_beta_ = None
-        obj.scale_target_intercept_ = None
-        obj.scale_site_offsets_ = {}
-
+        obj.scale_target_intercept_ = np.asarray(local_arrays["scale_target_intercept"], dtype=np.float64)
+        obj.scale_site_offsets_ = {s: offs[i] for i, s in enumerate(meta["scale_model"]["site_names"])}
     obj.is_fitted_ = True
     return obj
 

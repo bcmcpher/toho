@@ -314,12 +314,12 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
     feature_domains_: list[FeatureDomain]
     is_fitted_: bool
 
+    # Effect of `fit_only_covar_cols`. Only adapt_unseen_site() uses it after fit().
+    fit_only_encoder_: CovariateDesignEncoder | None
+    fit_only_beta_: np.ndarray | None
+
     # True on the internal stages of a multi-batch model. The outer model runs the input checks.
     _is_stage: bool = False
-
-    # Fitted effect of `fit_only_covar_cols`. Only adapt_unseen_site() uses it after fit().
-    fit_only_encoder_: CovariateDesignEncoder | None = None
-    fit_only_beta_: np.ndarray | None = None
 
     def __init__(
         self,
@@ -411,7 +411,74 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         for name, spec in PARAM_SPECS.items():
             if name not in state:  # a parameter that is newer than the pickle
                 state[name] = spec.if_missing
+        if state.get("is_fitted_", False):  # attributes that a loaded or federated model did not set
+            state.setdefault("fit_only_encoder_", None)
+            state.setdefault("fit_only_beta_", None)
         super().__setstate__(state)
+
+    def _reset_fitted(self, feature_cols: list[str]) -> None:
+        """Set every fitted attribute to the value of a model that changes nothing.
+
+        `fit()`, `fit_federated()` and the loader call this first, then set only what differs. Add a
+        new fitted attribute here.
+        """
+        n_features = len(feature_cols)
+        self.is_fitted_ = False
+        self.feature_cols_ = feature_cols
+        self.n_features_in_ = n_features
+        self.fit_warnings_ = []
+        self.domain_link_ = DomainLinkTransform(domain_mode="none").fit(
+            np.zeros((1, n_features), dtype=np.float64), feature_names=feature_cols
+        )
+        self.domain_active_ = False
+        self.feature_domains_ = list(self.domain_link_.feature_domains_)
+        self.robust_active_ = False
+        self.robust_outlier_frac_ = 0.0
+        self.robust_max_z_ = 0.0
+        # Covariate, subject and nuisance effects
+        self.covariate_encoder_ = CovariateDesignEncoder(
+            covar_cols=self.covar_cols, spline_cols=self.spline_cols, n_knots=self.n_knots
+        ).fit(None)
+        self.beta_ = None
+        self.fit_only_encoder_ = None
+        self.fit_only_beta_ = None
+        self.use_longitudinal_ = False
+        self.lme_ = None
+        self.long_mu_ = None
+        self.long_sd_ = None
+        self.nuisance_active_ = False
+        self.nuisance_model_ = None
+        self.nuisance_alphas_ = None
+        # Site maps
+        self.has_site_ = True
+        self.site_counts_ = {}
+        self.heteroscedastic_active_ = False
+        self.scale_beta_ = None
+        self.scale_target_intercept_ = None
+        self.scale_site_offsets_ = {}
+        self.quantile_active_ = False
+        self.quantile_skew_excess_ = 0.0
+        self.quantile_map_ = None
+        self.resid_mean_ = np.zeros(n_features, dtype=np.float64)
+        self.resid_scale_ = np.ones(n_features, dtype=np.float64)
+        self.bw_map_ = None
+        # Batch columns
+        self.is_multibatch_ = False
+        self.multibatch_topology_ = "single"
+        self.batch_cols_ = []
+        self.parent_cols_ = []
+        self.leaf_site_col_ = None
+        self.parent_cov_weights_ = {}
+        self.batch_cov_relevances_ = {}
+        self.joint_batch_mean_model_ = None
+        self.joint_batch_mean_cols_ = []
+        self.batch_order_ = []
+        self.batch_skipped_ = []
+        self.batch_skipped_levels_ = {}
+        self.batch_stages_ = []
+        self.batch_stage_cols_ = []
+        self.batch_stage_parent_cols_ = []
+        self.batch_variance_history_ = []
 
     def _encode_covariates(
         self, cov_input: pd.DataFrame | np.ndarray | None
@@ -580,9 +647,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         n_c = c_tr.shape[1] if c_tr is not None else 0
 
         self.use_longitudinal_ = subjs_tr is not None
-        self.lme_ = None
-        self.long_mu_ = None
-        self.long_sd_ = None
         if subjs_tr is None:
             resid_tr, beta, site_intercepts = fit_covariate_and_site_effects(
                 x_tr if nuisance is None else x_tr - nuisance,
@@ -625,7 +689,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             self.lme_.release_fit_only_effects()
 
         self.beta_ = beta[:n_c] if (beta is not None and n_c > 0) else None
-        self.fit_only_beta_ = None
         if self.fit_only_encoder_ is not None:
             self.fit_only_beta_ = (
                 beta[n_c:] if (beta is not None and d_tr is not None) else np.zeros((0, x_tr.shape[1]))
@@ -648,13 +711,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         nuis_groups_tr: np.ndarray | None = None,
     ) -> TohoHarmonizer:
         """Fit the unified single-pass Stage 1–4 pipeline (flat or Hierarchical BW-OT)."""
-        self.has_site_ = True
         self.parent_cols_ = list(parent_cols) if parent_cols is not None else []
         self.leaf_site_col_ = leaf_col
-        self.joint_batch_mean_model_ = None
-        self.joint_batch_mean_cols_ = []
-        self.batch_cov_relevances_ = {}
-        self.batch_stage_parent_cols_ = []
 
         uniq_sites, counts_arr = np.unique(sites_tr, return_counts=True)
         self.site_counts_ = {
@@ -688,7 +746,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             self.fit_warnings_.append(q_rule.message)
             warnings.warn(q_rule.message, TohoRegimeWarning, stacklevel=2)
         use_quantile = q_rule.active
-        self.quantile_skew_excess_ = 0.0
 
         # Stage 1a: Biological covariate encoding (+ optional longitudinal LME random intercepts)
         resid_tr, c_tr, d_tr, site_intercepts = self._fit_effects(
@@ -696,9 +753,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         )
 
         # Stage 1c (P3.1): Optional continuous nuisance / IQM removal before site-level OT
-        self.nuisance_active_ = False
-        self.nuisance_model_ = None
-        self.nuisance_alphas_ = None
         if nuis_input is not None:
             nuis_mod = ContinuousNuisanceModel(
                 nuisance_cols=self.nuisance_cols,
@@ -741,10 +795,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             self.lme_.set_parent_effects(sites_tr, parent_levels)
 
         # Stage 1b: Optional heteroscedastic biological log-scale whitening (BW-OT-LS)
-        self.heteroscedastic_active_ = False
-        self.scale_beta_ = None
-        self.scale_target_intercept_ = None
-        self.scale_site_offsets_ = {}
         if self.heteroscedastic and c_tr is not None and c_tr.shape[1] > 0:
             if ref_site_str is not None:
                 if ref_site_str not in site_intercepts:
@@ -798,8 +848,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     skipped_sites_message(self.quantile_map_.skipped_sites_, q_rule.min_site_n)
                 )
             resid_tr = self.quantile_map_.transform(resid_tr, sites_tr)
-        else:
-            self.quantile_map_ = None
 
         # Both stages remove the sample offset of each site, so the variance between the remaining site
         # means is not that of the true offsets
@@ -830,14 +878,11 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             reference_site=ref_site_str,
             robust=use_robust,
         ).fit(z_tr, sites_tr, parent_levels=parent_levels)
-        self.parent_cov_weights_ = (
-            {
+        if self.parent_cols_:
+            self.parent_cov_weights_ = {
                 pcol: float(g)
                 for pcol, g in zip(self.parent_cols_, self.bw_map_.parent_gammas_, strict=True)
             }
-            if self.parent_cols_
-            else {}
-        )
 
         self.is_fitted_ = True
         return self
@@ -944,9 +989,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             self.multibatch_topology_ = "nested_hierarchical"
             self.batch_cols_ = list(batch_cols)
             self.batch_order_ = [leaf_col]
-            self.batch_skipped_ = []
-            self.batch_stages_ = []
-            self.batch_stage_cols_ = []
             self.batch_variance_history_ = [init_eta2]
 
             self._fit_single_site_core(
@@ -983,19 +1025,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         )
 
         self.is_multibatch_ = True
-        self.has_site_ = True
         self.batch_cols_ = list(batch_cols)
-        self.parent_cols_ = []
-        self.leaf_site_col_ = None
-        self.parent_cov_weights_ = {}
-        self.batch_cov_relevances_ = {}
-        self.batch_order_ = []
-        self.batch_skipped_ = []
-        self.batch_stages_ = []
-        self.batch_stage_cols_ = []
-        self.batch_stage_parent_cols_ = []
-        self.joint_batch_mean_model_ = None
-        self.joint_batch_mean_cols_ = []
         self.batch_variance_history_ = [_measure_all_eta2(x_tr)]
 
         x_cur = x_tr.copy()
@@ -1176,44 +1206,21 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             nuis_applied = True
 
         # Summary fitted attributes for API uniformity
-        self.site_counts_ = (
-            dict(self.batch_stages_[0].site_counts_) if self.batch_stages_ else {}
-        )
-        self.quantile_active_ = any(st.quantile_active_ for st in self.batch_stages_)
-        self.quantile_skew_excess_ = (
-            max(st.quantile_skew_excess_ for st in self.batch_stages_)
-            if self.batch_stages_
-            else 0.0
-        )
         self.use_longitudinal_ = subjs_tr is not None
-        self.heteroscedastic_active_ = any(st.heteroscedastic_active_ for st in self.batch_stages_)
-        self.nuisance_active_ = any(st.nuisance_active_ for st in self.batch_stages_)
-        self.robust_active_ = any(st.robust_active_ for st in self.batch_stages_)
-        self.robust_outlier_frac_ = (
-            max(st.robust_outlier_frac_ for st in self.batch_stages_)
-            if self.batch_stages_
-            else 0.0
-        )
-        self.robust_max_z_ = (
-            max(st.robust_max_z_ for st in self.batch_stages_) if self.batch_stages_ else 0.0
-        )
+        if self.batch_stages_:
+            self.site_counts_ = dict(self.batch_stages_[0].site_counts_)
+            self.quantile_active_ = any(st.quantile_active_ for st in self.batch_stages_)
+            self.quantile_skew_excess_ = max(st.quantile_skew_excess_ for st in self.batch_stages_)
+            self.heteroscedastic_active_ = any(st.heteroscedastic_active_ for st in self.batch_stages_)
+            self.nuisance_active_ = any(st.nuisance_active_ for st in self.batch_stages_)
+            self.robust_active_ = any(st.robust_active_ for st in self.batch_stages_)
+            self.robust_outlier_frac_ = max(st.robust_outlier_frac_ for st in self.batch_stages_)
+            self.robust_max_z_ = max(st.robust_max_z_ for st in self.batch_stages_)
         nuis_stages = [st for st in self.batch_stages_ if st.nuisance_active_]
         self.nuisance_alphas_ = nuis_stages[0].nuisance_alphas_ if nuis_stages else None
 
-        # Retain covariate encoder for joint_batch_mean_model_ transform/inverse_transform
+        # The joint mean model needs the covariate design in transform() and inverse_transform()
         self.covariate_encoder_ = c_eval_enc
-        self.nuisance_model_ = None
-        self.lme_ = None
-        self.long_mu_ = None
-        self.long_sd_ = None
-        self.beta_ = None
-        self.scale_beta_ = None
-        self.scale_target_intercept_ = None
-        self.scale_site_offsets_ = {}
-        self.quantile_map_ = None
-        self.resid_mean_ = np.zeros(self.n_features_in_, dtype=np.float64)
-        self.resid_scale_ = np.ones(self.n_features_in_, dtype=np.float64)
-        self.bw_map_ = None
         self.is_fitted_ = True
         return self
 
@@ -1305,12 +1312,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             raise ValueError(f"on_confounded must be 'error' or 'warn'; got {self.on_confounded!r}.")
 
         # A refit that fails from here on would leave a mix of old and new fitted state
-        self.is_fitted_ = False
-        self.feature_cols_: list[str] = (
+        self._reset_fitted(
             inputs.feature_cols if inputs.feature_cols is not None else [f"x{j}" for j in range(inputs.x.shape[1])]
         )
-        self.n_features_in_: int = int(inputs.x.shape[1])
-        self.fit_warnings_: list[str] = []
 
         # Outer domain-preserving link warp (maps constrained domains into unconstrained space once)
         self.domain_link_ = DomainLinkTransform(domain_mode=self.domain_mode).fit(
@@ -1319,9 +1323,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.domain_active_ = self.domain_link_.active_
         self.feature_domains_ = list(self.domain_link_.feature_domains_)
         x_work = self.domain_link_.forward(inputs.x)
-        self.batch_skipped_levels_ = {}
-        self.fit_only_encoder_ = None
-        self.fit_only_beta_ = None
 
         if not self._is_stage:
             if inputs.batches is not None:
@@ -1343,19 +1344,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
 
         # Single-site or site-ID-free mode
         single_site_col, _ = normalize_site_col(self.site_col)
-        self.is_multibatch_ = False
         self.batch_cols_ = [single_site_col] if single_site_col is not None else []
-        self.batch_stages_ = []
-        self.batch_stage_cols_ = []
-        self.batch_stage_parent_cols_ = []
-        self.batch_skipped_ = []
-        self.batch_variance_history_ = []
-        self.parent_cols_ = []
         self.leaf_site_col_ = single_site_col
-        self.parent_cov_weights_ = {}
-        self.batch_cov_relevances_ = {}
-        self.joint_batch_mean_model_ = None
-        self.joint_batch_mean_cols_ = []
 
         if inputs.sites is None:
             if inputs.nuisance is None:
@@ -1365,18 +1355,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 )
             self.multibatch_topology_ = "site_free"
             self.has_site_ = False
-            self.batch_order_ = []
-            self.site_counts_ = {}
-            self.quantile_skew_excess_ = 0.0
-            self.quantile_active_ = False
-            self.quantile_map_ = None
-            self.heteroscedastic_active_ = False
-            self.scale_beta_ = None
-            self.scale_target_intercept_ = None
-            self.scale_site_offsets_ = {}
-            self.bw_map_ = None
-            self.resid_mean_ = np.zeros(self.n_features_in_, dtype=np.float64)
-            self.resid_scale_ = np.ones(self.n_features_in_, dtype=np.float64)
 
             dummy_sites = np.full(x_work.shape[0], "__global__", dtype=object).astype(str)
             out_frac_sf, max_rz_sf = compute_robust_outlier_stats(x_work, None)
@@ -1417,7 +1395,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             raise ValueError(
                 f"For single-site harmonization, reference_site must be a str or None; got {type(self.reference_site)!r}."
             )
-        self.multibatch_topology_ = "single"
         self.batch_order_ = [single_site_col if single_site_col is not None else "site_id"]
         return self._fit_single_site_core(
             x_work,

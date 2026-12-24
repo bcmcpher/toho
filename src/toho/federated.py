@@ -1391,7 +1391,6 @@ def fit_federated(
         equals the pooled fit with `robust=False` if the spline bounds are those of the pooled data
         and no site had its number of quantiles limited.
     """
-    from toho.domains import DomainLinkTransform
     from toho.estimator import TohoHarmonizer, TohoRegimeWarning
 
     if on_confounded not in ("error", "warn"):
@@ -1639,54 +1638,20 @@ def fit_federated(
         return_features_only=return_features_only,
         on_confounded=on_confounded,
     )
-    harm.feature_cols_ = fcols
-    harm.n_features_in_ = len(fcols)
-    harm.domain_link_ = DomainLinkTransform(domain_mode="none").fit(
-        np.zeros((1, len(fcols)), dtype=np.float64), feature_names=fcols
-    )
-    harm.domain_active_ = False
-    harm.feature_domains_ = list(harm.domain_link_.feature_domains_)
-    harm.robust_active_ = False
-    harm.robust_outlier_frac_ = 0.0
-    harm.robust_max_z_ = 0.0
+    harm._reset_fitted(fcols)
     harm.site_counts_ = dict(r1_agg.site_counts)
     harm.fit_warnings_ = fit_warnings
     harm.covariate_encoder_ = fitted_enc
-    harm.use_longitudinal_ = False
-    harm.lme_ = None
-    harm.long_mu_ = None
-    harm.long_sd_ = None
     harm.beta_ = r1_agg.beta
-    harm.heteroscedastic_active_ = False
-    harm.scale_beta_ = None
-    harm.scale_target_intercept_ = None
-    harm.scale_site_offsets_ = {}
     harm.quantile_skew_excess_ = quantile_skew_excess
     harm.quantile_active_ = quantile_active
     harm.quantile_map_ = quantile_map
     harm.resid_mean_ = resid_mean
     harm.resid_scale_ = resid_scale
     harm.bw_map_ = bw_map
-    harm.nuisance_active_ = False
-    harm.nuisance_model_ = None
-    harm.nuisance_alphas_ = None
-    harm.has_site_ = True
-    harm.is_multibatch_ = False
-    harm.multibatch_topology_ = "single"
-    harm.parent_cols_ = []
     harm.leaf_site_col_ = site_col
-    harm.parent_cov_weights_ = {}
-    harm.batch_cov_relevances_ = {}
-    harm.joint_batch_mean_model_ = None
-    harm.joint_batch_mean_cols_ = []
     harm.batch_cols_ = [site_col]
     harm.batch_order_ = [site_col]
-    harm.batch_skipped_ = []
-    harm.batch_skipped_levels_ = {}
-    harm.batch_stages_ = []
-    harm.batch_stage_cols_ = []
-    harm.batch_stage_parent_cols_ = []
-    harm.batch_variance_history_ = []
     harm.is_fitted_ = True
 
     report = FederatedFitReport(
