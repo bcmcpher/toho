@@ -1956,6 +1956,50 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             )
         return _RowEffects(design=design, covariate=covariate, subject=subject)
 
+    def _fit_only_effect(
+        self, cov_input: pd.DataFrame | np.ndarray | None, n_rows: int
+    ) -> np.ndarray | None:
+        """Predict the fit-only effect of calibration rows, or return None if it is not available.
+
+        Rows without a known value get zero, which is the training average, and raise a warning.
+        """
+        if not self.fit_only_covar_cols:
+            return None
+        columns = list(self.fit_only_covar_cols)
+        problem = ""
+        effect: np.ndarray | None = None
+        enc = self.fit_only_encoder_
+        if enc is None or self.fit_only_beta_ is None:
+            problem = f"This model does not contain the effect of fit_only_covar_cols {columns}."
+        elif not isinstance(cov_input, pd.DataFrame) or any(c not in cov_input.columns for c in columns):
+            problem = f"The calibration data do not have all fit_only_covar_cols {columns}."
+        else:
+            table = cov_input[columns]
+            known = table.notna().all(axis=1).to_numpy()
+            n_missing = int(np.sum(~known))
+            unseen = enc.unseen_category_counts(table[known])
+            for col in unseen:
+                known = known & table[col].astype(str).isin(enc.known_categories(col) or set()).to_numpy()
+            effect = np.zeros((n_rows, self.n_features_in_), dtype=np.float64)
+            design = enc.transform(table[known]) if np.any(known) else None
+            if design is not None:
+                effect[known] = design @ self.fit_only_beta_
+            if n_missing:
+                problem += f"{n_missing} calibration rows have missing values in {columns}. "
+            if unseen:
+                problem += f"Categories not seen in fit() (rows per category): {unseen}. "
+            if problem:
+                problem += "The training average is used for these rows."
+        if problem:
+            # Level 3 is the caller of adapt_unseen_site()
+            warnings.warn(
+                f"{problem} If the mix of these covariates differs from the training data, their effect "
+                f"becomes part of the site effect.",
+                TohoRegimeWarning,
+                stacklevel=3,
+            )
+        return effect
+
     def _nuisance_effect(
         self,
         n_rows: int,
@@ -2344,8 +2388,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         the flat global pooled covariance.
 
         The rows of `X_cal` are training data. Include the `fit_only_covar_cols` columns, so that a
-        different mix of these covariates is not taken for a site effect. Without them, a
-        `TohoRegimeWarning` is raised and the training average is assumed.
+        different mix of these covariates is not taken for a site effect. The training average is used
+        for a row with a missing or unseen value, or for all rows if a column is absent, and a
+        `TohoRegimeWarning` is raised.
         """
         self._check_is_fitted()
         target = self if inplace else copy.deepcopy(self)
@@ -2470,19 +2515,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         resid_all = target._remove_effects(
             x_cal, effects, target._nuisance_effect(n_cal, nuis_input, effects)
         )
-        if target.fit_only_encoder_ is not None and target.fit_only_beta_ is not None:
-            columns = list(target.fit_only_covar_cols or [])
-            if isinstance(cov_input, pd.DataFrame) and all(c in cov_input.columns for c in columns):
-                fit_only = target.fit_only_encoder_.transform(cov_input)
-                assert fit_only is not None
-                resid_all = resid_all - fit_only @ target.fit_only_beta_
-            else:
-                warnings.warn(
-                    f"The calibration data do not have all fit_only_covar_cols {columns}. If their mix "
-                    f"differs from the training data, their effect becomes part of the site effect.",
-                    TohoRegimeWarning,
-                    stacklevel=2,
-                )
+        fit_only_effect = target._fit_only_effect(cov_input, n_cal)
+        if fit_only_effect is not None:
+            resid_all = resid_all - fit_only_effect
 
         sigma_bio_all: np.ndarray | None = (
             target._predict_bio_scale(effects.design)
