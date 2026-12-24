@@ -50,6 +50,10 @@ is a comparison of outcomes, not of the mean estimator alone.
 - Pooled and federated fits agree to 1e-6.
 - The benchmark suite is rerun, and changes in `true_R2` and site AUC are reported.
 
+## Decisions
+
+- 2026-12-23: changes to default numerical output are accepted at this stage.
+
 ## Open decisions
 
 1. Shrunk means leave part of a small site's offset in place, so its site eta² can rise. Is the

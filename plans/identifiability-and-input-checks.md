@@ -32,8 +32,10 @@ Status: proposed
 - A diagnosis category present in only one site is accepted if that site also has other categories.
 - A hierarchical model with a known parent does not warn that the site is unharmonized.
 
+## Decisions
+
+- 2026-12-23: complete confounding is an error, with an explicit `on_confounded="warn"` override.
+
 ## Open decisions
 
-1. Error or warning for complete confounding? Recommended: error, with an explicit
-   `on_confounded="warn"` override.
-2. Require `feature_cols` instead of warning? Recommended: require it. There is no release yet.
+1. Require `feature_cols` instead of warning? Recommended: require it. There is no release yet.

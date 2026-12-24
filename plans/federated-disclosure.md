@@ -37,10 +37,13 @@ The module states that zero subject rows are shared. The only control is a site 
 - Pooled `fit(robust=False)` and `fit_federated` agree to 1e-6 where knots and bounds are the same.
 - A file saved without subjects contains no subject ID.
 
+## Decisions
+
+- 2026-12-23: the federated module is a proof of concept, not a vetted deployment. Label it
+  experimental in the README and the module docstring. Secure aggregation and differential privacy
+  are out of scope. A real deployment needs a separate review by a privacy specialist.
+
 ## Open decisions
 
-1. Is a real multi-hospital deployment planned? If so, this spec is a minimum, and secure
-   aggregation or differential privacy needs a separate review by a privacy specialist. If not,
-   the quicker choice is to label the module experimental.
-2. What should `save` do by default? Recommended: exclude subjects, because a shared model rarely
+1. What should `save` do by default? Recommended: exclude subjects, because a shared model rarely
    needs them. This changes later output for returning subjects, so `load` must report it.
