@@ -1193,6 +1193,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 fit_only=d_tr,
                 groups=nuis_groups_tr if nuis_groups_tr is not None else sites_tr,
             )
+            self._warn_collinear_nuisance(nuis_mod)
             if nuis_mod.n_nuisance_features_ > 0:
                 self.nuisance_model_ = nuis_mod
                 self.nuisance_active_ = True
@@ -1868,6 +1869,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 orthogonalize_bio=self.orthogonalize_nuisance,
                 clip_quantiles=self.nuisance_clip_quantiles,
             ).fit(resid_tr, nuis_input, c_tr, fit_only=d_tr, groups=nuis_groups_tr)
+            self._warn_collinear_nuisance(nuis_only)
             if nuis_only.n_nuisance_features_ == 0:
                 raise ValueError(
                     "Site-ID-free mode (site_col=None) encoded 0 nuisance features; check nuisance_cols / nuisance."
@@ -1955,6 +1957,17 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 else np.zeros(shape)
             )
         return _RowEffects(design=design, covariate=covariate, subject=subject)
+
+    def _warn_collinear_nuisance(self, model: ContinuousNuisanceModel) -> None:
+        """Warn that a nuisance effect was left in the data, because covariates explain its column."""
+        if model.collinear_cols_:
+            msg = (
+                f"Nuisance columns {model.collinear_cols_} are collinear with the covariates, including "
+                f"fit_only_covar_cols {list(self.fit_only_covar_cols or [])}. Their separate effect cannot "
+                f"be estimated, so it is not removed."
+            )
+            self.fit_warnings_.append(msg)
+            warnings.warn(msg, TohoRegimeWarning, stacklevel=4)
 
     def _fit_only_effect(
         self, cov_input: pd.DataFrame | np.ndarray | None, n_rows: int
