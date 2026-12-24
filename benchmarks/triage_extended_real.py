@@ -8,7 +8,7 @@
      SynthSeg (IXI 3 sites + OASIS-2 all visits + MR-ART = 354 scans, GroupKFold by subject).
 
 Usage:
-    .venv/bin/python benchmarks/triage_extended_real.py --out benchmarks/triage_extended_real.json
+    .venv/bin/python -m benchmarks.triage_extended_real --out benchmarks/triage_extended_real.json
 """
 
 from __future__ import annotations

@@ -1,9 +1,9 @@
 """Comprehensive `toho`-only stress triage across all 21 simulation presets and real datasets on disk.
 
 Usage:
-    .venv/bin/python benchmarks/triage_toho.py --part sim
-    .venv/bin/python benchmarks/triage_toho.py --part real
-    .venv/bin/python benchmarks/triage_toho.py --part all --out benchmarks/triage_results.json
+    .venv/bin/python -m benchmarks.triage_toho --part sim
+    .venv/bin/python -m benchmarks.triage_toho --part real
+    .venv/bin/python -m benchmarks.triage_toho --part all --out benchmarks/triage_results.json
 
 Real datasets are read from the directory in the `TOHO_BENCH_DATA` environment variable.
 The default is `../data`, next to the repository root.
