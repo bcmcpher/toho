@@ -100,11 +100,12 @@ Change in the benchmarks (`run_benchmarks --suite all --quick` and `triage_toho 
 
 | Metric | Mean change | Range |
 | :-- | :-- | :-- |
-| `true_R2`, 21 simulated results | +0.002 | -0.001 to +0.012 |
-| Site eta², 58 triage results | +0.005 | -0.005 to +0.024 (ABIDE thickness, 0.130 to 0.154) |
-| Site random-forest AUC, 58 triage results | +0.010 | -0.015 to +0.080 (IXI, 0.426 to 0.505) |
+| `true_R2`, 56 simulated triage results | +0.002 | -0.000 to +0.013 |
+| Site eta², 90 triage results | +0.000 | -0.008 to +0.007 (ABIDE thickness, 0.181 to 0.188) |
+| Site random-forest AUC, 90 triage results | +0.002 | -0.019 to +0.086 (IXI, 0.426 to 0.512) |
 
-The means cover only the results that changed.
+The means cover only the results that changed. The first version of this change, without the limit on
+the step, raised the mean site eta² by 0.002 on the same results.
 
 ## Limits
 
