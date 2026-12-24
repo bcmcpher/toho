@@ -383,3 +383,14 @@ def test_federated_fit_only_covariate_with_one_category() -> None:
     pooled = TohoHarmonizer(robust=False, quantile_pre=False, **kwargs).fit(df)
     assert fed.fit_only_beta_ is not None and fed.fit_only_beta_.shape == (0, 5)
     np.testing.assert_allclose(_values(fed, df, fcols), _values(pooled, df, fcols), atol=1e-10)
+
+
+@pytest.mark.parametrize("missing", ["S0", "S2"])
+def test_federated_arrays_need_covariates_at_all_sites(missing: str) -> None:
+    df, fcols = _case_mix_cohort(n_per_site=60)
+    arrays = {
+        s: (t[fcols].to_numpy(), None if s == missing else t[["age"]].to_numpy())
+        for s, t in _split_by_site(df).items()
+    }
+    with pytest.raises(ValueError, match=rf"Sites \['{missing}'\] have no covariates"):
+        fit_federated(arrays)

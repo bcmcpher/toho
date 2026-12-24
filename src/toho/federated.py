@@ -1539,6 +1539,10 @@ def fit_federated(
             else:
                 c_raw_by_site[s] = None
 
+        without = [s for s in ordered_sites if c_raw_by_site[s] is None]
+        if n_c_ref and without:
+            raise ValueError(f"Sites {without} have no covariates, but other sites do. Supply them for all sites.")
+
         assert n_p_ref is not None
         fcols = list(feature_cols) if feature_cols is not None else [f"x{j}" for j in range(n_p_ref)]
         template_enc = CovariateDesignEncoder()

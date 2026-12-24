@@ -78,3 +78,5 @@ module is a proof of concept.
 - `fit_federated` now creates the model object first, because `check_column_roles` needs it.
 - Without `fit_only_covar_cols`, the output and the payload sizes are identical to those of `b98cbb9` in
   three fits, one for each quantile mode.
+- NumPy tables now raise an error if only some sites have covariates. The code review found that such a
+  fit gave a model that ignored the covariate.
