@@ -1238,8 +1238,8 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
             Training table or 2D feature array. Must contain finite values and at least one row.
         y : Any, optional
             Prediction target, as passed by a `scikit-learn` `Pipeline`. It is not used in the fit.
-            It is compared with `covar_cols` and `spline_cols`, because a target that is also a
-            protected covariate leaks into the harmonized features.
+            It is compared with the protected covariates and the nuisance columns, because a target
+            in one of these leaks into the harmonized features.
         sites : Sequence, ndarray, or Mapping, optional
             Site labels when passing a NumPy array (or overriding `site_col` on a DataFrame).
             For multi-batch NumPy inputs, may be a mapping `{batch_name: array}` or 2D array.
@@ -1263,7 +1263,7 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         ValueError
             If `X`, covariates, nuisance, `sites`, `subjects`, or `random_slopes` contain
             missing/non-finite values, missing column names, empty rows, or invalid parameter
-            combinations. If `y` holds the same information as a protected covariate.
+            combinations. If `y` holds the same information as a protected covariate or a nuisance column.
         """
         inputs = resolve_inputs(
             self,
@@ -1280,7 +1280,7 @@ class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         if not np.all(np.isfinite(inputs.x)):
             raise ValueError("Input feature matrix contains NaN or Inf values.")
         if y is not None:
-            check_target(y, inputs.covars, [*(self.covar_cols or []), *(self.spline_cols or [])], inputs.x.shape[0])
+            check_target(y, self, inputs)
         if inputs.slopes is not None and inputs.subjects is None:
             raise ValueError(
                 "random_slope_col / random_slopes requires subject_col (or subjects=...) for longitudinal mode."
