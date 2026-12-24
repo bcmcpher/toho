@@ -8,7 +8,9 @@ adaptation (`adapt_site`), and pickle-free serialization.
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
 
 import numpy as np
 
@@ -25,6 +27,84 @@ def _enforce_strictly_increasing(knots: np.ndarray) -> np.ndarray:
         if np.any(np.diff(col) <= 1e-12 * span):
             out[:, j] = col + np.linspace(0.0, 1e-6 * span, n_q)
     return out
+
+
+@dataclass(frozen=True)
+class QuantileRule:
+    """Decision on the quantile stage from the site sizes, before the skewness is known."""
+
+    active: bool
+    check_skew: bool = False
+    # Sites with fewer rows skip the stage; 0 skips none
+    min_site_n: int = 0
+    message: str | None = None
+
+
+def resolve_quantile_rule(
+    quantile_pre: bool | Literal["auto"],
+    site_counts: Sequence[int],
+    *,
+    min_n: int,
+    min_skew: float,
+) -> QuantileRule:
+    """Decide whether the quantile stage can run. Pooled and federated fits both use this rule."""
+    counts = np.asarray(site_counts, dtype=np.int64)
+    smallest = int(np.min(counts)) if len(counts) > 0 else 0
+    if quantile_pre == "auto":
+        eligible = counts >= min_n
+        n_eligible = int(np.sum(eligible))
+        n_rows = int(np.sum(counts))
+        row_share = float(np.sum(counts[eligible])) / float(n_rows) if n_rows > 0 else 0.0
+        if n_eligible >= 2 and row_share >= 0.5:
+            return QuantileRule(active=True, check_skew=min_skew > 0.0, min_site_n=min_n)
+        return QuantileRule(
+            active=False,
+            message=(
+                f"quantile_pre='auto' disabled marginal quantile pre-alignment because "
+                f"min_site_n={smallest} < {min_n} (eligible_sites={n_eligible}/"
+                f"{len(counts)}); using pure double-shrinkage BW-OT for small-N stability."
+            ),
+        )
+    if not isinstance(quantile_pre, bool):
+        raise ValueError(f"quantile_pre must be True, False, or 'auto'; got {quantile_pre!r}.")
+    message = None
+    if quantile_pre and smallest < min_n:
+        message = (
+            f"quantile_pre=True requested with min_site_n={smallest} < "
+            f"{min_n}. Consider quantile_pre='auto' or "
+            f"quantile_shrinkage_n0 >= 25.0 to avoid small-N quantile overfitting."
+        )
+    return QuantileRule(active=quantile_pre, message=message)
+
+
+def skipped_sites_message(skipped: Sequence[str], min_site_n: int) -> str:
+    """Return the fit warning for sites that `quantile_pre="auto"` leaves out of the stage."""
+    return (
+        f"quantile_pre='auto' skipped small sites {list(skipped)} "
+        f"(n < {min_site_n}) in Stage 2; aligned via double-shrinkage BW-OT in Stage 3."
+    )
+
+
+def mean_abs_skewness(rows: np.ndarray) -> float:
+    """Return the mean over the features of the absolute sample skewness."""
+    centered = rows - np.mean(rows, axis=0, keepdims=True)
+    m2 = np.mean(centered**2, axis=0)
+    m3 = np.mean(centered**3, axis=0)
+    valid = m2 > (_EPS**2)
+    skew = np.zeros(rows.shape[1], dtype=np.float64)
+    skew[valid] = np.abs(m3[valid] / (m2[valid] ** 1.5))
+    return float(np.mean(skew))
+
+
+def max_skew_excess(site_stats: Iterable[tuple[int, float]], *, min_site_n: int = 0) -> float:
+    """Return the largest mean skewness above its Gaussian standard error `sqrt(6 / n)`.
+
+    `site_stats` holds `(n_rows, mean_abs_skewness)` of each site. Smaller sites are left out.
+    """
+    excess = [
+        skew - float(np.sqrt(6.0 / float(n))) for n, skew in site_stats if n >= max(4, min_site_n)
+    ]
+    return max(0.0, *excess) if excess else 0.0
 
 
 class QuantileBarycenterMap:
@@ -77,8 +157,6 @@ class QuantileBarycenterMap:
         site_knots: dict[str, np.ndarray] = {}
         site_counts: dict[str, int] = {}
         skipped_sites: list[str] = []
-        weights: list[float] = []
-        knot_stack: list[np.ndarray] = []
 
         for s in uniq_sites:
             xs = resid_tr[sites_tr == s]
@@ -94,16 +172,35 @@ class QuantileBarycenterMap:
                 kn = np.quantile(xs, q_grid, axis=0)
             kn = _enforce_strictly_increasing(kn)
             site_knots[s] = kn
-            knot_stack.append(kn)
-            weights.append(float(n_s))
 
-        if knot_stack:
-            w_arr = np.asarray(weights, dtype=np.float64)
+        self.skipped_sites_ = skipped_sites
+        fallback = (
+            None if site_knots else _enforce_strictly_increasing(np.quantile(resid_tr, q_grid, axis=0))
+        )
+        return self.set_site_knots(site_knots, site_counts, fallback=fallback)
+
+    def set_site_knots(
+        self,
+        site_knots: Mapping[str, np.ndarray],
+        site_counts: Mapping[str, int],
+        *,
+        fallback: np.ndarray | None = None,
+    ) -> QuantileBarycenterMap:
+        """Compute the target and the shrunk knots from the raw knots of each site.
+
+        Pooled `fit()` and `toho.federated` both use this. `site_counts` can also hold sites without
+        knots. `fallback` is the target if no site has knots.
+        """
+        out_knots = dict(site_knots)
+        if out_knots:
+            w_arr = np.asarray([float(site_counts[s]) for s in out_knots], dtype=np.float64)
             w_arr /= np.sum(w_arr)
             # Convex combination of strictly-increasing site_knots is strictly increasing
-            bary_knots = np.tensordot(w_arr, np.stack(knot_stack, axis=0), axes=(0, 0))
+            bary_knots = np.tensordot(w_arr, np.stack(list(out_knots.values()), axis=0), axes=(0, 0))
+        elif fallback is not None:
+            bary_knots = fallback
         else:
-            bary_knots = _enforce_strictly_increasing(np.quantile(resid_tr, q_grid, axis=0))
+            raise ValueError("No site has quantile knots.")
 
         shrink_weights: dict[str, float] = {}
         if self.shrinkage_n0 > 0.0:
@@ -111,11 +208,11 @@ class QuantileBarycenterMap:
             b_sd = np.std(bary_knots, axis=0, keepdims=True)
             b_sd = np.where(b_sd > _EPS, b_sd, 1.0)
             b_shape = (bary_knots - b_mu) / b_sd
-            for s in list(site_knots.keys()):
+            for s in list(out_knots.keys()):
                 n_s_f = float(site_counts[s])
                 w_s = n_s_f / (n_s_f + self.shrinkage_n0)
                 shrink_weights[s] = w_s
-                kn = site_knots[s]
+                kn = out_knots[s]
                 k_mu = np.mean(kn, axis=0, keepdims=True)
                 k_sd = np.std(kn, axis=0, keepdims=True)
                 k_sd = np.where(k_sd > _EPS, k_sd, 1.0)
@@ -124,18 +221,17 @@ class QuantileBarycenterMap:
                 # Also shrink noisy small-N knot spread on log-scale so tiny sites cannot explode tail_slope
                 eff_sd = np.exp(w_s * np.log(k_sd) + (1.0 - w_s) * np.log(b_sd))
                 kn_new = k_mu + eff_sd * shrunk_shape
-                site_knots[s] = _enforce_strictly_increasing(kn_new)
+                out_knots[s] = _enforce_strictly_increasing(kn_new)
         else:
-            for s in site_knots:
+            for s in out_knots:
                 shrink_weights[s] = 1.0
 
-        self.site_knots_ = site_knots
-        self.site_counts_ = site_counts
+        self.site_knots_ = out_knots
+        self.site_counts_ = dict(site_counts)
         self.effective_shrinkage_weights_ = shrink_weights
-        self.skipped_sites_ = skipped_sites
         self.target_knots_ = (
-            site_knots[self.reference_site].copy()
-            if (self.reference_site is not None and self.reference_site in site_knots)
+            out_knots[self.reference_site].copy()
+            if (self.reference_site is not None and self.reference_site in out_knots)
             else bary_knots
         )
         self.is_fitted_ = True

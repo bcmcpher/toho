@@ -39,7 +39,13 @@ from toho.diagnostics import HarmonizationAudit, _mean_site_eta2, audit_harmoniz
 from toho.domains import DomainLinkTransform, DomainMode, FeatureDomain
 from toho.longitudinal import LMESolverMode, LongitudinalLMEEffects, RowJacobian, SubjectRows
 from toho.nuisance import ContinuousNuisanceModel, NuisanceAlphaMode
-from toho.quantile import QuantileBarycenterMap
+from toho.quantile import (
+    QuantileBarycenterMap,
+    max_skew_excess,
+    mean_abs_skewness,
+    resolve_quantile_rule,
+    skipped_sites_message,
+)
 from toho.transport import (
     MEAN_SHRINKAGE_OFF_MESSAGE,
     BuresWassersteinMap,
@@ -191,35 +197,6 @@ def _validate_schema_version(raw_version: Any) -> tuple[int, int, int]:
             f"{_SUPPORTED_SCHEMA_MAJOR}.0.x–{_SUPPORTED_SCHEMA_MAJOR}.{_MAX_SUPPORTED_SCHEMA_MINOR}.x."
         )
     return (major, minor, patch)
-
-
-def _compute_site_skew_excess(
-    resid: np.ndarray,
-    sites: np.ndarray,
-    *,
-    min_site_n: int = 4,
-) -> float:
-    """Return max across eligible sites of mean_feature(|skewness|) above Gaussian floor sqrt(6/n_s)."""
-    uniq_sites = np.unique(sites)
-    if len(uniq_sites) == 0 or resid.shape[1] == 0:
-        return 0.0
-    min_req = max(4, int(min_site_n))
-    best = 0.0
-    for s in uniq_sites:
-        xs = resid[sites == s]
-        n_s = int(xs.shape[0])
-        if n_s < min_req:
-            continue
-        centered = xs - np.mean(xs, axis=0, keepdims=True)
-        m2 = np.mean(centered**2, axis=0)
-        m3 = np.mean(centered**3, axis=0)
-        valid = m2 > (_EPS**2)
-        sk = np.zeros(resid.shape[1], dtype=np.float64)
-        sk[valid] = np.abs(m3[valid] / (m2[valid] ** 1.5))
-        excess_s = float(np.mean(sk)) - float(np.sqrt(6.0 / float(n_s)))
-        if excess_s > best:
-            best = excess_s
-    return best
 
 
 def _names(value: Sequence[str] | None) -> list[str] | None:
@@ -1135,15 +1112,6 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         if small_msg is not None:
             self.fit_warnings_.append(small_msg)
             warnings.warn(small_msg, TohoRegimeWarning, stacklevel=2)
-        min_site_n = int(np.min(counts_arr)) if len(counts_arr) > 0 else 0
-        min_q_n = int(self.quantile_auto_min_n)
-        eligible_mask = counts_arr >= min_q_n
-        n_eligible_sites = int(np.sum(eligible_mask))
-        eligible_sample_frac = (
-            float(np.sum(counts_arr[eligible_mask])) / float(len(sites_tr))
-            if len(sites_tr) > 0
-            else 0.0
-        )
 
         # Resolve robust estimation regime (auto-gated on gross training outlier rate/magnitude)
         out_frac, max_rz = compute_robust_outlier_stats(x_tr, sites_tr)
@@ -1158,36 +1126,16 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.robust_active_ = use_robust
 
         # Resolve quantile_pre sample-size regime guardrail (skewness check runs after Stage 1/1b/1c)
-        check_auto_skew = False
-        q_min_site_n = 0
-        if self.quantile_pre == "auto":
-            if n_eligible_sites >= 2 and eligible_sample_frac >= 0.5:
-                use_quantile = True
-                check_auto_skew = float(self.quantile_auto_min_skew) > 0.0
-                q_min_site_n = min_q_n
-            else:
-                use_quantile = False
-                msg = (
-                    f"quantile_pre='auto' disabled marginal quantile pre-alignment because "
-                    f"min_site_n={min_site_n} < {min_q_n} (eligible_sites={n_eligible_sites}/"
-                    f"{len(uniq_sites)}); using pure double-shrinkage BW-OT for small-N stability."
-                )
-                self.fit_warnings_.append(msg)
-                warnings.warn(msg, TohoRegimeWarning, stacklevel=2)
-        elif isinstance(self.quantile_pre, bool):
-            use_quantile = self.quantile_pre
-            if use_quantile and min_site_n < min_q_n:
-                msg = (
-                    f"quantile_pre=True requested with min_site_n={min_site_n} < "
-                    f"{min_q_n}. Consider quantile_pre='auto' or "
-                    f"quantile_shrinkage_n0 >= 25.0 to avoid small-N quantile overfitting."
-                )
-                self.fit_warnings_.append(msg)
-                warnings.warn(msg, TohoRegimeWarning, stacklevel=2)
-        else:
-            raise ValueError(
-                f"quantile_pre must be True, False, or 'auto'; got {self.quantile_pre!r}."
-            )
+        q_rule = resolve_quantile_rule(
+            self.quantile_pre,
+            counts_arr.tolist(),
+            min_n=int(self.quantile_auto_min_n),
+            min_skew=float(self.quantile_auto_min_skew),
+        )
+        if q_rule.message is not None:
+            self.fit_warnings_.append(q_rule.message)
+            warnings.warn(q_rule.message, TohoRegimeWarning, stacklevel=2)
+        use_quantile = q_rule.active
         self.quantile_skew_excess_ = 0.0
 
         # Stage 1a: Biological covariate encoding (+ optional longitudinal LME random intercepts)
@@ -1278,9 +1226,10 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 resid_tr = e_tr / sigma_bio_tr
 
         # Stage 2: Optional 1D Wasserstein / Empirical-Bayes Shrink-Quantile marginal alignment
-        if check_auto_skew:
-            self.quantile_skew_excess_ = _compute_site_skew_excess(
-                resid_tr, sites_tr, min_site_n=q_min_site_n
+        if q_rule.check_skew:
+            by_site = [resid_tr[sites_tr == s] for s in uniq_sites]
+            self.quantile_skew_excess_ = max_skew_excess(
+                [(len(rows), mean_abs_skewness(rows)) for rows in by_site], min_site_n=q_rule.min_site_n
             )
             use_quantile = self.quantile_skew_excess_ >= float(self.quantile_auto_min_skew)
         self.quantile_active_ = use_quantile
@@ -1290,14 +1239,12 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 n_quantiles=self.n_quantiles,
                 shrinkage_n0=self.quantile_shrinkage_n0,
                 reference_site=ref_site_str,
-                min_site_n=q_min_site_n,
+                min_site_n=q_rule.min_site_n,
             ).fit(resid_tr, sites_tr)
             if self.quantile_map_.skipped_sites_:
-                msg_sk = (
-                    f"quantile_pre='auto' skipped small sites {self.quantile_map_.skipped_sites_} "
-                    f"(n < {q_min_site_n}) in Stage 2; aligned via double-shrinkage BW-OT in Stage 3."
+                self.fit_warnings_.append(
+                    skipped_sites_message(self.quantile_map_.skipped_sites_, q_rule.min_site_n)
                 )
-                self.fit_warnings_.append(msg_sk)
             resid_tr = self.quantile_map_.transform(resid_tr, sites_tr)
         else:
             self.quantile_map_ = None
