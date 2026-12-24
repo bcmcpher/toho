@@ -1,7 +1,7 @@
 # Design review, 2026-12-23
 
 Reviewed at `25dc226`. Each finding below was reproduced on synthetic data with known truth.
-Nothing in `src/` has changed. The specs need sign-off before implementation.
+Each spec needs sign-off before implementation. Its `Status` line gives its current state.
 
 ## Findings with a spec
 

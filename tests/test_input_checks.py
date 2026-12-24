@@ -1,0 +1,245 @@
+"""Tests for the site-confounding test, unseen-level warnings, and required feature columns."""
+
+from __future__ import annotations
+
+import warnings
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from toho import TohoHarmonizer, TohoRegimeWarning, harmonize_table
+from toho.cli import main as cli_main
+
+FCOLS = [f"roi_{j}" for j in range(4)]
+
+
+def _cohort(site_dx: dict[str, list[str]], seed: int = 0) -> pd.DataFrame:
+    """Build a table with one row per listed diagnosis, keyed by site."""
+    rng = np.random.default_rng(seed)
+    site = np.concatenate([[s] * len(dx) for s, dx in site_dx.items()])
+    dx = np.concatenate(list(site_dx.values()))
+    x = rng.normal(size=(len(site), len(FCOLS))) + (dx == "PT")[:, None]
+    df = pd.DataFrame(x, columns=FCOLS)
+    df["site_id"] = site
+    df["dx"] = dx
+    df["age"] = rng.uniform(20.0, 80.0, len(site))
+    return df
+
+
+def _model(**kwargs: Any) -> TohoHarmonizer:
+    params: dict[str, Any] = {"feature_cols": FCOLS, "covar_cols": ["dx", "age"], "quantile_pre": False}
+    return TohoHarmonizer(**{**params, **kwargs})
+
+
+SEPARATED = {"A": ["HC"] * 60, "B": ["PT"] * 60}
+BALANCED = {"A": ["HC", "PT"] * 30, "B": ["HC", "PT"] * 30}
+SKEWED = {"A": ["HC"] * 57 + ["PT"] * 3, "B": ["PT"] * 57 + ["HC"] * 3}
+
+
+def test_complete_confounding_is_an_error_that_names_covariate_and_sites() -> None:
+    with pytest.raises(ValueError, match=r"\['dx'\] are completely confounded.*'A', 'B'"):
+        _model().fit(_cohort(SEPARATED))
+
+
+def test_on_confounded_warn_continues_and_records_the_warning(tmp_path: Path) -> None:
+    df = _cohort(SEPARATED)
+    with pytest.warns(TohoRegimeWarning, match="completely confounded"):
+        harm = _model(on_confounded="warn").fit(df)
+    assert sum("completely confounded" in w for w in harm.fit_warnings_) == 1
+    harm.save(tmp_path / "m.toho")
+    assert TohoHarmonizer.load(tmp_path / "m.toho").on_confounded == "warn"
+
+
+def test_balanced_design_gives_no_warning() -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        harm = _model().fit(_cohort(BALANCED))
+    assert harm.fit_warnings_ == []
+
+
+def test_strong_partial_confounding_warns() -> None:
+    with pytest.warns(TohoRegimeWarning, match=r"strongly confounded.*'dx' \(1\d\.\d%\)"):
+        harm = _model().fit(_cohort(SKEWED))
+    assert len(harm.fit_warnings_) == 1
+
+
+def test_category_in_one_site_is_accepted_if_that_site_has_other_categories() -> None:
+    _model().fit(_cohort({"A": ["HC", "PT"] * 30, "B": ["HC", "PT", "MCI"] * 20}))
+
+
+def test_combination_of_levels_can_be_confounded() -> None:
+    # Within B, each level varies. The contrast of HC against the other two does not.
+    with pytest.raises(ValueError, match=r"\['dx'\].*do not vary within sites: 'A'\."):
+        _model().fit(_cohort({"A": ["HC"] * 40, "B": ["PT", "MCI"] * 20}))
+
+
+def test_duplicated_confounded_covariates_are_both_named() -> None:
+    df = _cohort(SEPARATED)
+    df["field_strength"] = np.where(df["site_id"] == "A", 1.5, 3.0)
+    with pytest.raises(ValueError, match=r"\['field_strength', 'dx'\]"):
+        _model(covar_cols=["dx", "age", "field_strength"]).fit(df)
+
+
+def test_collinear_covariates_that_vary_within_site_are_accepted() -> None:
+    df = _cohort(BALANCED)
+    df["age_months"] = df["age"] * 12.0
+    df["constant"] = 2020.0
+    harm = _model(covar_cols=["dx", "age", "age_months", "constant"], spline_cols=["age"]).fit(df)
+    assert harm.fit_warnings_ == []
+
+
+@pytest.mark.parametrize("solver", ["ridge_blup", "reml"])
+def test_longitudinal_path_is_checked(solver: Any) -> None:
+    df = _cohort(SEPARATED)
+    df["subject"] = [f"s{i // 3}" for i in range(len(df))]
+    with pytest.raises(ValueError, match="completely confounded"):
+        _model(subject_col="subject", lme_solver=solver).fit(df)
+
+
+@pytest.mark.parametrize("strategy", ["auto", "sequential"])
+@pytest.mark.parametrize("nested", [True, False])
+def test_multibatch_paths_are_checked_once(strategy: Any, nested: bool) -> None:
+    df = _cohort({"A": ["HC"] * 40, "B": ["HC"] * 40, "C": ["PT"] * 40, "D": ["PT"] * 40})
+    df["vendor"] = np.where(df["site_id"].isin(["A", "C"]), "GE", "Siemens")
+    if not nested:
+        df.loc[::4, "vendor"] = "Philips"
+    kwargs: dict[str, Any] = {"site_col": ["vendor", "site_id"], "multibatch_strategy": strategy}
+    with pytest.raises(ValueError, match=r"\['dx'\] are completely confounded"):
+        _model(**kwargs).fit(df)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        harm = _model(**kwargs, on_confounded="warn").fit(df)
+    assert sum("completely confounded" in str(w.message) for w in caught) == 1
+    assert sum("completely confounded" in w for w in harm.fit_warnings_) == 1
+
+
+@pytest.mark.parametrize("design", [SEPARATED, SKEWED, BALANCED])
+def test_federated_check_agrees_with_pooled(design: dict[str, list[str]]) -> None:
+    df = _cohort(design)
+    df["scan_year"] = 2018.0 + np.arange(len(df)) % 5  # large mean, small spread
+    kwargs: dict[str, Any] = {
+        "feature_cols": FCOLS,
+        "covar_cols": ["dx", "age", "scan_year"],
+        "quantile_pre": False,
+    }
+    tables = {s: g for s, g in df.groupby("site_id")}
+    if design is SEPARATED:
+        with pytest.raises(ValueError, match="completely confounded.*'A', 'B'"):
+            TohoHarmonizer.fit_federated(tables, **kwargs)
+        kwargs["on_confounded"] = "warn"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        pooled = TohoHarmonizer(robust=False, **kwargs).fit(df)
+        fed, _ = TohoHarmonizer.fit_federated(tables, **kwargs)
+    assert fed.fit_warnings_ == pooled.fit_warnings_
+
+
+def test_invalid_on_confounded_is_rejected() -> None:
+    bad: Any = "ignore"
+    with pytest.raises(ValueError, match="on_confounded must be"):
+        _model(on_confounded=bad).fit(_cohort(BALANCED))
+
+
+def test_unseen_sites_and_categories_warn_once_with_row_counts(tmp_path: Path) -> None:
+    harm = _model().fit(_cohort(BALANCED))
+    harm.save(tmp_path / "m.toho")
+    new = _cohort({"A": ["HC"] * 4 + ["MCI"] * 2, "Z": ["PT"] * 3})
+    for model in (harm, TohoHarmonizer.load(tmp_path / "m.toho")):
+        with pytest.warns(TohoRegimeWarning) as caught:
+            model.transform(new)
+        assert len(caught) == 1
+        msg = str(caught[0].message)
+        assert "site_id {'Z': 3}" in msg and "dx {'MCI': 2}" in msg
+        assert caught[0].filename == __file__
+
+    adapted = harm.adapt_unseen_site(_cohort({"Z": ["HC", "PT"] * 10}))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        adapted.transform(new[new["dx"] != "MCI"])
+
+
+def test_reference_category_is_not_reported_as_unseen() -> None:
+    harm = _model().fit(_cohort(BALANCED))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        harm.transform(_cohort({"A": ["HC"] * 5}))
+
+
+def test_hierarchical_unseen_site_with_known_parent_does_not_warn() -> None:
+    df = _cohort({s: ["HC", "PT"] * 20 for s in "ABCD"})
+    df["vendor"] = np.where(df["site_id"].isin(["A", "B"]), "GE", "Siemens")
+    harm = _model(site_col=["vendor", "site_id"]).fit(df)
+    new = _cohort({"Z": ["HC", "PT"] * 3})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        harm.transform(new.assign(vendor="GE"))
+    with pytest.warns(TohoRegimeWarning, match=r"site_id \{'Z': 6\}"):
+        harm.transform(new.assign(vendor="Unknown"))
+
+
+@pytest.mark.parametrize("strategy", ["auto", "sequential"])
+def test_crossed_unseen_site_warns_until_adapted(strategy: Any) -> None:
+    df = _cohort({s: ["HC", "PT"] * 30 for s in "ABC"})
+    df.loc[df["site_id"] == "B", FCOLS] = 4.0 * df.loc[df["site_id"] == "B", FCOLS] + 2.0
+    df["coil"] = np.tile(["c8", "c8", "c32", "c32"], len(df) // 4)
+    df.loc[df["coil"] == "c8", FCOLS] *= 2.0
+    harm = _model(site_col=["coil", "site_id"], multibatch_strategy=strategy).fit(df)
+    new = _cohort({"Z": ["HC", "PT"] * 10}).assign(coil="c8")
+    with pytest.warns(TohoRegimeWarning, match=r"site_id \{'Z': 20\}") as caught:
+        harm.transform(new)
+    assert len(caught) == 1
+    adapted = harm.adapt_unseen_site(new, batch_col="site_id")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        adapted.transform(new)
+
+
+def test_crossed_unseen_site_without_a_stage_advises_refit() -> None:
+    df = _cohort({s: ["HC", "PT"] * 30 for s in "ABC"})
+    df["coil"] = np.tile(["c8", "c8", "c32", "c32"], len(df) // 4)
+    df.loc[df["coil"] == "c8", FCOLS] *= 2.0
+    harm = _model(site_col=["coil", "site_id"]).fit(df)
+    assert harm.batch_skipped_ == ["site_id"]
+    with pytest.warns(TohoRegimeWarning, match="Refit to include them"):
+        harm.transform(_cohort({"Z": ["HC", "PT"] * 10}).assign(coil="c8"))
+
+
+def test_feature_cols_is_required_for_tables() -> None:
+    df = _cohort(BALANCED)
+    with pytest.raises(ValueError, match="feature_cols is required"):
+        TohoHarmonizer(covar_cols=["dx"]).fit(df)
+    with pytest.raises(ValueError, match="feature_cols is required"):
+        TohoHarmonizer.fit_federated({s: g for s, g in df.groupby("site_id")})
+    # NumPy input has no other columns, so names stay optional
+    TohoHarmonizer(quantile_pre=False).fit(df[FCOLS].to_numpy(), sites=df["site_id"].to_numpy())
+
+
+def test_harmonize_table_passes_on_confounded() -> None:
+    df = _cohort(SEPARATED)
+    with pytest.raises(ValueError, match="completely confounded"):
+        harmonize_table(df, FCOLS, covar_cols=["dx"])
+    with pytest.warns(TohoRegimeWarning, match="completely confounded"):
+        harmonize_table(df, FCOLS, covar_cols=["dx"], on_confounded="warn")
+
+
+def test_cli_prints_warnings_and_requires_features(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    src, out, model = tmp_path / "in.csv", tmp_path / "out.csv", tmp_path / "m.toho"
+    _cohort(SEPARATED).to_csv(src, index=False)
+    base = ["fit-transform", "--input", str(src), "--out", str(out), "--covar-cols", "dx"]
+    with pytest.raises(ValueError, match="--features"):
+        cli_main(base)
+    base += ["--features-prefix", "roi_"]
+    with pytest.raises(ValueError, match="completely confounded"):
+        cli_main(base)
+    assert not out.exists()
+    assert cli_main([*base, "--on-confounded", "warn", "--save-model", str(model)]) == 0
+    assert "warning: Covariates ['dx'] are completely confounded" in capsys.readouterr().err
+
+    _cohort({"Z": ["HC"] * 3}).to_csv(src, index=False)
+    assert cli_main(["transform", "--model", str(model), "--input", str(src), "--out", str(out)]) == 0
+    assert "warning: Unseen sites (rows per level): site_id {'Z': 3}" in capsys.readouterr().err

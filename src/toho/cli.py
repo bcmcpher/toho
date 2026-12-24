@@ -13,15 +13,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+import warnings
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TextIO
 
 import pandas as pd
 
 from toho import __version__
 from toho.diagnostics import audit_harmonization
-from toho.estimator import BatchOrderMode, MultibatchStrategy, TohoHarmonizer
+from toho.estimator import BatchOrderMode, MultibatchStrategy, TohoHarmonizer, TohoRegimeWarning
 from toho.longitudinal import LMESolverMode
 from toho.nuisance import NuisanceAlphaMode
 from toho.transport import CovShrinkageMode
@@ -267,6 +269,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="none",
         help="Domain-preserving link warp: none (default), auto, positive, bounded, or nonnegative.",
     )
+    p_ft.add_argument(
+        "--on-confounded",
+        type=str,
+        choices=["error", "warn"],
+        default="error",
+        help="Response to a covariate completely confounded with site: error (default) or warn.",
+    )
     p_ft.add_argument("--save-model", type=Path, default=None, help="Optional path to save fitted .toho model.")
     p_ft.add_argument(
         "--audit",
@@ -364,10 +373,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Execute the `toho` CLI with optional explicit argument list `argv` and return exit code."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    with warnings.catch_warnings():
+        warnings.simplefilter("always", TohoRegimeWarning)
+        warnings.showwarning = _print_warning
+        return _run_command(parser, args)
+
+
+def _print_warning(
+    message: Warning | str,
+    category: type[Warning],
+    filename: str,
+    lineno: int,
+    file: TextIO | None = None,
+    line: str | None = None,
+) -> None:
+    """Print a warning to stderr as one plain line, without the source location."""
+    del category, filename, lineno, line
+    print(f"warning: {message}", file=file if file is not None else sys.stderr)
+
+
+def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    """Run the parsed subcommand and return its exit code."""
 
     if args.command == "fit-transform":
         df = _read_table(args.input)
         fcols = _resolve_feature_cols(df, args.features, args.features_prefix)
+        if fcols is None:
+            raise ValueError("Provide --features or --features-prefix for `toho fit-transform`.")
         site_col_parsed = _parse_site_col(args.site_col)
         covars = _parse_csv_arg(args.covar_cols)
         splines = _parse_csv_arg(args.spline_cols)
@@ -407,6 +439,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             scale_ridge_alpha=float(args.scale_ridge_alpha),
             robust=_parse_quantile_pre(args.robust),
             domain_mode=args.domain_mode,
+            on_confounded=args.on_confounded,
         )
         harm_df = harm.fit_transform(df)
         assert isinstance(harm_df, pd.DataFrame)

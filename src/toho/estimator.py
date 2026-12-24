@@ -24,8 +24,10 @@ from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.utils.validation import check_is_fitted
 
 from toho.covariates import (
+    ConfoundedMode,
     CovariateDesignEncoder,
     _huber_location,
+    check_site_confounding,
     compute_robust_outlier_stats,
     fit_covariate_and_site_effects,
     fit_covariate_effects,
@@ -242,9 +244,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
     Parameters
     ----------
     feature_cols : Sequence[str], optional
-        Feature columns to harmonize when `X` is a `DataFrame`. When `None`, auto-detects all
-        numeric columns excluding `site_col`, `covar_cols`, `spline_cols`, `subject_col`, and
-        `random_slope_col`.
+        Feature columns to harmonize. Required when `X` is a `DataFrame`. Ignored for arrays.
     site_col : str, Sequence[str], or None, default="site_id"
         Batch column specification:
         - `str`: standard single categorical batch / site harmonization.
@@ -339,6 +339,10 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
     return_features_only : bool, default=False
         If True, `transform()` and `inverse_transform()` return a 2D `float64` NumPy array of
         harmonized features even when `X` is a DataFrame (useful inside `sklearn.pipeline.Pipeline`).
+    on_confounded : {"error", "warn"}, default="error"
+        Response when a covariate, or a combination of covariates, varies only between sites. Its
+        effect cannot be separated from the site effect, so harmonization would remove it.
+        Strong but incomplete confounding always gives a `TohoRegimeWarning`.
 
     Attributes
     ----------
@@ -423,6 +427,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
     feature_domains_: list[FeatureDomain]
     is_fitted_: bool
 
+    # True on the internal stages of a multi-batch model. The outer model runs the input checks.
+    _is_stage: bool = False
+
     def __init__(
         self,
         feature_cols: Sequence[str] | None = None,
@@ -459,6 +466,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         robust_huber_k: float = 1.5,
         domain_mode: DomainMode = "none",
         return_features_only: bool = False,
+        on_confounded: ConfoundedMode = "error",
     ) -> None:
         self.feature_cols = feature_cols
         self.site_col = site_col
@@ -494,6 +502,126 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.robust_huber_k = robust_huber_k
         self.domain_mode = domain_mode
         self.return_features_only = return_features_only
+        self.on_confounded = on_confounded
+
+    def _check_confounding(
+        self,
+        cov_input: pd.DataFrame | np.ndarray | None,
+        batches: Mapping[str, np.ndarray],
+    ) -> None:
+        """Raise or warn when a covariate cannot be separated from the batch columns."""
+        enc = CovariateDesignEncoder(
+            covar_cols=self.covar_cols, spline_cols=self.spline_cols, n_knots=self.n_knots
+        )
+        c_arr = enc.fit_transform(cov_input)
+        if c_arr is None:
+            return
+        dummies: list[np.ndarray] = []
+        site_ss: dict[str, np.ndarray] = {}
+        for col, labels in batches.items():
+            for level in np.unique(labels).tolist():
+                mask = labels == level
+                dummies.append(mask.astype(np.float64))
+                c_s = c_arr[mask]
+                site_ss[f"{col}={level}" if len(batches) > 1 else str(level)] = np.sum(
+                    (c_s - np.mean(c_s, axis=0)) ** 2, axis=0
+                )
+        design = np.column_stack(dummies)
+        resid = c_arr - design @ np.linalg.lstsq(design, c_arr, rcond=None)[0]
+        centered = c_arr - np.mean(c_arr, axis=0)
+        for msg in check_site_confounding(
+            resid.T @ resid,
+            centered.T @ centered,
+            enc.output_sources(),
+            site_ss,
+            on_confounded=self.on_confounded,
+        ):
+            self.fit_warnings_.append(msg)
+            warnings.warn(msg, TohoRegimeWarning, stacklevel=3)
+
+    def _unseen_batch_levels(
+        self,
+        sites_arr: np.ndarray | None,
+        batch_dict: dict[str, np.ndarray] | None,
+    ) -> dict[str, dict[str, int]]:
+        """Count rows per batch level that no fitted map covers, as `{column: {level: n_rows}}`."""
+        candidates: list[tuple[str, np.ndarray]] = []
+        if not self.is_multibatch_:
+            if sites_arr is not None and self.bw_map_ is not None:
+                known = list(self.bw_map_.site_maps_)
+                name = self.leaf_site_col_ or "sites"
+                candidates.append((name, sites_arr[~np.isin(sites_arr, known)]))
+        elif batch_dict is not None and self.multibatch_topology_ == "nested_hierarchical":
+            assert self.leaf_site_col_ is not None and self.bw_map_ is not None
+            leaf = batch_dict[self.leaf_site_col_]
+            covered = np.isin(leaf, list(self.bw_map_.site_maps_))
+            for pcol, pmaps in zip(self.parent_cols_, self.bw_map_.parent_maps_, strict=True):
+                covered |= np.isin(batch_dict[pcol], list(pmaps))
+            candidates.append((self.leaf_site_col_, leaf[~covered]))
+        elif batch_dict is not None:
+            # A level is covered by the joint mean model, or by a stage map added in adapt_unseen_site()
+            stages = dict(zip(self.batch_stage_cols_, self.batch_stages_, strict=True))
+            joint = self.joint_batch_mean_model_
+            for col in self.joint_batch_mean_cols_ or self.batch_order_:
+                known_levels: set[str] = set()
+                if joint is not None and joint.encoder_ is not None:
+                    joint_levels = joint.encoder_.known_categories(col)
+                    if joint_levels is None:
+                        continue
+                    known_levels |= joint_levels
+                stage = stages.get(col)
+                if stage is not None and stage.bw_map_ is not None:
+                    known_levels |= set(stage.bw_map_.site_maps_)
+                candidates.append((col, batch_dict[col][~np.isin(batch_dict[col], list(known_levels))]))
+        out: dict[str, dict[str, int]] = {}
+        for col, unseen in candidates:
+            if len(unseen):
+                levels, counts = np.unique(unseen, return_counts=True)
+                out[col] = {str(k): int(n) for k, n in zip(levels, counts, strict=True)}
+        return out
+
+    def _warn_unseen_levels(
+        self,
+        sites_arr: np.ndarray | None,
+        batch_dict: dict[str, np.ndarray] | None,
+        cov_input: pd.DataFrame | np.ndarray | None,
+        nuis_input: pd.DataFrame | np.ndarray | None,
+    ) -> None:
+        """Emit one warning that lists unseen sites and unseen categories with row counts."""
+
+        def _fmt(found: dict[str, dict[str, int]]) -> str:
+            parts: list[str] = []
+            for col, counts in found.items():
+                shown = ", ".join(f"{k!r}: {n}" for k, n in list(counts.items())[:5])
+                if len(counts) > 5:
+                    shown += f", and {len(counts) - 5} more"
+                parts.append(f"{col} {{{shown}}}")
+            return "; ".join(parts)
+
+        parts: list[str] = []
+        sites_found = self._unseen_batch_levels(sites_arr, batch_dict)
+        if sites_found:
+            effect = (
+                "They get the mean correction of the reference level, not their own"
+                if self.joint_batch_mean_cols_
+                else "Their site effect was not removed"
+            )
+            # A column whose stage was skipped at fit() has no map to extend
+            can_adapt = not self.is_multibatch_ or all(c in self.batch_order_ for c in sites_found)
+            advice = "Use adapt_unseen_site() to add them" if can_adapt else "Refit to include them"
+            parts.append(f"Unseen sites (rows per level): {_fmt(sites_found)}. {effect}. {advice}.")
+        cats_found = self.covariate_encoder_.unseen_category_counts(cov_input)
+        for model in [self.nuisance_model_, *(st.nuisance_model_ for st in self.batch_stages_)]:
+            if model is not None and model.encoder_ is not None:
+                cats_found.update(model.encoder_.unseen_category_counts(nuis_input))
+        if cats_found:
+            parts.append(
+                f"Unseen categories (rows per level): {_fmt(cats_found)}. "
+                f"They are treated as the reference category."
+            )
+        if parts:
+            # Level 4 is the caller: scikit-learn wraps transform() in one more frame
+            warnings.warn(" ".join(parts), TohoRegimeWarning, stacklevel=4)
 
     def _validate_nuisance_overlap(self) -> None:
         bio_cols = set(self.covar_cols or []) | set(self.spline_cols or [])
@@ -537,32 +665,10 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     if missing:
                         raise ValueError(f"Missing feature_cols in DataFrame: {missing}")
                 else:
-                    excluded: set[str] = set()
-                    if single_site_col is not None:
-                        excluded.add(single_site_col)
-                    if multi_batch_cols is not None:
-                        excluded.update(multi_batch_cols)
-                    if self.covar_cols is not None:
-                        excluded.update(self.covar_cols)
-                    if self.spline_cols is not None:
-                        excluded.update(self.spline_cols)
-                    if self.nuisance_cols is not None:
-                        excluded.update(self.nuisance_cols)
-                    if self.nuisance_spline_cols is not None:
-                        excluded.update(self.nuisance_spline_cols)
-                    if self.nuisance_cv_groups is not None:
-                        excluded.add(self.nuisance_cv_groups)
-                    if self.subject_col is not None:
-                        excluded.add(self.subject_col)
-                    if self.random_slope_col is not None:
-                        excluded.add(self.random_slope_col)
-                    fcols = [
-                        str(c)
-                        for c in X.columns
-                        if str(c) not in excluded and pd.api.types.is_numeric_dtype(X[c].dtype)
-                    ]
-                    if not fcols:
-                        raise ValueError("Could not auto-detect any numeric feature columns in DataFrame.")
+                    raise ValueError(
+                        "feature_cols is required when X is a DataFrame. Every listed column is "
+                        "changed, so the features are not guessed from the numeric columns."
+                    )
             else:
                 fcols = list(self.feature_cols_)
                 missing = [c for c in fcols if c not in X.columns]
@@ -1190,6 +1296,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 stage_sites_in: np.ndarray | dict[str, np.ndarray] = (
                     {c: batch_dict[c] for c in ch} if len(ch) > 1 else batch_dict[leaf]
                 )
+                stage._is_stage = True
                 stage.fit(
                     x_cur,
                     sites=stage_sites_in,
@@ -1273,6 +1380,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     domain_mode="none",
                     return_features_only=True,
                 )
+                stage._is_stage = True
                 stage.fit(
                     x_cur,
                     sites=batch_dict[chosen],
@@ -1325,6 +1433,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 domain_mode="none",
                 return_features_only=True,
             )
+            stage._is_stage = True
             stage.fit(
                 x_cur,
                 covars=cov_input,
@@ -1476,6 +1585,14 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.domain_active_ = self.domain_link_.active_
         self.feature_domains_ = list(self.domain_link_.feature_domains_)
         x_work = self.domain_link_.forward(x_tr)
+
+        if self.on_confounded not in ("error", "warn"):
+            raise ValueError(f"on_confounded must be 'error' or 'warn'; got {self.on_confounded!r}.")
+        if not self._is_stage:
+            if batch_dict is not None:
+                self._check_confounding(cov_input, batch_dict)
+            elif sites_tr is not None:
+                self._check_confounding(cov_input, {"site": sites_tr})
 
         # P3.2 Multi-batch mode
         if batch_dict is not None:
@@ -1804,7 +1921,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         """Apply frozen training harmonization maps to `X` with zero test leakage.
 
         Unseen sites pass through flat categorical BW-OT unchanged (until registered via
-        `adapt_unseen_site()`), receive automatic zero-shot parent-level transport in Hierarchical
+        `adapt_unseen_site()`) and raise a `TohoRegimeWarning`, receive automatic zero-shot parent-level transport in Hierarchical
         `BW-OT` when their parent (e.g., vendor) is known, and still receive zero-shot physics
         alignment when continuous `nuisance_cols` are active. In longitudinal mode, unseen test
         subjects receive strict zero random effects (`u = 0`).
@@ -1831,6 +1948,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             return self._format_output(X, np.empty((0, self.n_features_in_), dtype=np.float64))
 
         x_work = self.domain_link_.forward(x_arr)
+        if not self._is_stage:
+            self._warn_unseen_levels(sites_arr, batch_dict, cov_input, nuis_input)
 
         if self.is_multibatch_:
             if batch_dict is None:
@@ -2296,6 +2415,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 else self.domain_mode
             ),
             "return_features_only": self.return_features_only,
+            "on_confounded": self.on_confounded,
         }
         fitted_meta: dict[str, Any] = {
             "feature_cols_": self.feature_cols_,
@@ -2473,6 +2593,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             robust_huber_k=float(params.get("robust_huber_k", 1.5)),
             domain_mode=params.get("domain_mode", "none"),
             return_features_only=bool(params["return_features_only"]),
+            on_confounded=params.get("on_confounded", "error"),
         )
         fitted = meta["fitted"]
         obj.feature_cols_ = list(fitted["feature_cols_"])
@@ -2733,6 +2854,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         barycenter_iter: int = 12,
         min_site_n: int = 5,
         return_features_only: bool = False,
+        on_confounded: ConfoundedMode = "error",
     ) -> tuple[TohoHarmonizer, FederatedFitReport]:
         """Fit a `TohoHarmonizer` across decentralized site tables with zero subject rows shared.
 
@@ -2772,6 +2894,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             barycenter_iter=barycenter_iter,
             min_site_n=min_site_n,
             return_features_only=return_features_only,
+            on_confounded=on_confounded,
         )
 
 
@@ -2782,7 +2905,7 @@ BWOTHarmonizer = TohoHarmonizer
 @overload
 def harmonize_table(
     df: pd.DataFrame,
-    feature_cols: Sequence[str] | None = None,
+    feature_cols: Sequence[str],
     site_col: str | Sequence[str] | None = "site_id",
     covar_cols: Sequence[str] | None = None,
     spline_cols: Sequence[str] | None = None,
@@ -2807,6 +2930,7 @@ def harmonize_table(
     scale_ridge_alpha: float = 1.0,
     robust: RobustMode = "auto",
     domain_mode: DomainMode = "none",
+    on_confounded: ConfoundedMode = "error",
     return_diagnostics: Literal[False] = False,
     run_audit_classifiers: bool = True,
 ) -> pd.DataFrame: ...
@@ -2815,7 +2939,7 @@ def harmonize_table(
 @overload
 def harmonize_table(
     df: pd.DataFrame,
-    feature_cols: Sequence[str] | None = None,
+    feature_cols: Sequence[str],
     site_col: str | Sequence[str] | None = "site_id",
     covar_cols: Sequence[str] | None = None,
     spline_cols: Sequence[str] | None = None,
@@ -2840,6 +2964,7 @@ def harmonize_table(
     scale_ridge_alpha: float = 1.0,
     robust: RobustMode = "auto",
     domain_mode: DomainMode = "none",
+    on_confounded: ConfoundedMode = "error",
     return_diagnostics: Literal[True],
     run_audit_classifiers: bool = True,
 ) -> tuple[pd.DataFrame, HarmonizationAudit]: ...
@@ -2847,7 +2972,7 @@ def harmonize_table(
 
 def harmonize_table(
     df: pd.DataFrame,
-    feature_cols: Sequence[str] | None = None,
+    feature_cols: Sequence[str],
     site_col: str | Sequence[str] | None = "site_id",
     covar_cols: Sequence[str] | None = None,
     spline_cols: Sequence[str] | None = None,
@@ -2872,6 +2997,7 @@ def harmonize_table(
     scale_ridge_alpha: float = 1.0,
     robust: RobustMode = "auto",
     domain_mode: DomainMode = "none",
+    on_confounded: ConfoundedMode = "error",
     return_diagnostics: bool = False,
     run_audit_classifiers: bool = True,
 ) -> pd.DataFrame | tuple[pd.DataFrame, HarmonizationAudit]:
@@ -2907,6 +3033,7 @@ def harmonize_table(
         scale_ridge_alpha=scale_ridge_alpha,
         robust=robust,
         domain_mode=domain_mode,
+        on_confounded=on_confounded,
     )
     harm_out = harm.fit_transform(df)
     assert isinstance(harm_out, pd.DataFrame)

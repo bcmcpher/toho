@@ -457,7 +457,7 @@ def test_p31_site_free_nuisance_cv_groups_fit_only_and_downdate_accuracy(tmp_pat
         df_tr[f"iqm_{k}"] = iqm[:, k]
 
     harm = TohoHarmonizer(
-        feature_cols=None,  # also verifies nuisance_cv_groups is excluded from auto-detected features
+        feature_cols=fcols,
         site_col=None,
         nuisance_cols=["iqm_0", "iqm_1", "iqm_2"],
         nuisance_cv_groups="train_site",

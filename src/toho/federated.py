@@ -42,7 +42,13 @@ import pandas as pd
 from sklearn.covariance import LedoitWolf
 from sklearn.preprocessing import SplineTransformer
 
-from toho.covariates import CovariateDesignEncoder, _eval_bspline_linear_extrap, _is_categorical_series
+from toho.covariates import (
+    ConfoundedMode,
+    CovariateDesignEncoder,
+    _eval_bspline_linear_extrap,
+    _is_categorical_series,
+    check_site_confounding,
+)
 from toho.quantile import QuantileBarycenterMap, _enforce_strictly_increasing
 from toho.transport import (
     BuresWassersteinMap,
@@ -401,14 +407,7 @@ def compute_site_schema_stats(
         if missing_f:
             raise ValueError(f"Site {site_id!r} missing feature_cols: {missing_f}")
     else:
-        excluded = {site_col, *cov_list, *sp_list}
-        fcols = [
-            str(c)
-            for c in df.columns
-            if str(c) not in excluded and pd.api.types.is_numeric_dtype(df[c].dtype)
-        ]
-        if not fcols:
-            raise ValueError(f"Site {site_id!r} could not auto-detect numeric feature columns.")
+        raise ValueError("feature_cols is required when a site table is a DataFrame.")
 
     sp_set = set(sp_list)
     numeric_cols: list[str] = []
@@ -491,6 +490,8 @@ def build_shared_covariate_template(
         all_vals = sorted({v for st in schema_stats for v in st.cat_values.get(col, [])})
         kept = all_vals[1:] if len(all_vals) > 1 else []
         enc.cat_categories_[col] = kept
+        if all_vals:
+            enc.cat_reference_[col] = all_vals[0]
         n_cat_cols += len(kept)
     if n_cat_cols > 0:
         enc.cat_mean_ = np.zeros(n_cat_cols, dtype=np.float64)
@@ -1064,6 +1065,43 @@ def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHar
     return scoped
 
 
+def _check_round1_confounding(
+    round1_stats: Sequence[SiteRound1Stats],
+    sources: Sequence[str],
+    *,
+    on_confounded: ConfoundedMode,
+) -> list[str]:
+    """Run `check_site_confounding()` on Round 1 cross-products, with no additional site payload."""
+    if round1_stats[0].sum_c_raw is None:
+        return []
+    n_tot = float(sum(st.n_samples for st in round1_stats))
+    k = int(round1_stats[0].sum_c_raw.shape[0])
+    within = np.zeros((k, k), dtype=np.float64)
+    ctc = np.zeros((k, k), dtype=np.float64)
+    sum_c = np.zeros(k, dtype=np.float64)
+    site_ss: dict[str, np.ndarray] = {}
+    for st in round1_stats:
+        assert st.sum_c_raw is not None and st.ctc_raw is not None
+        within_s = st.ctc_raw - np.outer(st.sum_c_raw, st.sum_c_raw) / float(st.n_samples)
+        site_ss[st.site_id] = np.diag(within_s).copy()
+        within += within_s
+        ctc += st.ctc_raw
+        sum_c += st.sum_c_raw
+    total = ctc - np.outer(sum_c, sum_c) / n_tot
+    # Raw covariates have mixed units, and a constant column leaves only rounding error
+    diag_t = np.diag(total)
+    varies = diag_t > 1e-12 * np.diag(ctc)
+    inv_sd = np.where(varies, 1.0 / np.sqrt(np.where(varies, diag_t, 1.0)), 0.0)
+    scaling = np.outer(inv_sd, inv_sd)
+    return check_site_confounding(
+        within * scaling,
+        total * scaling,
+        sources,
+        {s: ss * inv_sd**2 for s, ss in site_ss.items()},
+        on_confounded=on_confounded,
+    )
+
+
 def fit_federated(
     site_tables: Mapping[str, pd.DataFrame | tuple[np.ndarray, np.ndarray | None]],
     *,
@@ -1083,6 +1121,7 @@ def fit_federated(
     barycenter_iter: int = 12,
     min_site_n: int = 5,
     return_features_only: bool = False,
+    on_confounded: ConfoundedMode = "error",
 ) -> tuple[TohoHarmonizer, FederatedFitReport]:
     """Fit an exact `TohoHarmonizer` across decentralized site tables with zero row pooling.
 
@@ -1120,6 +1159,9 @@ def fit_federated(
         Minimum sample count per site enforced as a privacy disclosure guardrail.
     return_features_only : bool, default=False
         Passed through to the constructed `TohoHarmonizer`.
+    on_confounded : {"error", "warn"}, default="error"
+        Response to a covariate that is completely confounded with site. The test uses the
+        Round 1 cross-products only.
 
     Returns
     -------
@@ -1130,6 +1172,8 @@ def fit_federated(
     from toho.domains import DomainLinkTransform
     from toho.estimator import TohoHarmonizer, TohoRegimeWarning
 
+    if on_confounded not in ("error", "warn"):
+        raise ValueError(f"on_confounded must be 'error' or 'warn'; got {on_confounded!r}.")
     if not site_tables:
         raise ValueError("site_tables must contain at least one site.")
 
@@ -1211,6 +1255,12 @@ def fit_federated(
         per_site_bytes[s] += len(st1.to_bytes())
         r1_stats.append(st1)
 
+    fit_warnings: list[str] = _check_round1_confounding(
+        r1_stats, template_enc.output_sources(), on_confounded=on_confounded
+    )
+    for conf_msg in fit_warnings:
+        warnings.warn(conf_msg, TohoRegimeWarning, stacklevel=2)
+
     r1_agg = aggregate_round1_stats(r1_stats, ridge_alpha=ridge_alpha, min_site_n=min_site_n)
     fitted_enc = _finalize_encoder_scaling(template_enc, r1_agg.cov_mean, r1_agg.cov_scale)
 
@@ -1226,7 +1276,6 @@ def fit_federated(
 
     # Resolve quantile regime guardrail
     min_n_obs = min(r1_agg.site_counts.values())
-    fit_warnings: list[str] = []
     check_auto_skew = False
     if quantile_pre == "auto":
         if min_n_obs >= int(quantile_auto_min_n):
@@ -1333,6 +1382,7 @@ def fit_federated(
         robust=False,
         domain_mode="none",
         return_features_only=return_features_only,
+        on_confounded=on_confounded,
     )
     harm.feature_cols_ = fcols
     harm.n_features_in_ = len(fcols)

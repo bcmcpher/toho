@@ -1,6 +1,6 @@
 # Identifiability and input checks
 
-Status: proposed
+Status: implemented on `plan/identifiability-and-input-checks`, not merged
 
 ## Problem
 
@@ -36,6 +36,19 @@ Status: proposed
 
 - 2026-12-23: complete confounding is an error, with an explicit `on_confounded="warn"` override.
 
-## Open decisions
+- 2026-12-24: `feature_cols` is required for DataFrame input. It stays optional for arrays.
 
-1. Require `feature_cols` instead of warning? Recommended: require it. There is no release yet.
+## As built
+
+- The warning limit is 0.20, not 0.10. The requirements conflicted: a 95% / 5% design has a
+  fraction of 0.19, so a limit of 0.10 gives no warning. 0.20 is a variance inflation factor of 5.
+- Complete confounding is tested on combinations of covariates, not on one column at a time. This
+  finds a diagnosis contrast that is lost although no single dummy column is constant.
+- Multi-batch models are tested against all batch columns together. The test runs once, in the
+  outer model, also for the sequential strategy.
+- The federated test uses the Round 1 cross-products. No additional data leaves a site.
+- Crossed models give an unseen site the mean correction of the reference level. The warning says
+  this. The numerical behavior did not change.
+- A saved model now records the reference category. A model saved earlier cannot tell it from an
+  unseen category, so it gives no category warning.
+- Site-free mode (`site_col=None`) has no confounding test.
