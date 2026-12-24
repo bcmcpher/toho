@@ -101,7 +101,7 @@ def _hstack(*blocks: np.ndarray | None) -> np.ndarray | None:
     return (np.hstack(present) if len(present) > 1 else present[0]) if present else None
 
 
-class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
+class TohoHarmonizer(TransformerMixin, BaseEstimator):  # type: ignore[misc]
     """Transport-Optimal Harmonization Operator (`toho`) via Regularized Bures-Wasserstein OT.
 
     Implements a strictly train-fitted, leakage-free multi-stage harmonization pipeline:

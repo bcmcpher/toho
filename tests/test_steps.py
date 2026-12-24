@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn.base import clone
 
 from toho import TohoHarmonizer
 from toho.inputs import ResolvedInputs, resolve_inputs
@@ -92,3 +93,14 @@ def test_jacobian_agrees_with_finite_differences_of_the_steps(mode: str) -> None
         # A knot of the quantile map between the two points makes the difference quotient useless
         smooth = np.abs(slope - got[:, :, j]).max(axis=1) < 1e-4
         assert np.mean(smooth) > 0.95
+
+
+def test_scikit_learn_sees_a_transformer() -> None:
+    table = _table()
+    model = TohoHarmonizer(feature_cols=FEATURES, covar_cols=["age"], return_features_only=True)
+    if hasattr(model, "__sklearn_tags__"):  # scikit-learn 1.6 or later
+        assert model.__sklearn_tags__().transformer_tags is not None
+    copied = clone(model).set_output(transform="pandas").fit(table)
+    out = copied.transform(table)
+    assert list(out.columns) == FEATURES
+    np.testing.assert_array_equal(out.to_numpy(), model.fit(table).transform(table))
