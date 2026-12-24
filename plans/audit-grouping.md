@@ -38,15 +38,15 @@ classifier, so a good result does not show that the maps generalize.
 
 - `src/toho/_scoring.py` holds the shared folds and scores. `benchmarks/` imports them.
   `grouped_oos_site_rf_auc` now uses stratified grouped folds, so its values change slightly
-  (0.869 to 0.876 and 0.849 to 0.847 in two checks).
+  (0.869 to 0.866 and 0.849 to 0.852 in two checks).
 - A score needs 3 subjects in each site or category, and 10 subjects for a numeric covariate.
   It also needs every site or category in each training fold. If not, it is `None` with a warning.
 - A missing subject ID is an error.
 - The report has two new fields. `cv_unit` is `row` or `subject`. `fit_scope` tells which rows the
   harmonizer was fitted on. `toho audit` cannot know this, so its text is conditional.
 - The JSON keys `oos_site_*` keep their names, although the summary text no longer says "OOS".
-- Measured over 10 seeds without a site effect: AUC 0.474 (logistic regression) and 0.506 (random
-  forest) with subject folds, 0.658 and 0.959 with row folds. With a site effect: 0.998 and 0.989.
+- Measured over 10 seeds without a site effect: AUC 0.484 (logistic regression) and 0.519 (random
+  forest) with subject folds, 0.658 and 0.959 with row folds. With a site effect: 0.997 and 0.991.
 - Output without `subject_col` is byte-identical to `9413ca5` on 24 audits, except the two new
   fields and the summary text.
 - `audit_with_refit(df, harmonizer)` in `src/toho/refit_audit.py` fits one copy per fold. Eta² and
