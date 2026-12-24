@@ -17,6 +17,7 @@ import argparse
 import inspect
 import json
 import sys
+import tempfile
 import warnings
 from collections.abc import Callable
 from pathlib import Path
@@ -275,6 +276,13 @@ def _has_subjects(mode: str) -> bool:
     return MODES[mode].get("subject_col") is not None
 
 
+def _read_file(path: Path) -> tuple[Any, dict[str, np.ndarray]]:
+    """Return the metadata and the arrays of a `.toho` file."""
+    with np.load(path) as data:
+        arrays = dict(data)
+    return (json.loads(arrays.pop("__toho_meta_json__").tobytes()), arrays)
+
+
 def _load_and_apply(path: Path, mode: str) -> tuple[dict[str, np.ndarray], list[str]]:
     """Load a saved model and run it. The messages include those of the loading."""
     messages: list[str] = []
@@ -302,9 +310,7 @@ def record(out: Path) -> None:
             (out / f"{mode}.anonymous.json").write_text(json.dumps(loaded))
         arrays, applied = _apply(model, mode)
         np.savez(out / f"{mode}.npz", **arrays)  # type: ignore[arg-type]
-        meta, state = model._to_state()
-        np.savez(out / f"{mode}.state.npz", **state)  # type: ignore[arg-type]
-        info = {"messages": messages + applied, "applied": applied, "meta": meta}
+        info = {"messages": messages + applied, "applied": applied}
         (out / f"{mode}.json").write_text(json.dumps(info))
         print(f"{mode}: {len(arrays)} arrays, {len(messages) + len(applied)} messages")
 
@@ -319,14 +325,14 @@ def check(ref: Path) -> int:
         info = json.loads((ref / f"{mode}.json").read_text())
         with np.load(ref / f"{mode}.npz") as data:
             old = dict(data)
-        with np.load(ref / f"{mode}.state.npz") as data:
-            old_state = dict(data)
         messages: list[str] = []
         model = _fit(mode, messages)
         arrays, applied = _apply(model, mode)
-        meta, state = model._to_state()
+        old_meta, old_state = _read_file(ref / f"{mode}.toho")
+        with tempfile.TemporaryDirectory() as tmp:
+            meta, state = _read_file(model.save(Path(tmp) / "new.toho", include_subjects=True))
         diffs = {"refit": _max_diff(old, arrays), "state": _max_diff(old_state, state)}
-        meta_diffs = _diff_paths(info["meta"], json.loads(json.dumps(meta)))
+        meta_diffs = _diff_paths(old_meta, meta)
         problems: list[str] = []
         if messages + applied != info["messages"]:
             problems.append("messages differ after refit")

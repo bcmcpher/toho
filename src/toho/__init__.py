@@ -40,7 +40,6 @@ from toho.estimator import (
     RobustMode,
     TohoHarmonizer,
     TohoRegimeWarning,
-    harmonize_table,
 )
 from toho.federated import (
     FederatedFitReport,
@@ -81,6 +80,7 @@ from toho.simulation import (
     list_simulation_presets,
     simulate_cohort,
 )
+from toho.table import harmonize_table
 from toho.transport import (
     BuresWassersteinMap,
     compute_batch_cov_relevance,

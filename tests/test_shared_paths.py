@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 
 from toho import TohoHarmonizer
-from toho.estimator import _PARAM_SPECS, _REQUIRED, _read_params
+from toho.serialization import PARAM_SPECS, REQUIRED, read_params
 
 FEATURES = ["f0", "f1", "f2"]
 
@@ -77,20 +77,20 @@ def test_serialization_table_and_this_test_cover_every_constructor_parameter() -
     defaults = {
         k: p.default for k, p in inspect.signature(TohoHarmonizer.__init__).parameters.items() if k != "self"
     }
-    assert set(_PARAM_SPECS) == set(defaults), "add the parameter to _PARAM_SPECS"
+    assert set(PARAM_SPECS) == set(defaults), "add the parameter to PARAM_SPECS"
     assert set(NON_DEFAULT) == set(defaults), "add the parameter to NON_DEFAULT"
     assert [k for k, v in NON_DEFAULT.items() if v == defaults[k]] == []
 
 
 def test_every_parameter_survives_the_file_format() -> None:
     model = TohoHarmonizer(**NON_DEFAULT)
-    written = {name: spec.write(getattr(model, name)) for name, spec in _PARAM_SPECS.items()}
-    assert _read_params(json.loads(json.dumps(written))) == NON_DEFAULT
+    written = {name: spec.write(getattr(model, name)) for name, spec in PARAM_SPECS.items()}
+    assert read_params(json.loads(json.dumps(written))) == NON_DEFAULT
 
 
 def test_file_without_later_parameters_gets_the_behavior_of_its_version() -> None:
-    required = {k: NON_DEFAULT[k] for k, spec in _PARAM_SPECS.items() if spec.if_missing is _REQUIRED}
-    params = _read_params(required)
+    required = {k: NON_DEFAULT[k] for k, spec in PARAM_SPECS.items() if spec.if_missing is REQUIRED}
+    params = read_params(required)
     assert set(params) == set(NON_DEFAULT)
     # These four differ from the constructor defaults, which are newer than the first file version
     assert params["robust"] is False
@@ -98,7 +98,7 @@ def test_file_without_later_parameters_gets_the_behavior_of_its_version() -> Non
     assert params["nuisance_clip_quantiles"] is None
     assert params["mean_shrinkage"] == "none"
     with pytest.raises(KeyError, match="ridge_alpha"):
-        _read_params({k: v for k, v in required.items() if k != "ridge_alpha"})
+        read_params({k: v for k, v in required.items() if k != "ridge_alpha"})
 
 
 @pytest.mark.parametrize("skip_all", [False, True])
