@@ -84,4 +84,6 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The tests import `benchmarks`, which is not part of the installed package.
+pythonpath = ["."]
 addopts = "-ra"

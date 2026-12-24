@@ -415,16 +415,17 @@ def run_simulation_triage(seeds: list[int]) -> list[dict[str, Any]]:
                 )
 
             if "coil_col" in cohort.metadata:
+                # A preset can cross coils with sites without having vendors.
+                batch_cols = [
+                    "site_id",
+                    *(cohort.metadata[k] for k in ("vendor_col", "coil_col") if k in cohort.metadata),
+                ]
                 configs.append(
                     (
                         "p32_crossed",
                         {
                             **base_kwargs,
-                            "site_col": [
-                                "site_id",
-                                cohort.metadata["vendor_col"],
-                                cohort.metadata["coil_col"],
-                            ],
+                            "site_col": batch_cols,
                         },
                     )
                 )
@@ -433,11 +434,7 @@ def run_simulation_triage(seeds: list[int]) -> list[dict[str, Any]]:
                         "p32_seq",
                         {
                             **base_kwargs,
-                            "site_col": [
-                                "site_id",
-                                cohort.metadata["vendor_col"],
-                                cohort.metadata["coil_col"],
-                            ],
+                            "site_col": batch_cols,
                             "multibatch_strategy": "sequential",
                         },
                     )
