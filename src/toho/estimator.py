@@ -371,6 +371,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         Executed batch column order in multi-batch mode (or `[site_col]` / `[]` otherwise).
     batch_skipped_ : list[str]
         Multi-batch columns skipped because residual covariate-adjusted `eta^2 < batch_min_eta2`.
+    batch_skipped_levels_ : dict[str, list[str]]
+        Training levels of each skipped column of a sequential model, used to detect unseen levels.
     batch_variance_history_ : list[dict[str, float]]
         Covariate-adjusted `eta^2` across all batch columns before harmonization and after each
         multi-batch pass.
@@ -401,6 +403,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
     batch_cols_: list[str]
     batch_order_: list[str]
     batch_skipped_: list[str]
+    batch_skipped_levels_: dict[str, list[str]]
     batch_stages_: list[TohoHarmonizer]
     batch_stage_cols_: list[str | None]
     batch_stage_parent_cols_: list[list[str]]
@@ -504,6 +507,17 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.return_features_only = return_features_only
         self.on_confounded = on_confounded
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore a pickled harmonizer, and reject one that an earlier version wrote."""
+        if "on_confounded" not in state or (
+            state.get("is_fitted_", False) and "batch_skipped_levels_" not in state
+        ):
+            raise ValueError(
+                "This pickled or .joblib model was saved by an earlier version of toho and cannot be "
+                "used. Refit the model, and save it as .toho to keep it readable by later versions."
+            )
+        super().__setstate__(state)
+
     def _check_confounding(
         self,
         cov_input: pd.DataFrame | np.ndarray | None,
@@ -562,8 +576,12 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             # A level is covered by the joint mean model, or by a stage map added in adapt_unseen_site()
             stages = dict(zip(self.batch_stage_cols_, self.batch_stages_, strict=True))
             joint = self.joint_batch_mean_model_
-            for col in self.joint_batch_mean_cols_ or self.batch_order_:
+            for col in self.joint_batch_mean_cols_ or [*self.batch_order_, *self.batch_skipped_]:
                 known_levels: set[str] = set()
+                if joint is None and col in self.batch_skipped_:
+                    if col not in self.batch_skipped_levels_:
+                        continue  # saved before the levels were recorded
+                    known_levels |= set(self.batch_skipped_levels_[col])
                 if joint is not None and joint.encoder_ is not None:
                     joint_levels = joint.encoder_.known_categories(col)
                     if joint_levels is None:
@@ -1342,6 +1360,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 eta2_val = cur_eta2[chosen]
                 if eta2_val < min_eta2:
                     self.batch_skipped_.append(chosen)
+                    self.batch_skipped_levels_[chosen] = np.unique(batch_dict[chosen]).tolist()
                     self.fit_warnings_.append(
                         f"Multi-batch pass for {chosen!r} skipped because residual covariate-adjusted "
                         f"eta^2={eta2_val:.5f} < batch_min_eta2={min_eta2:.5f}."
@@ -1572,6 +1591,11 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 X[self.nuisance_cv_groups], f"nuisance_cv_groups={self.nuisance_cv_groups!r}"
             )
 
+        if self.on_confounded not in ("error", "warn"):
+            raise ValueError(f"on_confounded must be 'error' or 'warn'; got {self.on_confounded!r}.")
+
+        # A refit that fails from here on would leave a mix of old and new fitted state
+        self.is_fitted_ = False
         self.feature_cols_: list[str] = (
             fcols if fcols is not None else [f"x{j}" for j in range(x_tr.shape[1])]
         )
@@ -1585,9 +1609,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.domain_active_ = self.domain_link_.active_
         self.feature_domains_ = list(self.domain_link_.feature_domains_)
         x_work = self.domain_link_.forward(x_tr)
+        self.batch_skipped_levels_ = {}
 
-        if self.on_confounded not in ("error", "warn"):
-            raise ValueError(f"on_confounded must be 'error' or 'warn'; got {self.on_confounded!r}.")
         if not self._is_stage:
             if batch_dict is not None:
                 self._check_confounding(cov_input, batch_dict)
@@ -1743,7 +1766,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         return bool(getattr(self, "is_fitted_", False))
 
     def _check_is_fitted(self) -> None:
-        check_is_fitted(self, "is_fitted_")
+        check_is_fitted(self)
 
     @staticmethod
     def _lookup_scale_offsets(
@@ -2442,6 +2465,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             "batch_cols_": self.batch_cols_,
             "batch_order_": self.batch_order_,
             "batch_skipped_": self.batch_skipped_,
+            "batch_skipped_levels_": self.batch_skipped_levels_,
             "batch_stage_cols_": self.batch_stage_cols_,
             "batch_stage_parent_cols_": self.batch_stage_parent_cols_,
             "batch_variance_history_": self.batch_variance_history_,
@@ -2642,6 +2666,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         obj.batch_cols_ = list(fitted.get("batch_cols_", []))
         obj.batch_order_ = list(fitted.get("batch_order_", []))
         obj.batch_skipped_ = list(fitted.get("batch_skipped_", []))
+        obj.batch_skipped_levels_ = {
+            str(k): list(v) for k, v in fitted.get("batch_skipped_levels_", {}).items()
+        }
         obj.batch_stage_cols_ = list(fitted.get("batch_stage_cols_", []))
         raw_pcols = fitted.get("batch_stage_parent_cols_")
         obj.batch_stage_parent_cols_ = (
@@ -2661,6 +2688,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 cls._from_state(st_meta, arrays, prefix=f"{prefix}stage_{idx}__")
                 for idx, st_meta in enumerate(stage_metas)
             ]
+            for st in obj.batch_stages_:
+                st._is_stage = True
             nuis_stages = [st for st in obj.batch_stages_ if st.nuisance_active_]
             obj.nuisance_alphas_ = nuis_stages[0].nuisance_alphas_ if nuis_stages else None
             mb_cov_meta = meta.get("mb_covariate_encoder")
@@ -2813,7 +2842,8 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         Raises
         ------
         ValueError
-            If the archive is missing metadata or has an unsupported `schema_version`.
+            If the archive is missing metadata or has an unsupported `schema_version`, or if a
+            `.joblib` model was saved by an earlier version of `toho`.
         """
         in_path = Path(path)
         if in_path.suffix.lower() == ".joblib":

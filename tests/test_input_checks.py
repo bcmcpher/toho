@@ -9,8 +9,9 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn.exceptions import NotFittedError
 
-from toho import TohoHarmonizer, TohoRegimeWarning, harmonize_table
+from toho import TohoHarmonizer, TohoRegimeWarning, extract_site_harmonizer, harmonize_table
 from toho.cli import main as cli_main
 
 FCOLS = [f"roi_{j}" for j in range(4)]
@@ -181,30 +182,42 @@ def test_hierarchical_unseen_site_with_known_parent_does_not_warn() -> None:
 
 
 @pytest.mark.parametrize("strategy", ["auto", "sequential"])
-def test_crossed_unseen_site_warns_until_adapted(strategy: Any) -> None:
+def test_crossed_unseen_site_warns_until_adapted(strategy: Any, tmp_path: Path) -> None:
     df = _cohort({s: ["HC", "PT"] * 30 for s in "ABC"})
     df.loc[df["site_id"] == "B", FCOLS] = 4.0 * df.loc[df["site_id"] == "B", FCOLS] + 2.0
     df["coil"] = np.tile(["c8", "c8", "c32", "c32"], len(df) // 4)
     df.loc[df["coil"] == "c8", FCOLS] *= 2.0
     harm = _model(site_col=["coil", "site_id"], multibatch_strategy=strategy).fit(df)
     new = _cohort({"Z": ["HC", "PT"] * 10}).assign(coil="c8")
-    with pytest.warns(TohoRegimeWarning, match=r"site_id \{'Z': 20\}") as caught:
-        harm.transform(new)
-    assert len(caught) == 1
+    harm.save(tmp_path / "m.toho")
+    for model in (harm, TohoHarmonizer.load(tmp_path / "m.toho")):
+        with pytest.warns(TohoRegimeWarning, match=r"site_id \{'Z': 20\}") as caught:
+            model.transform(new)
+        assert len(caught) == 1
     adapted = harm.adapt_unseen_site(new, batch_col="site_id")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         adapted.transform(new)
 
 
-def test_crossed_unseen_site_without_a_stage_advises_refit() -> None:
+@pytest.mark.parametrize("strategy", ["auto", "sequential"])
+def test_crossed_unseen_site_without_a_stage_advises_refit(strategy: Any, tmp_path: Path) -> None:
     df = _cohort({s: ["HC", "PT"] * 30 for s in "ABC"})
     df["coil"] = np.tile(["c8", "c8", "c32", "c32"], len(df) // 4)
-    df.loc[df["coil"] == "c8", FCOLS] *= 2.0
-    harm = _model(site_col=["coil", "site_id"]).fit(df)
+    df.loc[df["coil"] == "c8", FCOLS] = 2.0 * df.loc[df["coil"] == "c8", FCOLS] + 2.0
+    # The limit is raised so that the sequential strategy also skips site_id
+    harm = _model(
+        site_col=["coil", "site_id"], multibatch_strategy=strategy, batch_min_eta2=0.03
+    ).fit(df)
     assert harm.batch_skipped_ == ["site_id"]
-    with pytest.warns(TohoRegimeWarning, match="Refit to include them"):
-        harm.transform(_cohort({"Z": ["HC", "PT"] * 10}).assign(coil="c8"))
+    harm.save(tmp_path / "m.toho")
+    for model in (harm, TohoHarmonizer.load(tmp_path / "m.toho")):
+        with pytest.warns(TohoRegimeWarning, match=r"'Z': 20.*Refit to include them") as caught:
+            model.transform(_cohort({"Z": ["HC", "PT"] * 10}).assign(coil="c8"))
+        assert len(caught) == 1
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            model.transform(df)
 
 
 def test_feature_cols_is_required_for_tables() -> None:
@@ -243,3 +256,85 @@ def test_cli_prints_warnings_and_requires_features(
     _cohort({"Z": ["HC"] * 3}).to_csv(src, index=False)
     assert cli_main(["transform", "--model", str(model), "--input", str(src), "--out", str(out)]) == 0
     assert "warning: Unseen sites (rows per level): site_id {'Z': 3}" in capsys.readouterr().err
+
+
+def test_partial_confounding_is_found_for_spline_and_multilevel_covariates() -> None:
+    df = _cohort({"A": ["HC", "PT"] * 50, "B": ["HC", "PT"] * 50})
+    rng = np.random.default_rng(1)
+    df["age"] = np.where(df["site_id"] == "A", rng.uniform(8, 21, 200), rng.uniform(45, 80, 200))
+    for spline_cols in (None, ["age"]):
+        with pytest.warns(TohoRegimeWarning, match=r"strongly confounded.*'age' \(\d\.\d%\)"):
+            _model(spline_cols=spline_cols).fit(df)
+
+    # Each level varies in both sites, but the split of a+b against c+d follows site
+    levels = {"A": ["a", "b"] * 48 + ["c", "d"] * 2, "B": ["c", "d"] * 48 + ["a", "b"] * 2}
+    with pytest.warns(TohoRegimeWarning, match=r"strongly confounded.*'dx'"):
+        _model().fit(_cohort(levels))
+
+
+def test_spline_with_the_same_range_at_each_site_does_not_warn() -> None:
+    df = _cohort({s: ["HC", "PT"] * 15 for s in "ABCDEF"})
+    assert _model(spline_cols=["age"]).fit(df).fit_warnings_ == []
+
+
+@pytest.mark.parametrize("offset", [1e6, 1e7, 1.5e9])
+def test_federated_check_with_large_covariate_mean(offset: float) -> None:
+    df = _cohort(BALANCED)
+    df["t"] = offset + (df["site_id"] == "B")
+    tables = {s: g for s, g in df.groupby("site_id")}
+    kwargs: dict[str, Any] = {"feature_cols": FCOLS, "covar_cols": ["t"], "quantile_pre": False}
+    with pytest.raises(ValueError, match=r"\['t'\] are completely confounded"):
+        TohoHarmonizer.fit_federated(tables, **kwargs)
+
+    # A covariate that varies within site is accepted, and the fit still equals the pooled fit
+    df["t"] = offset + np.arange(len(df)) % 7
+    tables = {s: g for s, g in df.groupby("site_id")}
+    fed, _ = TohoHarmonizer.fit_federated(tables, **kwargs)
+    pooled = TohoHarmonizer(robust=False, **kwargs).fit(df)
+    assert fed.fit_warnings_ == pooled.fit_warnings_ == []
+    np.testing.assert_allclose(fed.transform(df)[FCOLS], pooled.transform(df)[FCOLS], atol=1e-8)
+
+
+def test_site_scoped_model_does_not_name_other_sites(tmp_path: Path) -> None:
+    df = _cohort({"Hosp_A": ["HC"] * 60, "Hosp_B": ["PT"] * 60})
+    with pytest.warns(TohoRegimeWarning, match="Hosp_B"):
+        fed, _ = TohoHarmonizer.fit_federated(
+            {s: g for s, g in df.groupby("site_id")},
+            feature_cols=FCOLS,
+            covar_cols=["dx"],
+            on_confounded="warn",
+        )
+    scoped = extract_site_harmonizer(fed, "Hosp_A")
+    scoped.save(tmp_path / "a.toho")
+    with np.load(tmp_path / "a.toho") as archive:
+        assert b"Hosp_A" in archive["__toho_meta_json__"].tobytes()
+        assert b"Hosp_B" not in archive["__toho_meta_json__"].tobytes()
+    assert fed.fit_warnings_
+
+
+def test_rejected_refit_leaves_the_model_unfitted() -> None:
+    harm = _model(feature_cols=FCOLS[:2]).fit(_cohort(BALANCED))
+    harm.set_params(feature_cols=FCOLS[2:])
+    with pytest.raises(ValueError, match="completely confounded"):
+        harm.fit(_cohort(SEPARATED))
+    with pytest.raises(NotFittedError):
+        harm.transform(_cohort(BALANCED))
+    harm.fit(_cohort(BALANCED)).transform(_cohort(BALANCED))
+
+
+def test_missing_categorical_column_at_transform() -> None:
+    df = _cohort(BALANCED)
+    with pytest.raises(ValueError, match=r"Missing covariate/spline columns in DataFrame: \['dx'\]"):
+        _model().fit(df).transform(df.drop(columns="dx"))
+    # A covariate with one level has no encoded column, so transform() does not need it
+    one_level = _cohort({"A": ["HC"] * 30, "B": ["HC"] * 30})
+    _model(covar_cols=["dx"]).fit(one_level).transform(one_level.drop(columns="dx"))
+
+
+@pytest.mark.parametrize("missing", ["on_confounded", "batch_skipped_levels_"])
+def test_joblib_model_from_an_earlier_version_asks_for_a_refit(tmp_path: Path, missing: str) -> None:
+    harm = _model().fit(_cohort(BALANCED))
+    delattr(harm, missing)
+    harm.save(tmp_path / "old.joblib")
+    with pytest.raises(ValueError, match="Refit the model"):
+        TohoHarmonizer.load(tmp_path / "old.joblib")

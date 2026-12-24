@@ -383,7 +383,8 @@ class CovariateDesignEncoder:
             return out
         for col in self.cat_cols_:
             known = self.known_categories(col)
-            if known is None:
+            # transform() reports missing columns itself, and only if the encoder needs them
+            if known is None or col not in data.columns:
                 continue
             counts = data[col].astype(str).value_counts()
             unseen = {str(k): int(v) for k, v in counts.items() if str(k) not in known}
@@ -471,6 +472,9 @@ def check_site_confounding(
     Site intercepts are unpenalized and covariate slopes are ridge-penalized. The site intercepts
     therefore absorb any covariate effect that varies only between sites, and transport removes it.
 
+    All encoded columns of one source covariate (spline basis, category levels) are tested as one
+    block, and the block is judged by its least separable combination.
+
     Parameters
     ----------
     within : ndarray of shape (K, K)
@@ -536,19 +540,27 @@ def check_site_confounding(
             )
         messages.append(msg)
 
-    # Partial confounding: variance left after site and the other covariates, relative to the
-    # variance left after the other covariates alone. Its inverse is the variance inflation.
-    prec_t = np.diag(np.linalg.pinv(t_std, rcond=_RANK_TOL, hermitian=True))
-    prec_w = np.diag(np.linalg.pinv(w_std, rcond=_RANK_TOL, hermitian=True))
-    frac = prec_t / np.maximum(prec_w, _EPS)
+    # Partial confounding: for each source covariate, the largest factor by which site inflates the
+    # variance of any combination of its slopes. The inverse factor is the share of variance that is
+    # independent of site. Single columns are not enough: the other columns of a spline basis
+    # already explain most of the between-site variation of each one.
+    separable = ratios >= _CONFOUNDED_TOL
+    slopes = (whiten @ dirs)[:, separable]
     weak: dict[str, float] = {}
-    for name, f in zip(src.tolist(), frac.tolist(), strict=True):
-        if name not in confounded and f < _WEAK_SEPARATION_FRAC:
-            weak[name] = min(f, weak.get(name, 1.0))
+    for name in dict.fromkeys(src.tolist()):
+        if name in confounded:
+            continue
+        _, sv, vt = np.linalg.svd(slopes[src == name], full_matrices=False)
+        basis = vt[sv > _RANK_TOL * max(float(np.max(sv, initial=0.0)), _EPS)]
+        if basis.shape[0] == 0:
+            continue
+        inflation = float(np.linalg.eigvalsh((basis / ratios[separable]) @ basis.T)[-1])
+        if 1.0 / inflation < _WEAK_SEPARATION_FRAC:
+            weak[name] = 1.0 / inflation
     if weak:
         detail = ", ".join(f"{name!r} ({f:.1%})" for name, f in weak.items())
         messages.append(
-            f"Covariates are strongly confounded with site. Share of their variance that is "
+            f"Covariates are strongly confounded with site. Lowest share of their variance that is "
             f"independent of site: {detail}. Their estimated effects have high variance."
         )
     return messages

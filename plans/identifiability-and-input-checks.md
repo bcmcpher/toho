@@ -52,3 +52,14 @@ Status: implemented on `plan/identifiability-and-input-checks`, not merged
 - A saved model now records the reference category. A model saved earlier cannot tell it from an
   unseen category, so it gives no category warning.
 - Site-free mode (`site_col=None`) has no confounding test.
+
+Changes after code review (2026-12-24):
+
+- Partial confounding is tested per source covariate, not per encoded column. The columns of a spline
+  basis hid each other's confounding. The result is the same for a covariate with one column.
+- Round 1 sends the site mean of the covariates and cross-products centered on it. This replaces the
+  uncentered cross-products, with the same payload size. Round 1 files from earlier code do not load.
+- `extract_site_harmonizer()` clears `fit_warnings_`, because the messages describe other sites.
+- `fit()` marks the model as not fitted until it succeeds. A rejected refit cannot be used.
+- Sequential models record the training levels of skipped batch columns, to report unseen ones.
+- A pickled or `.joblib` model from earlier code raises an error that asks for a refit.

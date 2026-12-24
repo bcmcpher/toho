@@ -63,9 +63,12 @@ scores = cross_val_score(pipe, df, y, cv=5)
 - A covariate that varies only between sites raises an error. Harmonization would remove its effect.
   Pass `on_confounded="warn"` to continue.
 - A covariate with less than 20% of its variance independent of site gives a `TohoRegimeWarning`.
+  A spline covariate, or a category with several levels, is judged by its least separable combination.
 
 `transform()` warns when a site or a category was not in the training data. `feature_cols` is
 required for DataFrame input.
+
+Save models as `.toho`. A `.joblib` model from an earlier version raises an error, and you must refit it.
 
 ### 2. One-Line Pooled Table Harmonization & Diagnostics
 
