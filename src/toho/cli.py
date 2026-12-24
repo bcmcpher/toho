@@ -26,7 +26,7 @@ from toho.diagnostics import audit_harmonization
 from toho.estimator import BatchOrderMode, MultibatchStrategy, TohoHarmonizer, TohoRegimeWarning
 from toho.longitudinal import LMESolverMode
 from toho.nuisance import NuisanceAlphaMode
-from toho.transport import CovShrinkageMode
+from toho.transport import CovShrinkageMode, MeanShrinkageMode
 
 
 def _read_table(path: Path) -> pd.DataFrame:
@@ -227,6 +227,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Site covariance regularization mode.",
     )
     p_ft.add_argument(
+        "--mean-shrinkage",
+        type=str,
+        choices=["eb", "none"],
+        default="eb",
+        help="Site mean regularization mode (eb = empirical-Bayes shrinkage of small-site means).",
+    )
+    p_ft.add_argument(
         "--reference-site",
         type=str,
         default=None,
@@ -406,6 +413,7 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> i
         nuisance_cols = _parse_csv_arg(args.nuisance_cols)
         nuisance_splines = _parse_csv_arg(args.nuisance_spline_cols)
         cov_shrink: CovShrinkageMode = args.cov_shrinkage
+        mean_shrink: MeanShrinkageMode = args.mean_shrinkage
         lme_solver: LMESolverMode = args.lme_solver
         batch_order: BatchOrderMode = args.batch_order
         mb_strategy: MultibatchStrategy = args.multibatch_strategy
@@ -431,6 +439,7 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> i
             quantile_auto_min_n=int(args.quantile_auto_min_n),
             quantile_shrinkage_n0=float(args.quantile_shrinkage_n0),
             cov_shrinkage=cov_shrink,
+            mean_shrinkage=mean_shrink,
             reference_site=args.reference_site,
             n_knots=int(args.n_knots),
             ridge_alpha=float(args.ridge_alpha),

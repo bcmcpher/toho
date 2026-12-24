@@ -40,6 +40,7 @@ NON_DEFAULT: dict[str, Any] = {
     "n_quantiles": 41,
     "quantile_shrinkage_n0": 7.0,
     "cov_shrinkage": "lw",
+    "mean_shrinkage": "none",
     "reference_site": {"site_id": "S1"},
     "n_knots": 5,
     "ridge_alpha": 2.0,
@@ -89,10 +90,11 @@ def test_file_without_later_parameters_gets_the_behavior_of_its_version() -> Non
     required = {k: NON_DEFAULT[k] for k, spec in _PARAM_SPECS.items() if spec.if_missing is _REQUIRED}
     params = _read_params(required)
     assert set(params) == set(NON_DEFAULT)
-    # These three differ from the constructor defaults, which are newer than the first file version
+    # These four differ from the constructor defaults, which are newer than the first file version
     assert params["robust"] is False
     assert params["quantile_auto_min_skew"] == 0.0
     assert params["nuisance_clip_quantiles"] is None
+    assert params["mean_shrinkage"] == "none"
     with pytest.raises(KeyError, match="ridge_alpha"):
         _read_params({k: v for k, v in required.items() if k != "ridge_alpha"})
 
