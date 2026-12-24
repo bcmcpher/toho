@@ -5,9 +5,9 @@ additive/spline nuisance operator that:
 1. Encodes continuous (linear or cubic B-spline) and optional categorical nuisance columns using
    `CovariateDesignEncoder`.
 2. Explicitly projects the nuisance design matrix orthogonal to `[1, C_bio]` via a train-fitted
-   Frisch-Waugh-Lovell projection `W_orth`, guaranteeing that subtracting nuisance effects cannot
-   attenuate protected biological covariates (e.g., `Sex AUC`, `Age R^2`) when IQMs correlate with
-   biology.
+   Frisch-Waugh-Lovell projection `W_orth`. On training rows, the removed effect is uncorrelated
+   with the protected covariates, except where out-of-distribution damping changes it. New rows have
+   no such guarantee.
 3. Selects per-feature ridge regularization via vectorized closed-form SVD Generalized Cross-Validation
    (GCV) including an exact null-model (`lambda = inf`) guardrail so features unaffected by
    acquisition nuisance are left untouched rather than overfitted.
@@ -305,8 +305,8 @@ class ContinuousNuisanceModel:
         with automatic null-model shrinkage for unaffected features).
     orthogonalize_bio : bool, default=True
         If True (default), subtracts only the nuisance component orthogonal to `[1, C_bio]`
-        (`M_orth @ theta`), algebraically guaranteeing zero attenuation of protected biological
-        covariates. If False, subtracts centered `M_nuis @ theta` using the FWL joint slope
+        (`M_orth @ theta`). On training rows, this is uncorrelated with the protected covariates,
+        except where out-of-distribution damping changes it. If False, subtracts centered `M_nuis @ theta` using the FWL joint slope
         `theta` (full joint deconfounding when nuisance is a pure site proxy confounded with
         biology).
     """
