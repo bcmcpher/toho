@@ -41,18 +41,21 @@ from toho.longitudinal import LMESolverMode, LongitudinalLMEEffects
 from toho.nuisance import ContinuousNuisanceModel, NuisanceAlphaMode
 from toho.quantile import QuantileBarycenterMap
 from toho.transport import (
+    MEAN_SHRINKAGE_OFF_MESSAGE,
     BuresWassersteinMap,
     CovShrinkageMode,
+    MeanShrinkageMode,
     compute_batch_cov_relevance,
+    small_site_message,
 )
 
 if TYPE_CHECKING:
     from toho.federated import FederatedFitReport
 
 _EPS = 1e-8
-_SCHEMA_VERSION = "0.3.1"
+_SCHEMA_VERSION = "0.4.0"
 _SUPPORTED_SCHEMA_MAJOR = 0
-_MAX_SUPPORTED_SCHEMA_MINOR = 3
+_MAX_SUPPORTED_SCHEMA_MINOR = 4
 
 BatchOrderMode = Literal["auto", "given"]
 MultibatchStrategy = Literal["auto", "hierarchical", "sequential"]
@@ -282,6 +285,7 @@ _PARAM_SPECS: dict[str, _ParamSpec] = {
     "n_quantiles": _ParamSpec(read=int),
     "quantile_shrinkage_n0": _ParamSpec(read=float),
     "cov_shrinkage": _ParamSpec(),
+    "mean_shrinkage": _ParamSpec(if_missing="none"),
     "reference_site": _ParamSpec(write=_write_str_or_mapping),
     "n_knots": _ParamSpec(read=int),
     "ridge_alpha": _ParamSpec(read=float),
@@ -444,6 +448,12 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         shape by `w_s = n_s / (n_s + n0)` (`0.0` = unshrunk empirical W1 quantiles).
     cov_shrinkage : {"double", "lw", "none"}, default="double"
         Site covariance regularization mode (`"double"` blends per-site and global Ledoit-Wolf).
+    mean_shrinkage : {"eb", "none"}, default="eb"
+        `"eb"` shrinks each site mean toward the pooled mean (or the mean of its parent batch) by
+        `tau2 / (tau2 + sigma2 / n_s)`, so a small site keeps the part of its offset that its rows
+        cannot support. It has no effect with fewer than 3 sites, and it is not applied when an
+        earlier stage removes the site means (active quantile stage, `heteroscedastic=True`, or a
+        crossed multi-batch model). `"none"` uses the sample mean.
     reference_site : str or Mapping[str, str], optional
         Optional canonical training site onto which all other sites are mapped (leaving the
         reference site strictly invariant). In multi-batch mode, may be a mapping
@@ -594,6 +604,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         n_quantiles: int = 101,
         quantile_shrinkage_n0: float = 25.0,
         cov_shrinkage: CovShrinkageMode = "double",
+        mean_shrinkage: MeanShrinkageMode = "eb",
         reference_site: str | Mapping[str, str] | None = None,
         n_knots: int = 4,
         ridge_alpha: float = 1e-2,
@@ -631,6 +642,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.n_quantiles = n_quantiles
         self.quantile_shrinkage_n0 = quantile_shrinkage_n0
         self.cov_shrinkage = cov_shrinkage
+        self.mean_shrinkage = mean_shrinkage
         self.reference_site = reference_site
         self.n_knots = n_knots
         self.ridge_alpha = ridge_alpha
@@ -654,7 +666,10 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                 "This pickled or .joblib model was saved by an earlier version of toho and cannot be "
                 "used. Refit the model, and save it as .toho to keep it readable by later versions."
             )
-        super().__setstate__({"fit_only_covar_cols": None, **state})
+        for name, spec in _PARAM_SPECS.items():
+            if name not in state:  # a parameter that is newer than the pickle
+                state[name] = spec.if_missing
+        super().__setstate__(state)
 
     def _encode_covariates(
         self, cov_input: pd.DataFrame | np.ndarray | None
@@ -1114,6 +1129,10 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.site_counts_ = {
             str(s): int(c) for s, c in zip(uniq_sites, counts_arr, strict=True)
         }
+        small_msg = small_site_message(self.site_counts_)
+        if small_msg is not None:
+            self.fit_warnings_.append(small_msg)
+            warnings.warn(small_msg, TohoRegimeWarning, stacklevel=2)
         min_site_n = int(np.min(counts_arr)) if len(counts_arr) > 0 else 0
         min_q_n = int(self.quantile_auto_min_n)
         eligible_mask = counts_arr >= min_q_n
@@ -1278,6 +1297,15 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         else:
             self.quantile_map_ = None
 
+        # Both stages remove the sample offset of each site, so the variance between the remaining site
+        # means is not that of the true offsets
+        mean_shrinkage = self.mean_shrinkage
+        if mean_shrinkage == "eb" and (self.heteroscedastic_active_ or self.quantile_active_):
+            mean_shrinkage = "none"
+            if small_msg is not None:
+                self.fit_warnings_.append(MEAN_SHRINKAGE_OFF_MESSAGE)
+                warnings.warn(MEAN_SHRINKAGE_OFF_MESSAGE, TohoRegimeWarning, stacklevel=2)
+
         # Standardize residuals strictly on training set before covariance estimation
         if use_robust:
             self.resid_mean_ = _huber_location(resid_tr, k=self.robust_huber_k)
@@ -1294,6 +1322,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         self.bw_map_ = BuresWassersteinMap(
             n_iter=self.barycenter_iter,
             cov_shrinkage=self.cov_shrinkage,
+            mean_shrinkage=mean_shrinkage,
             reference_site=ref_site_str,
             robust=use_robust,
         ).fit(z_tr, sites_tr, parent_levels=parent_levels)
@@ -1534,6 +1563,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
                     stage_site_col,
                     nuisance=apply_nuis_here,
                     multibatch_strategy="hierarchical" if len(ch) > 1 else "auto",
+                    mean_shrinkage="none",  # the joint mean model has removed the site means
                 )
                 stage_sites_in: np.ndarray | dict[str, np.ndarray] = (
                     {c: batch_dict[c] for c in ch} if len(ch) > 1 else batch_dict[leaf]
@@ -2575,6 +2605,9 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             target.bw_map_.adapt_site(z_s, s, parent_keys=p_keys, overwrite=overwrite)
             target.site_counts_[s] = n_s
 
+        small_msg = small_site_message({s: target.site_counts_[s] for s in uniq_cal_sites})
+        if small_msg is not None:
+            warnings.warn(small_msg, TohoRegimeWarning, stacklevel=2)
         return target
 
     def _to_state(self, prefix: str = "") -> tuple[dict[str, Any], dict[str, np.ndarray]]:
@@ -2939,7 +2972,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
     def load(cls, path: str | Path) -> TohoHarmonizer:
         """Load a serialized `TohoHarmonizer` from `.toho` / `.npz` (pickle-free) or `.joblib`.
 
-        Validates archive integrity and `schema_version` compatibility (`0.1.x`–`0.3.x`).
+        Validates archive integrity and `schema_version` compatibility (`0.1.x`–`0.4.x`).
 
         Parameters
         ----------
@@ -2990,6 +3023,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
         n_quantiles: int = 101,
         quantile_shrinkage_n0: float = 25.0,
         cov_shrinkage: CovShrinkageMode = "double",
+        mean_shrinkage: MeanShrinkageMode = "eb",
         reference_site: str | None = None,
         n_knots: int = 4,
         ridge_alpha: float = 1e-2,
@@ -3031,6 +3065,7 @@ class TohoHarmonizer(BaseEstimator, TransformerMixin):  # type: ignore[misc]
             n_quantiles=n_quantiles,
             quantile_shrinkage_n0=quantile_shrinkage_n0,
             cov_shrinkage=cov_shrinkage,
+            mean_shrinkage=mean_shrinkage,
             reference_site=reference_site,
             n_knots=n_knots,
             ridge_alpha=ridge_alpha,
@@ -3068,6 +3103,7 @@ def harmonize_table(
     quantile_pre: bool | Literal["auto"] = "auto",
     quantile_shrinkage_n0: float = 25.0,
     cov_shrinkage: CovShrinkageMode = "double",
+    mean_shrinkage: MeanShrinkageMode = "eb",
     reference_site: str | Mapping[str, str] | None = None,
     heteroscedastic: bool = False,
     scale_ridge_alpha: float = 1.0,
@@ -3103,6 +3139,7 @@ def harmonize_table(
     quantile_pre: bool | Literal["auto"] = "auto",
     quantile_shrinkage_n0: float = 25.0,
     cov_shrinkage: CovShrinkageMode = "double",
+    mean_shrinkage: MeanShrinkageMode = "eb",
     reference_site: str | Mapping[str, str] | None = None,
     heteroscedastic: bool = False,
     scale_ridge_alpha: float = 1.0,
@@ -3137,6 +3174,7 @@ def harmonize_table(
     quantile_pre: bool | Literal["auto"] = "auto",
     quantile_shrinkage_n0: float = 25.0,
     cov_shrinkage: CovShrinkageMode = "double",
+    mean_shrinkage: MeanShrinkageMode = "eb",
     reference_site: str | Mapping[str, str] | None = None,
     heteroscedastic: bool = False,
     scale_ridge_alpha: float = 1.0,
@@ -3174,6 +3212,7 @@ def harmonize_table(
         quantile_pre=quantile_pre,
         quantile_shrinkage_n0=quantile_shrinkage_n0,
         cov_shrinkage=cov_shrinkage,
+        mean_shrinkage=mean_shrinkage,
         reference_site=reference_site,
         heteroscedastic=heteroscedastic,
         scale_ridge_alpha=scale_ridge_alpha,

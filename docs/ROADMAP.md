@@ -25,7 +25,8 @@ Input X (N × P), site s, optional covariates C, optional subject u
   │                           w_s = n_s / (n_s + n_0), guaranteeing monotonicity & affine small-N fallback
   │
   ├─► [Stage 3] Double-Shrinkage Site Covariance Estimation (standardized residuals Z)
-  │     • Per-site Ledoit-Wolf Σ̂_s^LW + Global Ledoit-Wolf Σ̂_glob^LW
+  │     • Per-site Ledoit-Wolf Σ̂_s^LW + Global Ledoit-Wolf Σ̂_glob^LW of residuals centered within site
+  │     • Site mean μ̂_s shrunk toward the pooled or parent mean by τ² / (τ² + σ² / n_s)
   │     • Blend: Σ̃_s = α_s Σ̂_s^LW + (1 - α_s) Σ̂_glob^LW,   α_s = min(1, n_s / max(2P, 12))
   │
   ├─► [Stage 4] Bures-Wasserstein Barycenter (or Reference Site) & Monge-Brenier Pushforward

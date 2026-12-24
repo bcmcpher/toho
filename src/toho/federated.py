@@ -19,9 +19,9 @@ Protocol Overview
   its per-site residual skewness summary; the aggregator builds the exact `QuantileBarycenterMap`
   and broadcasts target knots so each site aligns residuals locally.
 - **Round 2 (Local + exact global Ledoit-Wolf covariances & BW-OT maps):**
-  Each site sends `(n_s, mu_z, cov_lw_z, sum_z, Z_s^T Z_s, sum_norm4_z)` on standardized
-  residuals. Using the exact fourth-order scalar `sum_i ||z_i||_2^4`, the aggregator recovers
-  the pooled `LedoitWolf` covariance to machine precision (`~1e-15`), computes double-shrunk
+  Each site sends `(n_s, mu_z, cov_lw_z, S_s, sum_norm4_z)` on standardized residuals, where the
+  scatter `S_s` and the fourth-order scalar `sum_i ||z_i - mu_z||_2^4` are taken about the site
+  mean. The aggregator recovers the pooled within-site `LedoitWolf` covariance to machine precision (`~1e-15`), computes double-shrunk
   site covariances, the Bures-Wasserstein barycenter (or `reference_site`), and each site's
   exact SPD Monge-Brenier map `(A_s, A_s^{-1})`.
 """
@@ -51,11 +51,18 @@ from toho.covariates import (
 )
 from toho.quantile import QuantileBarycenterMap, _enforce_strictly_increasing
 from toho.transport import (
+    _MIN_WITHIN_DF,
+    MEAN_SHRINKAGE_OFF_MESSAGE,
     BuresWassersteinMap,
     CovShrinkageMode,
+    MeanShrinkageMode,
     _eigh_thread_context,
     _monge_brenier_pair,
     compute_bures_wasserstein_barycenter,
+    estimate_between_site_variance,
+    shrink_site_mean,
+    small_site_message,
+    stabilize_pooled_cov,
 )
 
 if TYPE_CHECKING:
@@ -93,22 +100,15 @@ def _check_min_site_n(site_id: str, n_samples: int, min_site_n: int) -> None:
         )
 
 
-def _pooled_ledoit_wolf_cov(
-    n_total: int,
-    ztz_sum: np.ndarray,
-    sum_norm4: float,
-    sum_z: np.ndarray,
-) -> np.ndarray:
-    """Reconstruct exact pooled `sklearn.covariance.LedoitWolf` covariance from aggregate stats.
+def _pooled_ledoit_wolf_cov(n_rows: int, scatter: np.ndarray, sum_norm4: float) -> np.ndarray:
+    """Reconstruct the `sklearn.covariance.LedoitWolf` covariance of centered rows from their sums.
 
-    Matches `LedoitWolf().fit(Z_pooled).covariance_` to ~1e-15 using only `(N, sum Z, Z^T Z,
-    sum_i ||z_i - mu||_2^4)` without sharing any subject rows.
+    Matches `LedoitWolf().fit(rows).covariance_` to ~1e-15 for rows with mean zero, using only
+    `(n, Z^T Z, sum_i ||z_i||_2^4)`.
     """
-    p = int(ztz_sum.shape[0])
-    n_f = float(n_total)
-    mu_g = sum_z / n_f
-    # Center empirical covariance if sum_z has tiny residual offset
-    emp_cov = (ztz_sum / n_f) - np.outer(mu_g, mu_g)
+    p = int(scatter.shape[0])
+    n_f = float(n_rows)
+    emp_cov = scatter / n_f
     emp_cov = 0.5 * (emp_cov + emp_cov.T)
 
     mu_trace = float(np.trace(emp_cov)) / float(p)
@@ -297,9 +297,9 @@ class SiteRound2Stats:
     mu_z: np.ndarray
     cov_lw: np.ndarray | None
     cov_emp: np.ndarray | None
-    sum_z: np.ndarray
-    ztz: np.ndarray
-    sum_norm4: float
+    # Sums about the site mean, so the pooled covariance does not contain the site offsets
+    scatter: np.ndarray
+    sum_norm4_centered: float
 
     def to_bytes(self) -> bytes:
         """Serialize Round-2 covariance sufficient statistics to pickle-free `.npz` bytes."""
@@ -307,14 +307,13 @@ class SiteRound2Stats:
             "kind": "SiteRound2Stats",
             "site_id": self.site_id,
             "n_samples": self.n_samples,
-            "sum_norm4": self.sum_norm4,
+            "sum_norm4_centered": self.sum_norm4_centered,
             "has_cov_lw": self.cov_lw is not None,
             "has_cov_emp": self.cov_emp is not None,
         }
         arrays: dict[str, np.ndarray] = {
             "mu_z": self.mu_z,
-            "sum_z": self.sum_z,
-            "ztz": self.ztz,
+            "scatter": self.scatter,
         }
         if self.cov_lw is not None:
             arrays["cov_lw"] = self.cov_lw
@@ -339,9 +338,8 @@ class SiteRound2Stats:
             mu_z=np.asarray(arrays["mu_z"], dtype=np.float64),
             cov_lw=np.asarray(arrays["cov_lw"], dtype=np.float64) if meta["has_cov_lw"] else None,
             cov_emp=np.asarray(arrays["cov_emp"], dtype=np.float64) if meta["has_cov_emp"] else None,
-            sum_z=np.asarray(arrays["sum_z"], dtype=np.float64),
-            ztz=np.asarray(arrays["ztz"], dtype=np.float64),
-            sum_norm4=float(meta["sum_norm4"]),
+            scatter=np.asarray(arrays["scatter"], dtype=np.float64),
+            sum_norm4_centered=float(meta["sum_norm4_centered"]),
         )
 
 
@@ -895,10 +893,10 @@ def compute_site_round2_stats(
     _check_min_site_n(site_id, n_s, min_site_n)
 
     mu_z = np.mean(z_arr, axis=0)
-    sum_z = np.sum(z_arr, axis=0)
-    ztz = z_arr.T @ z_arr
+    z_centered = z_arr - mu_z
+    scatter = z_centered.T @ z_centered
     # Exact fourth-order scalar needed for pooled sklearn LedoitWolf shrinkage
-    sum_norm4 = float(np.sum(np.sum(z_arr**2, axis=1) ** 2))
+    sum_norm4 = float(np.sum(np.sum(z_centered**2, axis=1) ** 2))
 
     cov_lw: np.ndarray | None = None
     cov_emp: np.ndarray | None = None
@@ -914,9 +912,8 @@ def compute_site_round2_stats(
         mu_z=mu_z,
         cov_lw=cov_lw,
         cov_emp=cov_emp,
-        sum_z=sum_z,
-        ztz=ztz,
-        sum_norm4=sum_norm4,
+        scatter=scatter,
+        sum_norm4_centered=sum_norm4,
     )
 
 
@@ -929,10 +926,11 @@ def aggregate_round2_stats(
     eig_floor: float = 1e-5,
     tol: float = 1e-9,
     min_site_n: int = 5,
+    mean_shrinkage: MeanShrinkageMode = "eb",
 ) -> BuresWassersteinMap:
     """Assemble an exact `BuresWassersteinMap` from Round-2 site sufficient statistics.
 
-    Reconstructs the exact pooled global `LedoitWolf` covariance, applies double covariance
+    Reconstructs the exact pooled within-site `LedoitWolf` covariance, shrinks the site means, applies double covariance
     shrinkage, solves the Bures-Wasserstein Fréchet barycenter (or pins `reference_site`),
     and computes exact Monge-Brenier maps `(A_s, A_s^{-1})` for every participating site.
     """
@@ -950,11 +948,22 @@ def aggregate_round2_stats(
 
     n_tot = sum(st.n_samples for st in ordered)
     n_p = int(ordered[0].mu_z.shape[0])
-    ztz_sum = sum((st.ztz for st in ordered), np.zeros((n_p, n_p), dtype=np.float64))
-    sum_z_tot = sum((st.sum_z for st in ordered), np.zeros(n_p, dtype=np.float64))
-    sum_norm4_tot = sum(st.sum_norm4 for st in ordered)
-
-    cov_glob = _pooled_ledoit_wolf_cov(n_tot, ztz_sum, sum_norm4_tot, sum_z_tot) + 1e-4 * np.eye(n_p)
+    # A site with one row has no within-site information, as in `BuresWassersteinMap.fit()`
+    spread = [st for st in ordered if st.n_samples >= 2]
+    n_within = sum(st.n_samples for st in spread)
+    within_df = n_within - len(spread)
+    if within_df < 1:
+        cov_glob = np.eye(n_p, dtype=np.float64)
+        sigma2 = np.ones(n_p, dtype=np.float64)
+    else:
+        scatter = sum((st.scatter for st in spread), np.zeros((n_p, n_p), dtype=np.float64))
+        sigma2 = np.diag(scatter) / float(within_df)
+        cov_glob = (
+            _pooled_ledoit_wolf_cov(n_within, scatter, sum(st.sum_norm4_centered for st in spread))
+            * (float(n_within) / float(within_df))
+            + 1e-4 * np.eye(n_p)
+        )
+        cov_glob = stabilize_pooled_cov(cov_glob, within_df)
 
     site_means: dict[str, np.ndarray] = {}
     site_covs: dict[str, np.ndarray] = {}
@@ -1021,7 +1030,20 @@ def aggregate_round2_stats(
         reference_site=reference_site,
         eig_floor=eig_floor,
         tol=tol,
+        mean_shrinkage=mean_shrinkage,
     )
+    tau2 = (
+        estimate_between_site_variance(site_means, site_counts, sigma2)
+        if mean_shrinkage == "eb" and within_df >= _MIN_WITHIN_DF
+        else None
+    )
+    if tau2 is not None:
+        prior_mean = sum((weights[s] * site_means[s] for s in uniq_sites), np.zeros(n_p, dtype=np.float64))
+        bw.prior_mean_, bw.tau2_, bw.sigma2_ = prior_mean, tau2, sigma2
+        site_means = {
+            s: mu if s == reference_site else shrink_site_mean(mu, site_counts[s], prior_mean, tau2, sigma2)
+            for s, mu in site_means.items()
+        }
     bw.target_mean_ = np.asarray(target_mean, dtype=np.float64)
     bw.target_cov_ = np.asarray(target_cov, dtype=np.float64)
     bw.global_cov_ = cov_glob
@@ -1043,6 +1065,10 @@ def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHar
     knots, Monge-Brenier maps, or fit warnings, and removes the name of another site that was the
     `reference_site`. Preserves exact `transform()`,
     `inverse_transform()`, and `.toho` serialization for `site_id`.
+
+    The export also drops the between-site and within-site variances, so `adapt_unseen_site()` on it uses
+    the sample mean of a new site. It keeps pooled quantities (the target, the pooled covariance and the
+    residual scale). With very few sites, these still allow approximate conclusions about the others.
 
     Raises `ValueError` for a nested or longitudinal model. Those hold the statistics of other parent
     batches, or the IDs and effects of subjects at other sites, which this function cannot remove.
@@ -1078,6 +1104,8 @@ def extract_site_harmonizer(harmonizer: TohoHarmonizer, site_id: str) -> TohoHar
     bw.site_blend_alphas_ = {s_key: bw.site_blend_alphas_[s_key]}
     if bw.reference_site is not None and bw.reference_site != s_key:
         bw.reference_site = None
+    # With 3 sites, the exact variances and the pooled mean give the means of the two other sites
+    bw.prior_mean_ = bw.tau2_ = bw.sigma2_ = None
 
     if scoped.quantile_map_ is not None:
         qm = scoped.quantile_map_
@@ -1149,6 +1177,7 @@ def fit_federated(
     n_quantiles: int = 101,
     quantile_shrinkage_n0: float = 25.0,
     cov_shrinkage: CovShrinkageMode = "double",
+    mean_shrinkage: MeanShrinkageMode = "eb",
     reference_site: str | None = None,
     n_knots: int = 4,
     ridge_alpha: float = 1e-2,
@@ -1181,6 +1210,8 @@ def fit_federated(
         Empirical-Bayes quantile shrinkage prior `n0`.
     cov_shrinkage : {"double", "lw", "none"}, default="double"
         Site covariance regularization mode.
+    mean_shrinkage : {"eb", "none"}, default="eb"
+        Site mean regularization mode, as in `TohoHarmonizer`.
     reference_site : str, optional
         Optional canonical reference site (`None` aligns to Bures-Wasserstein barycenter).
     n_knots : int, default=4
@@ -1308,6 +1339,11 @@ def fit_federated(
         else:
             resid_by_site[s] = x_by_site[s].copy()
 
+    small_msg = small_site_message(r1_agg.site_counts)
+    if small_msg is not None:
+        fit_warnings.append(small_msg)
+        warnings.warn(small_msg, TohoRegimeWarning, stacklevel=2)
+
     # Resolve quantile regime guardrail
     min_n_obs = min(r1_agg.site_counts.values())
     check_auto_skew = False
@@ -1379,6 +1415,10 @@ def fit_federated(
             r_sd = np.sqrt(np.maximum(sum_rq2 / n_tot_f - resid_mean**2, 0.0))
             resid_scale = np.where(r_sd > _EPS, r_sd, 1.0)
 
+    if quantile_active and mean_shrinkage == "eb" and small_msg is not None:
+        fit_warnings.append(MEAN_SHRINKAGE_OFF_MESSAGE)
+        warnings.warn(MEAN_SHRINKAGE_OFF_MESSAGE, TohoRegimeWarning, stacklevel=2)
+
     # Round 2: Local standardized Ledoit-Wolf + exact pooled global Ledoit-Wolf sufficient stats
     r2_stats: list[SiteRound2Stats] = []
     for s in ordered_sites:
@@ -1395,6 +1435,7 @@ def fit_federated(
         cov_shrinkage=cov_shrinkage,
         reference_site=reference_site,
         min_site_n=min_site_n,
+        mean_shrinkage="none" if quantile_active else mean_shrinkage,
     )
 
     # Assemble standard TohoHarmonizer instance identical to pooled .fit()
@@ -1409,6 +1450,7 @@ def fit_federated(
         n_quantiles=n_quantiles,
         quantile_shrinkage_n0=quantile_shrinkage_n0,
         cov_shrinkage=cov_shrinkage,
+        mean_shrinkage=mean_shrinkage,
         reference_site=reference_site,
         n_knots=n_knots,
         ridge_alpha=ridge_alpha,
