@@ -1,9 +1,9 @@
 """Unified, composable synthetic cohort simulator for testing and stress-testing `toho`.
 
 Provides a single user-friendly entry point (`simulate_cohort`) backed by `SimulationSpec` and
-14 curated presets spanning cross-sectional, PCNtoolkit-style HBR-SHASH, BARTharm tree/IQM drift,
-covariate-varying covariance, constrained non-negative/bounded/zero-inflated domains, and crossed,
-nested, or irregular/upgraded longitudinal study designs.
+curated presets spanning cross-sectional, PCNtoolkit-style HBR-SHASH, BARTharm tree/IQM drift,
+covariate-varying covariance, constrained non-negative/bounded/zero-inflated domains, very small
+sites, and crossed, nested, or irregular/upgraded longitudinal study designs.
 """
 
 from __future__ import annotations
@@ -246,6 +246,10 @@ class SimulationSpec:
     `bart_iqm_drift`, constrained domains), and real-world measurement imperfections (`qc_outlier_frac`,
     `age_bin_width`, `site_mislabel_frac`, `lod_quantile`, `feature_scale_log10_sd`,
     `collinear_feature_pairs`).
+
+    `coil_site_imbalance` (0 to 1) is the share of rows that use the preferred coil of their site. The
+    other rows use a random coil. At 0 the coils are balanced; at 1 the site determines the coil. Coils
+    exist only in the `cross_sectional` design.
     """
 
     # Study design & dimensions
@@ -291,6 +295,7 @@ class SimulationSpec:
     coil_shift_sd: float = 0.7
     coil_log_scale_sd: float = 0.0
     coil_cov_rot: float = 0.0
+    coil_site_imbalance: float = 0.0
     n_unseen_sites: int = 0
     n_unseen_per_site: int = 40
     site_affected_feature_frac: float = 1.0
@@ -319,7 +324,14 @@ class SimulationSpec:
 
 @dataclass(frozen=True)
 class SimulatedCohort:
-    """Unified output returned by `simulate_cohort()`, with observed tables and exact ground truth."""
+    """Unified output returned by `simulate_cohort()`, with observed tables and exact ground truth.
+
+    For a `cross_sectional` design with `domain="continuous"`, `metadata` holds the true batch offsets as
+    tables with one row per level and one column per feature: `site_shifts`, and `vendor_shifts` and
+    `coil_shifts` if the cohort has these columns. They are in the units of the observed features. The
+    site offset is that at age 47, and it includes the offset of a nested vendor. It does not include the
+    offset of a crossed vendor or a coil, or the image quality drift.
+    """
 
     name: str
     spec: SimulationSpec
@@ -381,6 +393,8 @@ class SimulatedCohort:
             )
         if self.spec.n_coils > 0:
             flags.append(f"coils={self.spec.n_coils}")
+            if self.spec.coil_site_imbalance > 0:
+                flags.append(f"coil_site_imbalance={self.spec.coil_site_imbalance:.0%}")
         if self.spec.n_unseen_sites > 0:
             flags.append(f"unseen_sites={self.spec.n_unseen_sites}")
         if self.spec.site_affected_feature_frac < 1.0:
@@ -425,6 +439,20 @@ class SimulatedCohort:
         lines.append(f"  Mechanisms : {', '.join(flags) if flags else 'standard Gaussian affine'}")
         return "\n".join(lines)
 
+
+# Five large sites and one site with 3 rows. The sites differ only in their mean offset, by a small amount,
+# so that the best correction of the small site is much smaller than its sample offset.
+_SMALL_SITE = SimulationSpec(
+    n_sites=6,
+    n_features=20,
+    n_train_per_site=(200, 200, 200, 200, 200, 3),
+    n_test_per_site=200,
+    age_overlap="full",
+    nonlinear_age=False,
+    site_shift_sd=0.3,
+    site_log_scale_sd=0.0,
+    site_cov_rot=0.0,
+)
 
 SIMULATION_PRESETS: dict[str, SimulationSpec] = {
     "balanced_gaussian": SimulationSpec(
@@ -708,6 +736,41 @@ SIMULATION_PRESETS: dict[str, SimulationSpec] = {
         site_cov_rot=0.15,
         age_overlap="partial",
         nonlinear_age=True,
+    ),
+    "small_site_shrinkage": replace(
+        _SMALL_SITE,
+        name="small_site_shrinkage",
+        description="Five sites of n=200 and one site of n=3 with small mean offsets (SD 0.3) testing empirical Bayes shrinkage of the site mean.",
+    ),
+    "small_site_heteroscedastic": replace(
+        _SMALL_SITE,
+        name="small_site_heteroscedastic",
+        description="The small_site_shrinkage cohort with age- and sex-dependent biological variance, for models with a heteroscedastic stage.",
+        heteroscedastic=True,
+    ),
+    "small_site_skewed": replace(
+        _SMALL_SITE,
+        name="small_site_skewed",
+        description="The small_site_shrinkage cohort with skewed, heavy-tailed SHASH biology, for models with a quantile stage.",
+        bio_shash_eps=0.5,
+        bio_shash_delta=0.8,
+    ),
+    "small_site_crossed": replace(
+        _SMALL_SITE,
+        name="small_site_crossed",
+        description="The small_site_shrinkage cohort crossed with 2 head coils (mean offset SD 1) testing coil removal at a site with few rows.",
+        n_coils=2,
+        coil_shift_sd=1.0,
+    ),
+    "small_site_crossed_parents": replace(
+        _SMALL_SITE,
+        name="small_site_crossed_parents",
+        description="The small_site_crossed cohort with sites nested under 2 scanner vendors, for a crossed batch column that has a parent column.",
+        n_coils=2,
+        coil_shift_sd=1.0,
+        n_vendors=2,
+        vendor_shift_sd=1.0,
+        vendor_log_scale_sd=0.0,
     ),
 }
 
@@ -1021,6 +1084,8 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
 
         if spec.n_coils > 0:
             c_ids = rng.integers(0, spec.n_coils, size=n_tot)
+            if spec.coil_site_imbalance > 0.0:
+                c_ids[rng.random(n_tot) < spec.coil_site_imbalance] = s_idx % spec.n_coils
             coil_arr_s = np.array([f"Coil_{c}" for c in c_ids])
             for c_i in range(spec.n_coils):
                 mc = c_ids == c_i
@@ -1123,6 +1188,15 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
     else:
         iqm_all = None
 
+    # True batch offsets. The linear feature changes below also apply to them.
+    true_shifts = {"site_shifts": pd.DataFrame({s: site_params[s]["mu"] for s in all_site_names}).T}
+    if spec.n_vendors > 0:
+        true_shifts["vendor_shifts"] = pd.DataFrame({f"Vendor_{v}": m for v, m in enumerate(vendor_mu)}).T
+    if spec.n_coils > 0:
+        true_shifts["coil_shifts"] = pd.DataFrame({f"Coil_{c}": m for c, m in enumerate(coil_mu)}).T
+    for table in true_shifts.values():
+        table.columns = pd.Index(fcols)
+
     # Optional near-collinear feature pairs (kept within affected block to preserve clean features)
     if spec.collinear_feature_pairs > 0:
         pool_size = n_aff if n_aff >= 2 else p
@@ -1132,6 +1206,8 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
             dst = pool_size - 1 - j
             x_true_all[:, dst] = 0.985 * x_true_all[:, src] + 0.05 * x_true_all[:, dst]
             x_obs_all[:, dst] = 0.985 * x_obs_all[:, src] + 0.05 * x_obs_all[:, dst]
+            for table in true_shifts.values():
+                table[fcols[dst]] = 0.985 * table[fcols[src]] + 0.05 * table[fcols[dst]]
 
     x_true_all, x_obs_all, dom_meta = _apply_domain_mapping(
         rng, x_true_all, x_obs_all, age_z_all, spec.domain
@@ -1143,7 +1219,10 @@ def _simulate_cross_sectional(spec: SimulationSpec, rng: np.random.Generator) ->
         scales = 10.0 ** rng.uniform(-spec.feature_scale_log10_sd, spec.feature_scale_log10_sd, size=p)
         x_true_all = x_true_all * scales[None, :]
         x_obs_all = x_obs_all * scales[None, :]
+        true_shifts = {key: table * scales for key, table in true_shifts.items()}
         meta["feature_scales"] = scales
+    if spec.domain == "continuous":
+        meta.update(true_shifts)
 
     # Optional gross QC / technical outliers injected strictly into x_obs (x_true remains clean)
     if spec.qc_outlier_frac > 0.0:
@@ -1554,6 +1633,8 @@ def simulate_cohort(
         raise ValueError("site_mislabel_frac must be in [0, 1).")
     if not (0.0 <= spec.lod_quantile < 0.5):
         raise ValueError("lod_quantile must be in [0, 0.5).")
+    if not (0.0 <= spec.coil_site_imbalance <= 1.0):
+        raise ValueError("coil_site_imbalance must be in [0, 1].")
     if spec.n_subtypes < 1:
         raise ValueError("n_subtypes must be >= 1.")
 

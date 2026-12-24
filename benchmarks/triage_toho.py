@@ -1,4 +1,4 @@
-"""Comprehensive `toho`-only stress triage across all 21 simulation presets and real datasets on disk.
+"""Comprehensive `toho`-only stress triage across all simulation presets and real datasets on disk.
 
 Usage:
     .venv/bin/python -m benchmarks.triage_toho --part sim
@@ -219,7 +219,7 @@ def _fit_eval_toho(
 
 
 # ---------------------------------------------------------------------------
-# Part A: 21-preset simulation sweep
+# Part A: simulation sweep over all presets
 # ---------------------------------------------------------------------------
 
 
@@ -1259,7 +1259,7 @@ def run_real_triage() -> dict[str, Any]:
 
 def _print_sim_summary(rows: list[dict[str, Any]]) -> None:
     df = pd.DataFrame(rows)
-    print("\n=== PART A: 21-PRESET SIMULATION TRIAGE (mean over seeds) ===")
+    print("\n=== PART A: SIMULATION TRIAGE (mean over seeds) ===")
     for preset in list_simulation_presets():
         sub = df.loc[df["preset"] == preset]
         cols = ["model", "true_R2", "site_eta2", "site_rf_auc", "cov_frob", "fit_ms"]

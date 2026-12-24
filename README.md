@@ -353,6 +353,13 @@ custom = simulate_cohort(
 | `hierarchical_small_n` | Hub-and-spoke consortium (`n=100, 80, 6`) nested under 3 scanner vendors sharing strong covariance rotations, plus 3 unseen sites from known vendors (`unseen_df`) for testing Hierarchical `BW-OT` and zero-shot parent fallback. |
 | `crossed_multibatch` | Crossed `vendor × coil × site_id` cohort with covariance rotations on `vendor`/`coil` and mean-only shifts on `site_id` for testing joint additive mean + Wishart covariance-gated `BW-OT`. |
 | `unseen_iqm_sparse` | Nonlinear acquisition-physics (IQM) drift on 50% of features (50% strictly clean), age–motion coupling, and 3 held-out unseen sites (`unseen_df`) for testing `P3.1` zero-shot IQM removal, FWL biological protection, and SVD-GCV null-feature immunity. |
+| `small_site_shrinkage` | Five sites of `n=200` and one of `n=3` with small mean offsets (`SD 0.3`), testing shrinkage of the site mean. |
+| `small_site_heteroscedastic` | The same cohort with age- and sex-dependent biological variance. |
+| `small_site_skewed` | The same cohort with skewed, heavy-tailed biology, for models with a quantile stage. |
+| `small_site_crossed` | The same cohort crossed with 2 head coils, testing coil removal at a site with few rows. |
+| `small_site_crossed_parents` | The crossed cohort with sites nested under 2 scanner vendors. |
+
+For cross-sectional cohorts with continuous features, `coh.metadata` holds the true batch offsets: `site_shifts`, `vendor_shifts` and `coil_shifts`. Set `coil_site_imbalance` (0 to 1) to make some coils more common at some sites. `python -m benchmarks.small_sites` measures the offset that is left at the small site.
 
 ---
 
