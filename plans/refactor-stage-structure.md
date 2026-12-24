@@ -1,6 +1,6 @@
 # Refactor 2: stage structure
 
-Status: implemented on `plan/refactor-stage-structure`, 2026-12-24. See [As built](#as-built).
+Status: implemented and merged to `main`, 2026-12-24. See [As built](#as-built).
 
 ## Problem
 
