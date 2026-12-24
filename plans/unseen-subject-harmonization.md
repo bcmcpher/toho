@@ -60,10 +60,12 @@ mean-only correction gave 0.67. The crossed design and random slopes were not pr
 - Inverse: with residual `r`, a harmonized row is `h = map(r) + Z u`, and `u` is a function of `r` and
   `u`. This gives one equation in `u` for each subject. Newton's method solves it. One step is exact
   without a quantile stage. The inverse raises an error if a subject does not converge. It needs the
-  same visits as the `transform()` call.
+  same visits as the `transform()` call. With many tied values and a quantile stage, 2,400 simulated
+  fits gave no failure, and the largest error was 6e-8. Without ties, it is about 1e-12.
 - A visit at an unknown site passes through unchanged. It is not used to predict the effect of the
   subject, because its site offset is unknown. In a nested model, a new site with a known parent uses
-  the mean site effect of that parent.
+  the mean site effect of that parent. In a multi-batch model, this holds for an unknown level in any
+  batch column. If a subject has no other visits, the later stages do use these visits.
 - `adapt_unseen_site()` estimates the site effect and the new subjects' effects together. Residuals of
   calibration subjects are rescaled to the variance that the training design implies. Without this, one
   visit per subject gave very small residuals, and the map enlarged the noise.

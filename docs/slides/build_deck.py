@@ -842,7 +842,7 @@ def build_deck() -> None:
         s15, 0.55, 5.14, 5.92, 1.76, "Extension 3: Longitudinal BW-OT  (subject_col, lme_solver='reml')",
         [[r("R", C_INK, True, 13.0, FONT_MATH), sub("i,t", C_INK, False, 12.2), r(" = Z", C_INK, False, 13.0, FONT_MATH), sub("i,t", C_INK, False, 12.2), r(" − ", C_INK, False, 13.0, FONT_MATH), r("C·β̂", C_BIO, True, 13.0, FONT_MATH), r(" − (", C_INK, False, 13.0, FONT_MATH), r("û", C_SUBJ, True, 13.0, FONT_MATH), sub("0,i", C_SUBJ, True, 12.2), r(" + ", C_SUBJ, True, 13.0, FONT_MATH), r("û", C_SUBJ, True, 13.0, FONT_MATH), sub("1,i", C_SUBJ, True, 12.2), r("·t", C_SUBJ, True, 13.0, FONT_MATH), r(")", C_INK, False, 13.0, FONT_MATH)]],
         notes=[
-            [r("▸  Separates individual baselines & slopes (exact Profile REML or ridge-BLUP) to erase mid-study scanner upgrades; unseen test subjects receive strict ", C_BODY, False, 11.1), r("û = 0", C_SUBJ, True, 11.1), r(".", C_BODY, False, 11.1)],
+            [r("▸  Separates individual baselines & slopes (exact Profile REML or ridge-BLUP) to erase mid-study scanner upgrades; for a new subject, ", C_BODY, False, 11.1), r("û", C_SUBJ, True, 11.1), r(" is predicted from its own rows.", C_BODY, False, 11.1)],
         ],
         fill=C_CARD_PINK, border=C_SUBJ, label_color=C_SUBJ,
     )
@@ -1161,7 +1161,7 @@ def build_deck() -> None:
             "EXTENSIONS DEEP-DIVE 2 — Longitudinal LME & Continuous IQMs (~50 sec)\n"
             "• Left (Longitudinal BW-OT, subject_col='subject_id'): In repeated-measures or traveling-subject cohorts, passing subject_col (and optional random_slope_col with exact Profile REML) "
             "separates individual baselines and slopes from scanner shifts. Look at Subject i* (magenta): the dashed line jumps artificially at Visit 3 due to a mid-study scanner upgrade, "
-            "while the solid harmonized line recovers the smooth true trajectory. Unseen test subjects strictly receive u = 0 (zero test leakage).\n"
+            "while the solid harmonized line recovers the smooth true trajectory. The effect of a new subject is predicted from its own visits with the frozen model, so no test data enter the fit.\n"
             "• Right (Continuous Acquisition Drift, nuisance_cols): Inspired by BARTharm, when scanner IDs are missing or drift continuously with motion/CNR/SNR IQMs, "
             "toho fits a continuous spline nuisance model orthogonalized against protected biology (Frisch-Waugh-Lovell), regularized via downdated Leave-One-Site-Out CV, "
             "and protected by Mahalanobis OOD damping for unseen scanners."
