@@ -8,7 +8,7 @@ and multi-class macro-OVR ROC-AUC). Only the classifiers are cross-validated, no
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -38,7 +38,7 @@ _MIN_COVARIATE_N = 10  # rows, and subjects for a numeric covariate with grouped
 MIN_SUBJECTS_PER_CLASS = 3
 
 # Which rows the harmonizer was fitted on, relative to the audited rows.
-FitScope = Literal["unspecified", "same_rows"]
+FitScope = Literal["unspecified", "same_rows", "out_of_fold"]
 
 _SCOPE_NOTES: dict[str, str] = {
     "unspecified": (
@@ -48,6 +48,10 @@ _SCOPE_NOTES: dict[str, str] = {
     "same_rows": (
         "The harmonizer was fitted on these same rows, so the scores do not show how it "
         "performs on new data."
+    ),
+    "out_of_fold": (
+        "The harmonizer was refitted without the rows of each test fold. Eta^2 and covariance "
+        "distance are means over the held-out folds."
     ),
 }
 
@@ -158,52 +162,92 @@ def _covariate_score(metric: str, folds: Sequence[Fold], y: np.ndarray, *, rando
     return macro_auc(y, probs)
 
 
+# For a metric, a mask of usable rows and their target: the folds with raw and harmonized features.
+FoldChooser = Callable[[str, np.ndarray, np.ndarray], tuple[list[Fold], list[Fold]] | None]
+
+
 def _score_covariates(
     df: pd.DataFrame,
     cols: Sequence[str],
-    x_raw: np.ndarray,
-    x_harm: np.ndarray,
+    choose_folds: FoldChooser,
     *,
-    groups: np.ndarray | None,
-    n_splits: int,
     random_state: int,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """Score how well raw and harmonized features predict each column. Also return warnings."""
+    """Score how well raw and harmonized features predict each column. Also list columns without folds."""
     scores: dict[str, dict[str, Any]] = {}
-    messages: list[str] = []
+    unscored: list[str] = []
     for col in cols:
         target = _covariate_target(df[col]) if col in df.columns else None
         if target is None:
             continue
         metric, valid, y = target
-        g_v = None if groups is None else groups[valid]
-        splits: list[Split] | None
-        if metric != "r2":
-            splits = class_splits(
-                y,
-                groups=g_v,
-                min_count=2 if g_v is None else MIN_SUBJECTS_PER_CLASS,
-                n_splits=n_splits,
-                random_state=random_state,
-            )
-        elif g_v is not None and len(np.unique(g_v)) < _MIN_COVARIATE_N:
-            splits = None
-        else:
-            splits = numeric_splits(len(y), groups=g_v, n_splits=n_splits, random_state=random_state)
+        folds = choose_folds(metric, valid, y)
         raw: float | None = None
         harm: float | None = None
-        if splits is not None:
-            raw = _covariate_score(metric, make_folds(x_raw[valid], splits), y, random_state=random_state)
-            harm = _covariate_score(metric, make_folds(x_harm[valid], splits), y, random_state=random_state)
-        elif groups is not None:
-            needed = (
-                f"{_MIN_COVARIATE_N} subjects"
-                if metric == "r2"
-                else f"{MIN_SUBJECTS_PER_CLASS} subjects in each category, and every category in each training fold"
-            )
-            messages.append(f"No score for {col!r}: subject-grouped folds need at least {needed}.")
+        if folds is None:
+            unscored.append(col)
+        else:
+            raw = _covariate_score(metric, folds[0], y, random_state=random_state)
+            harm = _covariate_score(metric, folds[1], y, random_state=random_state)
         scores[col] = {"metric": metric, "raw": raw, "harmonized": harm}
-    return scores, messages
+    return scores, unscored
+
+
+def _unscored_message(col: str, metric: str, unit: str) -> str:
+    needed = (
+        f"{_MIN_COVARIATE_N} {unit}s"
+        if metric == "r2"
+        else f"{min_per_class(unit)} {unit}s in each category, and every category in each training fold"
+    )
+    return f"No score for {col!r}: folds that keep each {unit} together need at least {needed}."
+
+
+def min_per_class(unit: str) -> int:
+    """Smallest number of rows or subjects in each site or category for a cross-validated score."""
+    return MIN_SUBJECTS_PER_CLASS if unit == "subject" else 2
+
+
+def _resolve_batch_cols(df: pd.DataFrame, site_col: str | Sequence[str] | None) -> list[str]:
+    """Return the batch columns in order. Raise if one is missing or has missing values."""
+    if site_col is None:
+        return []
+    batch_cols = (
+        [site_col] if isinstance(site_col, str) else list(dict.fromkeys(str(c) for c in site_col))
+    )
+    for bcol in batch_cols:
+        if bcol not in df.columns:
+            raise ValueError(f"site_col={bcol!r} not found in raw_df.")
+        if bool(df[bcol].isna().any()):
+            raise ValueError(f"site_col={bcol!r} in raw_df contains missing (NaN/None) values.")
+    return batch_cols
+
+
+def _resolve_groups(df: pd.DataFrame, subject_col: str | None) -> np.ndarray | None:
+    """Return the subject of each row, or None. Raise if the column or a value is missing."""
+    if subject_col is None:
+        return None
+    if subject_col not in df.columns:
+        raise ValueError(f"subject_col={subject_col!r} not found in raw_df.")
+    if bool(df[subject_col].isna().any()):
+        raise ValueError(f"subject_col={subject_col!r} in raw_df contains missing (NaN/None) values.")
+    return np.asarray(df[subject_col].astype(str).to_numpy())
+
+
+def _adjustment_design(
+    df: pd.DataFrame, covar_cols: Sequence[str] | None, spline_cols: Sequence[str] | None
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Encode the covariates for adjusted `eta^2`. Return the design of complete rows and their mask."""
+    present_covs = [c for c in (covar_cols or []) if c in df.columns]
+    present_splines = [c for c in (spline_cols or []) if c in df.columns]
+    adj_cols = list(dict.fromkeys(present_covs + present_splines))
+    if not adj_cols:
+        return (None, None)
+    complete_mask = df[adj_cols].notna().all(axis=1).to_numpy()
+    if int(np.sum(complete_mask)) < 3:
+        return (None, complete_mask)
+    sub_df = df.loc[complete_mask].reset_index(drop=True)
+    encoder = CovariateDesignEncoder(covar_cols=present_covs, spline_cols=present_splines)
+    return (encoder.fit_transform(sub_df), complete_mask)
 
 
 @dataclass
@@ -398,43 +442,10 @@ def audit_harmonization(
     if not np.all(np.isfinite(x_harm)):
         raise ValueError("harmonized_df feature columns contain NaN or Inf values.")
 
-    # Resolve site_col into ordered batch column list
-    batch_cols: list[str]
-    if site_col is None:
-        batch_cols = []
-    elif isinstance(site_col, str):
-        batch_cols = [site_col]
-    else:
-        batch_cols = list(dict.fromkeys(str(c) for c in site_col))
-
-    for bcol in batch_cols:
-        if bcol not in raw_df.columns:
-            raise ValueError(f"site_col={bcol!r} not found in raw_df.")
-        if bool(raw_df[bcol].isna().any()):
-            raise ValueError(f"site_col={bcol!r} in raw_df contains missing (NaN/None) values.")
-
-    groups: np.ndarray | None = None
-    if subject_col is not None:
-        if subject_col not in raw_df.columns:
-            raise ValueError(f"subject_col={subject_col!r} not found in raw_df.")
-        if bool(raw_df[subject_col].isna().any()):
-            raise ValueError(f"subject_col={subject_col!r} in raw_df contains missing (NaN/None) values.")
-        groups = raw_df[subject_col].astype(str).to_numpy()
-
-    # Encode biological covariates once for adjusted eta^2
-    present_covs = [c for c in (covar_cols or []) if c in raw_df.columns]
-    present_splines = [c for c in (spline_cols or []) if c in raw_df.columns]
-    adj_cols = list(dict.fromkeys(present_covs + present_splines))
-    c_mat: np.ndarray | None = None
-    complete_mask: np.ndarray | None = None
-    if adj_cols:
-        complete_mask = raw_df[adj_cols].notna().all(axis=1).to_numpy()
-        if int(np.sum(complete_mask)) >= 3:
-            sub_df = raw_df.loc[complete_mask].reset_index(drop=True)
-            c_mat = CovariateDesignEncoder(
-                covar_cols=present_covs,
-                spline_cols=present_splines,
-            ).fit_transform(sub_df)
+    batch_cols = _resolve_batch_cols(raw_df, site_col)
+    groups = _resolve_groups(raw_df, subject_col)
+    cv_unit: Literal["row", "subject"] = "row" if groups is None else "subject"
+    c_mat, complete_mask = _adjustment_design(raw_df, covar_cols, spline_cols)
 
     batch_audits: dict[str, dict[str, Any]] = {}
     audit_warnings = list(extra_warnings or [])
@@ -493,7 +504,7 @@ def audit_harmonization(
             splits = class_splits(
                 y_site,
                 groups=groups,
-                min_count=2 if groups is None else MIN_SUBJECTS_PER_CLASS,
+                min_count=min_per_class(cv_unit),
                 n_splits=n_splits,
                 random_state=random_state,
             )
@@ -517,25 +528,38 @@ def audit_harmonization(
                 "completely to pooled global Ledoit-Wolf covariance (location-only alignment)."
             )
 
-    covar_pres, covar_msgs = _score_covariates(
-        raw_df,
-        covar_cols or [],
-        x_raw,
-        x_harm,
-        groups=groups,
-        n_splits=n_splits,
-        random_state=random_state,
+    def choose_folds(
+        metric: str, valid: np.ndarray, y: np.ndarray
+    ) -> tuple[list[Fold], list[Fold]] | None:
+        g_v = None if groups is None else groups[valid]
+        cv_splits: list[Split] | None
+        if metric != "r2":
+            cv_splits = class_splits(
+                y,
+                groups=g_v,
+                min_count=min_per_class(cv_unit),
+                n_splits=n_splits,
+                random_state=random_state,
+            )
+        elif g_v is not None and len(np.unique(g_v)) < _MIN_COVARIATE_N:
+            cv_splits = None
+        else:
+            cv_splits = numeric_splits(len(y), groups=g_v, n_splits=n_splits, random_state=random_state)
+        if cv_splits is None:
+            return None
+        return (make_folds(x_raw[valid], cv_splits), make_folds(x_harm[valid], cv_splits))
+
+    covar_pres, covar_none = _score_covariates(
+        raw_df, covar_cols or [], choose_folds, random_state=random_state
     )
-    nuis_atten, nuis_msgs = _score_covariates(
-        raw_df,
-        nuisance_cols or [],
-        x_raw,
-        x_harm,
-        groups=groups,
-        n_splits=n_splits,
-        random_state=random_state,
+    nuis_atten, nuis_none = _score_covariates(
+        raw_df, nuisance_cols or [], choose_folds, random_state=random_state
     )
-    audit_warnings.extend(dict.fromkeys(covar_msgs + nuis_msgs))
+    if groups is not None:
+        metrics = {c: i["metric"] for c, i in [*covar_pres.items(), *nuis_atten.items()]}
+        audit_warnings.extend(
+            _unscored_message(c, metrics[c], cv_unit) for c in dict.fromkeys(covar_none + nuis_none)
+        )
 
     return HarmonizationAudit(
         n_samples=int(x_raw.shape[0]),
@@ -558,6 +582,6 @@ def audit_harmonization(
         mean_site_eta2_adjusted_harmonized=eta2_adj_harm,
         batch_audits=batch_audits,
         nuisance_attenuation=nuis_atten,
-        cv_unit="row" if groups is None else "subject",
+        cv_unit=cv_unit,
         fit_scope=fit_scope,
     )

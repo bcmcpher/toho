@@ -93,6 +93,16 @@ If a subject has more than one row, give `subject_col` to `audit_harmonization` 
 Without it, the classifiers recognize subjects, and the audit reports this as site signal.
 `harmonize_table` and `toho fit-transform` pass their subject column to the audit.
 
+These audits use the rows that the harmonizer was fitted on. To measure the performance on new
+rows, use `audit_with_refit`. It fits the harmonizer once per fold, on the training rows only:
+
+```python
+from toho import TohoHarmonizer, audit_with_refit
+
+harmonizer = TohoHarmonizer(feature_cols=roi_cols, site_col="site_id", covar_cols=["age", "sex"])
+print(audit_with_refit(df, harmonizer, subject_col="subject_id").summary())
+```
+
 ### 3. Stateful Fit / Transform / Save / Load
 
 ```python
